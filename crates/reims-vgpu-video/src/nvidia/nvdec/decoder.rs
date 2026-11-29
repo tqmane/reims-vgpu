@@ -71,7 +71,7 @@
 use std::any::Any;
 use std::ffi::{c_int, c_ulong, c_ulonglong, c_void};
 use std::mem::ManuallyDrop;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::sync::{Arc, OnceLock};
 
 use crate::core::runtime::{Answer, Unanswered};
@@ -109,6 +109,8 @@ pub(crate) fn surface_count(pictures: usize) -> u32 {
 pub(crate) enum Slices<'a> {
     /// Each slice's start: H.264's slices, HEVC's slice segments.
     Starts(&'a [u32]),
+    /// Each tile's start and end, two offsets a tile: AV1's tiles.
+    Tiles(&'a [u32]),
 }
 
 impl Slices<'_> {
@@ -122,6 +124,15 @@ impl Slices<'_> {
                 starts.as_ptr(),
                 starts.iter().all(|&start| start <= len),
             ),
+            Slices::Tiles(bounds) => {
+                let (tiles, rest) = bounds.as_chunks::<2>();
+                (
+                    tiles.len(),
+                    bounds.as_ptr(),
+                    rest.is_empty()
+                        && (tiles.iter()).all(|&[start, end]| start <= end && end <= len),
+                )
+            }
         };
         if !within {
             return Err(Error::Bitstream(format!(
@@ -138,7 +149,8 @@ impl Slices<'_> {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) struct DecoderSpec {
     pub(crate) codec: NvdecCodec,
-    /// 4:2:0, or monochrome, which NVDEC writes as 4:2:0.
+    /// 4:2:0, monochrome, which NVDEC writes as 4:2:0, 4:2:2, which it writes as 4:2:0's
+    /// planes with the chroma as tall as the luma, or 4:4:4, which it writes in three planes.
     pub(crate) chroma: ChromaFormat,
     /// Bits a sample: 8, 10 or 12.
     pub(crate) bit_depth: u32,
@@ -340,10 +352,16 @@ pub(crate) const KEPT_BYTES: u64 = 512 << 20;
 #[cfg(test)]
 pub(crate) static TAKEN: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 
-/// The bytes of `spec`'s decode surfaces: 4:2:0 at one byte a sample, two
-/// past 8 bits.
+/// The bytes of `spec`'s decode surfaces: 4:2:0's, 4:2:2's or 4:4:4's samples, at one byte
+/// a sample, two past 8 bits.
 fn surface_bytes(spec: &DecoderSpec) -> u64 {
-    let samples = u64::from(spec.width) * u64::from(spec.height) * 3 / 2;
+    // Halves of the luma's samples a picture holds.
+    let halves = match spec.chroma {
+        ChromaFormat::Yuv444 => 6,
+        ChromaFormat::Yuv422 => 4,
+        ChromaFormat::Yuv420 | ChromaFormat::Monochrome => 3,
+    };
+    let samples = u64::from(spec.width) * u64::from(spec.height) * halves / 2;
     let bytes = if spec.bit_depth > 8 { 2 } else { 1 };
     u64::from(spec.surfaces) * samples * bytes
 }
@@ -423,8 +441,8 @@ pub(crate) struct Decoder {
 
 impl Decoder {
     /// A decoder on `gpu` for `spec`, once NVDEC says it decodes it: the
-    /// codec at 4:2:0 and the bit depth, within its sizes and macroblock
-    /// count.
+    /// codec at the chroma format and the bit depth, within its sizes and
+    /// macroblock count, into the output format of both.
     pub(crate) fn new(gpu: Arc<Gpu>, spec: &DecoderSpec) -> Result<Self, Error> {
         if let Some(made) = take_kept(&gpu, spec) {
             #[cfg(test)]
@@ -461,11 +479,16 @@ impl Decoder {
             )));
         }
         // 8 bits decode into NV12; deeper into P016, whose samples are
-        // P010's for 10 bits: the value in the high bits.
-        let output = if spec.bit_depth > 8 {
-            SurfaceFormat::P016
-        } else {
-            SurfaceFormat::Nv12
+        // P010's for 10 bits: the value in the high bits. 4:2:2 into NV16
+        // and P216, laid out as NV12 and P016 with the chroma as tall as the
+        // luma; 4:4:4 into its three planes, of 8 bits or of 16 the same way.
+        let output = match (spec.chroma, spec.bit_depth > 8) {
+            (ChromaFormat::Yuv444, false) => SurfaceFormat::Yuv444,
+            (ChromaFormat::Yuv444, true) => SurfaceFormat::Yuv444_16Bit,
+            (ChromaFormat::Yuv422, false) => SurfaceFormat::Nv16,
+            (ChromaFormat::Yuv422, true) => SurfaceFormat::P216,
+            (_, true) => SurfaceFormat::P016,
+            (_, false) => SurfaceFormat::Nv12,
         };
         if !caps.output_formats.contains(&output) {
             return Err(Error::Unsupported(format!(
@@ -569,6 +592,7 @@ impl Decoder {
                 inner: Arc::clone(&self.inner),
             }),
             stand_in: false,
+            copied_failed: AtomicU32::new(0),
         })
     }
 
@@ -718,6 +742,20 @@ pub(crate) struct Picture {
     hold: Arc<SurfaceHold>,
     /// Whether it stands in for a lost frame ([`Picture::stand_in`]).
     stand_in: bool,
+    /// NVDEC's status of a decode it answered failed that a copy copied all the same
+    /// ([`OnFailed::Copy`]), 0 for none.
+    copied_failed: AtomicU32,
+}
+
+/// What a copy of a picture does where NVDEC answers its decode failed
+/// (`cuvidDecodeStatus_Error` or `cuvidDecodeStatus_Error_Concealed`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum OnFailed {
+    /// The copy fails, as [`Error::DecodeFailed`], and copies nothing.
+    Refuse,
+    /// The picture is copied as NVDEC left its surface, and the status kept
+    /// ([`Picture::copied_failed`]).
+    Copy,
 }
 
 /// A decode surface no new picture may take: its index goes back to the
@@ -812,8 +850,9 @@ impl Staging {
 /// ([`Picture::read_back`]), held there until dropped.
 pub(crate) struct PictureReadBack<'a> {
     staging: crate::core::sync::MutexGuard<'a, Staging>,
-    /// The luma and the chroma, where they lie in `staging`.
-    planes: [StagedPlane; 2],
+    /// The luma and the chroma, where they lie in `staging`: the chroma's interleaved plane, or
+    /// Cb's and Cr's ([`Picture::plane_count`]).
+    planes: Vec<StagedPlane>,
 }
 
 /// Where a plane lies in the staging memory: `rows` rows of `row_bytes`
@@ -844,12 +883,14 @@ impl StagedPlane {
 
 impl PictureReadBack<'_> {
     /// The luma and the chroma as they lie in the staging memory: each
-    /// one's bytes, its rows' bytes, packed, and its rows.
-    pub(crate) fn planes(&self) -> [(&[u8], usize, u32); 2] {
-        self.planes.map(|plane| {
-            let bytes = &self.staging.bytes()[plane.offset..plane.offset + plane.len()];
-            (bytes, plane.row_bytes, plane.rows)
-        })
+    /// plane's bytes, its rows' bytes, packed, and its rows.
+    pub(crate) fn planes(&self) -> Vec<(&[u8], usize, u32)> {
+        (self.planes.iter())
+            .map(|plane| {
+                let bytes = &self.staging.bytes()[plane.offset..plane.offset + plane.len()];
+                (bytes, plane.row_bytes, plane.rows)
+            })
+            .collect()
     }
 }
 
@@ -864,6 +905,12 @@ impl Picture {
         &self.inner.gpu
     }
 
+    /// Whether it is one of `decoder`'s surfaces, which `decoder`'s
+    /// pictures may name as a reference.
+    pub(crate) fn is_of(&self, decoder: &Decoder) -> bool {
+        Arc::ptr_eq(&self.inner, &decoder.inner)
+    }
+
     /// Another picture of this one's surface, to stand in for a lost frame
     /// that later frames predict from (ours). NVDEC's surfaces are written
     /// by a decode alone, and a decoded surface is decoded into again only
@@ -876,6 +923,7 @@ impl Picture {
             inner: Arc::clone(&self.inner),
             hold: Arc::clone(&self.hold),
             stand_in: true,
+            copied_failed: AtomicU32::new(0),
         }
     }
 
@@ -884,34 +932,63 @@ impl Picture {
         self.stand_in
     }
 
+    /// NVDEC's status of its decode, where NVDEC answered it failed and a copy
+    /// ([`OnFailed::Copy`]) copied it all the same.
+    pub(crate) fn copied_failed(&self) -> Option<u32> {
+        let status = self.copied_failed.load(Ordering::Acquire);
+        (status != 0).then_some(status)
+    }
+
     /// The size it is mapped at.
     pub(crate) fn size(&self) -> (u32, u32) {
         *self.size.lock()
     }
 
-    /// Bytes a sample of the output: 1 for NV12, 2 for P016.
+    /// Bytes a sample of the output: 1 for NV12, NV16 and 4:4:4's 8 bits, 2 for P016, P216 and
+    /// 4:4:4's 16.
     pub(crate) fn bytes_per_sample(&self) -> usize {
-        if self.inner.output == SurfaceFormat::P016 {
-            2
+        match self.inner.output {
+            SurfaceFormat::P016 | SurfaceFormat::Yuv444_16Bit | SurfaceFormat::P216 => 2,
+            SurfaceFormat::Nv12 | SurfaceFormat::Yuv444 | SurfaceFormat::Nv16 => 1,
+        }
+    }
+
+    /// The planes its output has: 2, luma then interleaved chroma (NV12, P016, NV16, P216),
+    /// or 3, luma, Cb and Cr, each as large (4:4:4's).
+    pub(crate) fn plane_count(&self) -> usize {
+        if self.chroma() == ChromaFormat::Yuv444 {
+            3
         } else {
-            1
+            2
+        }
+    }
+
+    /// Its output's chroma format: 4:2:0 (NV12, P016), 4:2:2 (NV16, P216) or 4:4:4.
+    pub(crate) fn chroma(&self) -> ChromaFormat {
+        match self.inner.output {
+            SurfaceFormat::Nv12 | SurfaceFormat::P016 => ChromaFormat::Yuv420,
+            SurfaceFormat::Nv16 | SurfaceFormat::P216 => ChromaFormat::Yuv422,
+            SurfaceFormat::Yuv444 | SurfaceFormat::Yuv444_16Bit => ChromaFormat::Yuv444,
         }
     }
 
     /// Waits for the picture's decode, and copies `crop` of it into the
     /// decoder's staging memory: luma, then chroma (interleaved Cb and Cr,
-    /// half as tall), each row packed. Every call into the driver a copy
+    /// half as tall, or 4:2:2's as tall, or 4:4:4's Cb and Cr planes,
+    /// [`Self::plane_count`]),
+    /// each row packed. Every call into the driver a copy
     /// needs is made here: the map, the copies and the unmap, each wait
     /// bounded (module docs). What it returns holds the crop for the CPU's
     /// copies alone ([`PictureReadBack::planes`]), and holds the staging
     /// memory until dropped. A decode NVDEC reports as failed is
-    /// [`Error::DecodeFailed`]. Work not done by `deadline` is
-    /// [`Error::Stalled`], and the staging memory, which its copies may
-    /// still write, is kept with it.
+    /// [`Error::DecodeFailed`], or copied as NVDEC left it, as `on_failed`
+    /// says. Work not done by `deadline` is [`Error::Stalled`], and the
+    /// staging memory, which its copies may still write, is kept with it.
     pub(crate) fn read_back(
         &self,
         crop: Crop,
         deadline: &wait::Deadline,
+        on_failed: OnFailed,
     ) -> Result<PictureReadBack<'_>, Error> {
         let inner = &self.inner;
         let mut staging = inner.staging.lock();
@@ -920,35 +997,38 @@ impl Picture {
         // `with_mapped` has waited for the copies, or the memory is kept
         // with them where they are not done by its deadline (below).
         let mapped = unsafe {
-            self.with_mapped(crop, deadline, |mapped| {
-                let luma = StagedPlane {
-                    offset: 0,
-                    row_bytes: mapped.row_bytes[0],
-                    rows: mapped.rows[0],
-                };
-                let chroma = StagedPlane {
-                    offset: luma.len(),
-                    row_bytes: mapped.row_bytes[1],
-                    rows: mapped.rows[1],
-                };
-                let needed = chroma.offset + chroma.len();
-                staging.make_room(&inner.gpu, needed);
+            self.with_mapped(crop, deadline, on_failed, |mapped| {
+                let mut planes = Vec::with_capacity(mapped.rows.len());
+                let mut offset = 0;
+                for (&row_bytes, &rows) in mapped.row_bytes.iter().zip(&mapped.rows) {
+                    let plane = StagedPlane {
+                        offset,
+                        row_bytes,
+                        rows,
+                    };
+                    offset += plane.len();
+                    planes.push(plane);
+                }
+                staging.make_room(&inner.gpu, offset);
                 let pageable = staging.is_pageable();
-                let (luma_bytes, chroma_bytes) = staging.bytes_mut().split_at_mut(chroma.offset);
-                let into = |plane: StagedPlane, bytes: &mut [u8]| {
+                let mut rest = staging.bytes_mut();
+                let mut destinations = Vec::with_capacity(planes.len());
+                for &plane in &planes {
+                    let (bytes, after) = std::mem::take(&mut rest).split_at_mut(plane.len());
+                    rest = after;
                     let to = plane.host(bytes);
-                    Destination {
+                    destinations.push(Destination {
                         at: Memory::Host(to.bytes.as_mut_ptr()),
                         len: to.bytes.len(),
                         bytes_per_row: to.bytes_per_row,
                         rows: to.rows,
-                    }
-                };
+                    });
+                }
                 let copies = Copies {
-                    planes: mapped.planes(into(luma, luma_bytes), into(chroma, chroma_bytes)),
+                    planes: mapped.planes(destinations),
                     pageable,
                 };
-                (copies, [luma, chroma])
+                (copies, planes)
             })
         };
         let planes = match mapped {
@@ -966,15 +1046,17 @@ impl Picture {
     }
 
     /// Waits for the picture's decode, and copies `crop` of it straight
-    /// into `luma` and `chroma`, as much as fits: host memory the caller
+    /// into `destinations`, a plane each ([`Self::plane_count`]: luma and
+    /// chroma, or luma, Cb and Cr), as much as fits: host memory the caller
     /// registered with CUDA (`crate::nvidia::zero_copy`), which the GPU writes by
     /// DMA, or memory of the GPU's own, another API's imported on the
     /// picture's GPU (`crate::nvidia::external`), which a copy within the GPU
     /// fills; with no staging and no copy by the CPU either way. The outer
     /// `Err` is the picture's, as [`Self::read_back`]'s: its map, a decode
-    /// NVDEC reports as failed, or work not done by `deadline`, which is
-    /// kept with `written` until the GPU is done. The inner is the copy's,
-    /// after which the destinations may hold part of the picture.
+    /// NVDEC reports as failed where `on_failed` refuses it, or work not done
+    /// by `deadline`, which is kept with `written` until the GPU is done. The
+    /// inner is the copy's, after which the destinations may hold part of the
+    /// picture.
     ///
     /// # Safety
     ///
@@ -987,17 +1069,24 @@ impl Picture {
     pub(crate) unsafe fn write_into(
         &self,
         crop: Crop,
-        luma: Destination,
-        chroma: Destination,
+        destinations: Vec<Destination>,
         written: Vec<Box<dyn Any + Send>>,
         deadline: &wait::Deadline,
+        on_failed: OnFailed,
     ) -> Result<Result<(), Error>, Error> {
+        if destinations.len() != self.plane_count() {
+            return Ok(Err(Error::Unsupported(format!(
+                "{} planes of a picture of {}",
+                destinations.len(),
+                self.plane_count()
+            ))));
+        }
         // SAFETY: the caller's destinations, registered with CUDA, which
         // `written` keeps, as the function's contract says.
         let mapped = unsafe {
-            self.with_mapped(crop, deadline, |mapped| {
+            self.with_mapped(crop, deadline, on_failed, |mapped| {
                 let copies = Copies {
-                    planes: mapped.planes(luma, chroma),
+                    planes: mapped.planes(destinations),
                     pageable: false,
                 };
                 (copies, ())
@@ -1024,9 +1113,12 @@ impl Picture {
     /// Each wait asks after its work until `deadline`
     /// (module docs): copies into pageable memory are made on the
     /// call thread, and their answer waited for, the rest queued on the
-    /// decoder's stream, and the stream asked after. The outer `Err` is the
-    /// map's, the decode's, the unmap's, or the work's not done by its
-    /// deadline; the inner the copies'.
+    /// decoder's stream, and the stream asked after. A decode NVDEC answered
+    /// failed is the outer `Err` where `on_failed` refuses it ([`after_status`]),
+    /// and is otherwise mapped and copied as any, its status kept
+    /// ([`Self::copied_failed`]). The outer `Err` is the map's, the decode's,
+    /// the unmap's, or the work's not done by its deadline; the inner the
+    /// copies'.
     ///
     /// # Safety
     ///
@@ -1040,6 +1132,7 @@ impl Picture {
         &self,
         crop: Crop,
         deadline: &wait::Deadline,
+        on_failed: OnFailed,
         plan: impl FnOnce(&Mapped) -> (Copies, T),
     ) -> Result<Result<T, Error>, Missed> {
         let inner = &self.inner;
@@ -1062,7 +1155,9 @@ impl Picture {
         let Some(status) = status else {
             return Err(self.stalled(Waiting::Decode, None));
         };
-        check_status(status?)?;
+        if let Some(failed) = after_status(status?, on_failed)? {
+            self.copied_failed.store(failed, Ordering::Release);
+        }
         let mut target = inner.calls.lock();
         inner.check_not_stalled()?;
         let _current = inner.gpu.push()?;
@@ -1080,6 +1175,7 @@ impl Picture {
             size,
             crop,
             self.bytes_per_sample(),
+            self.chroma(),
         )?;
         let (copies, planned) = plan(&mapped);
         let copied = match copies.pageable.then(|| inner.caller()).flatten() {
@@ -1162,6 +1258,21 @@ fn check_status(status: Option<ffi::cuvidDecodeStatus>) -> Result<(), Error> {
             )))
         }
         _ => Ok(()),
+    }
+}
+
+/// What a copy does after NVDEC's status of the decode, `status`: goes on with
+/// no failure (`Ok(None)`); goes on with NVDEC's failed status, to copy the
+/// picture as NVDEC left it, where `on_failed` copies (`Ok(Some)`); or fails,
+/// as [`check_status`] does, where it refuses.
+fn after_status(
+    status: Option<ffi::cuvidDecodeStatus>,
+    on_failed: OnFailed,
+) -> Result<Option<u32>, Error> {
+    match (check_status(status), on_failed) {
+        (Ok(()), _) => Ok(None),
+        (Err(_), OnFailed::Copy) => Ok(status),
+        (Err(error), OnFailed::Refuse) => Err(error),
     }
 }
 
@@ -1363,38 +1474,44 @@ impl Drop for MappedFrame<'_> {
 
 /// Where a mapped picture's crop lies on the GPU ([`Picture::with_mapped`]):
 /// each plane's source (address, pitch, x in bytes, first row), and its
-/// rows' bytes and count, held to the surface.
+/// rows' bytes and count, held to the surface: two planes, or 4:4:4's three.
 #[derive(Debug, PartialEq, Eq)]
 struct Mapped {
-    planes: [(c_ulonglong, usize, usize, usize); 2],
-    row_bytes: [usize; 2],
-    rows: [u32; 2],
+    planes: Vec<(c_ulonglong, usize, usize, usize)>,
+    row_bytes: Vec<usize>,
+    rows: Vec<u32>,
 }
 
 impl Mapped {
     /// Where `crop` of a picture mapped at `size` lies, its surface at
     /// `address` with rows `pitch` bytes apart and samples of `bytes`
     /// bytes: the crop cut to the picture, and each plane's rows to the
-    /// pitch. The chroma follows the luma's rows, their count rounded up to
-    /// even, as NVDEC lays a mapped frame out; an odd width's last chroma
-    /// pair covers its last column. `Err` is a surface past the address
-    /// space, which no map gives.
+    /// pitch. A plane follows the one before's rows, their count rounded up
+    /// to even, as NVDEC lays a mapped frame out: the chroma after the luma,
+    /// half as tall at 4:2:0 and as tall at 4:2:2 (`chroma`), where an odd
+    /// width's last chroma pair covers its last column; or, at 4:4:4, Cb
+    /// after the luma and Cr after Cb, each as large. `Err` is a surface past
+    /// the address space, which no map gives.
     fn of(
         address: c_ulonglong,
         pitch: u32,
         (width, height): (u32, u32),
         crop: Crop,
         bytes: usize,
+        chroma: ChromaFormat,
     ) -> Result<Self, Error> {
-        let chroma = u64::from(height)
-            .checked_next_multiple_of(2)
-            .and_then(|rows| rows.checked_mul(u64::from(pitch)))
-            .and_then(|offset| address.checked_add(offset))
-            .ok_or_else(|| {
-                Error::Unsupported(format!(
-                    "a picture of {width}x{height} mapped at {address:#x}, {pitch} bytes a row"
-                ))
-            })?;
+        let plane_at = |n: u64| {
+            u64::from(height)
+                .checked_next_multiple_of(2)
+                .and_then(|rows| rows.checked_mul(u64::from(pitch)))
+                .and_then(|plane| plane.checked_mul(n))
+                .and_then(|offset| address.checked_add(offset))
+                .ok_or_else(|| {
+                    Error::Unsupported(format!(
+                        "a picture of {width}x{height} mapped at {address:#x}, {pitch} bytes a row"
+                    ))
+                })
+        };
         let pitch = usize::try_from(pitch).unwrap_or(0);
         let crop = Crop {
             width: crop.width.min(width.saturating_sub(crop.x)),
@@ -1405,38 +1522,49 @@ impl Mapped {
         let x_bytes = samples(crop.x);
         let within = |row_bytes: usize| row_bytes.min(pitch.saturating_sub(x_bytes));
         let y = usize::try_from(crop.y).unwrap_or(0);
+        if chroma == ChromaFormat::Yuv444 {
+            let row = within(samples(crop.width));
+            return Ok(Self {
+                planes: vec![
+                    (address, pitch, x_bytes, y),
+                    (plane_at(1)?, pitch, x_bytes, y),
+                    (plane_at(2)?, pitch, x_bytes, y),
+                ],
+                row_bytes: vec![row; 3],
+                rows: vec![crop.height; 3],
+            });
+        }
+        let (chroma_y, chroma_rows) = if chroma == ChromaFormat::Yuv422 {
+            (y, crop.height)
+        } else {
+            (y / 2, crop.height.div_ceil(2))
+        };
         Ok(Self {
-            planes: [
+            planes: vec![
                 (address, pitch, x_bytes, y),
-                (chroma, pitch, x_bytes, y / 2),
+                (plane_at(1)?, pitch, x_bytes, chroma_y),
             ],
-            row_bytes: [
+            row_bytes: vec![
                 within(samples(crop.width)),
                 within(samples(crop.width).next_multiple_of(2 * bytes.max(1))),
             ],
-            rows: [crop.height, crop.height.div_ceil(2)],
+            rows: vec![crop.height, chroma_rows],
         })
     }
 }
 
 impl Mapped {
-    /// The copies of its two planes into `luma` and `chroma`.
-    fn planes(&self, luma: Destination, chroma: Destination) -> [PlaneCopy; 2] {
-        let [luma_from, chroma_from] = self.planes;
-        [
-            PlaneCopy {
-                from: luma_from,
-                row_bytes: self.row_bytes[0],
-                rows: self.rows[0],
-                to: luma,
-            },
-            PlaneCopy {
-                from: chroma_from,
-                row_bytes: self.row_bytes[1],
-                rows: self.rows[1],
-                to: chroma,
-            },
-        ]
+    /// The copies of its planes into `destinations`, one each, in order.
+    fn planes(&self, destinations: Vec<Destination>) -> Vec<PlaneCopy> {
+        (self.planes.iter().zip(&self.row_bytes).zip(&self.rows))
+            .zip(destinations)
+            .map(|(((&from, &row_bytes), &rows), to)| PlaneCopy {
+                from,
+                row_bytes,
+                rows,
+                to,
+            })
+            .collect()
     }
 }
 
@@ -1452,10 +1580,10 @@ struct PlaneCopy {
 }
 
 /// A picture's copies out ([`Picture::with_mapped`]): the
-/// luma's, then the chroma's, and whether the memory is pageable, which a
-/// copy into returns only once done.
+/// luma's, then the chroma's (or Cb's and Cr's), and whether the memory is
+/// pageable, which a copy into returns only once done.
 struct Copies {
-    planes: [PlaneCopy; 2],
+    planes: Vec<PlaneCopy>,
     pageable: bool,
 }
 
@@ -1671,30 +1799,118 @@ pub(crate) mod tests {
 
     #[test]
     fn a_mapped_pictures_chroma_follows_its_luma_rows_rounded_to_even() -> Result<(), Error> {
-        let mapped = Mapped::of(0x1000, 2048, (641, 361), crop(0, 0, 641, 361), 1)?;
+        let mapped = Mapped::of(
+            0x1000,
+            2048,
+            (641, 361),
+            crop(0, 0, 641, 361),
+            1,
+            ChromaFormat::Yuv420,
+        )?;
         assert_eq!(mapped.planes[0], (0x1000, 2048, 0, 0));
         assert_eq!(mapped.planes[1], (0x1000 + 2048 * 362, 2048, 0, 0));
         // An odd width's last chroma pair covers its last column.
         assert_eq!(mapped.row_bytes, [641, 642]);
         assert_eq!(mapped.rows, [361, 181]);
-        let deep = Mapped::of(0, 4096, (1920, 1080), crop(0, 0, 1920, 1080), 2)?;
+        let deep = Mapped::of(
+            0,
+            4096,
+            (1920, 1080),
+            crop(0, 0, 1920, 1080),
+            2,
+            ChromaFormat::Yuv420,
+        )?;
         assert_eq!(deep.planes[1].0, 4096 * 1080);
         assert_eq!(deep.row_bytes, [3840, 3840]);
         Ok(())
     }
 
     #[test]
+    fn a_mapped_4_4_4_pictures_cb_and_cr_follow_its_luma_each_as_large() -> Result<(), Error> {
+        let mapped = Mapped::of(
+            0x1000,
+            1024,
+            (513, 361),
+            crop(2, 4, 500, 300),
+            1,
+            ChromaFormat::Yuv444,
+        )?;
+        assert_eq!(
+            mapped.planes,
+            [
+                (0x1000, 1024, 2, 4),
+                (0x1000 + 1024 * 362, 1024, 2, 4),
+                (0x1000 + 2 * 1024 * 362, 1024, 2, 4),
+            ]
+        );
+        assert_eq!(mapped.row_bytes, [500, 500, 500]);
+        assert_eq!(mapped.rows, [300, 300, 300]);
+        Ok(())
+    }
+
+    #[test]
+    fn a_mapped_4_2_2_pictures_chroma_follows_its_luma_as_tall() -> Result<(), Error> {
+        let mapped = Mapped::of(
+            0x1000,
+            2048,
+            (641, 361),
+            crop(0, 0, 641, 361),
+            1,
+            ChromaFormat::Yuv422,
+        )?;
+        assert_eq!(mapped.planes[0], (0x1000, 2048, 0, 0));
+        assert_eq!(mapped.planes[1], (0x1000 + 2048 * 362, 2048, 0, 0));
+        assert_eq!(mapped.row_bytes, [641, 642]);
+        assert_eq!(mapped.rows, [361, 361]);
+        // A crop from an odd row starts the chroma on that row too.
+        let deep = Mapped::of(
+            0,
+            4096,
+            (1920, 1088),
+            crop(2, 3, 1916, 1080),
+            2,
+            ChromaFormat::Yuv422,
+        )?;
+        assert_eq!(deep.planes[1], (4096 * 1088, 4096, 4, 3));
+        assert_eq!(deep.row_bytes, [3832, 3832]);
+        assert_eq!(deep.rows, [1080, 1080]);
+        Ok(())
+    }
+
+    #[test]
     fn a_crop_is_cut_to_the_picture_and_its_rows_to_the_pitch() -> Result<(), Error> {
         // H.264's 1920x1088 coded picture shown as 1920x1080 from (0, 4).
-        let mapped = Mapped::of(0, 2048, (1920, 1088), crop(0, 4, 1920, 1080), 1)?;
+        let mapped = Mapped::of(
+            0,
+            2048,
+            (1920, 1088),
+            crop(0, 4, 1920, 1080),
+            1,
+            ChromaFormat::Yuv420,
+        )?;
         assert_eq!((mapped.planes[0].3, mapped.planes[1].3), (4, 2));
         assert_eq!(mapped.rows, [1080, 540]);
         // A crop past the picture keeps what is in it.
-        let mapped = Mapped::of(0, 64, (64, 32), crop(8, 30, 100, 100), 1)?;
-        assert_eq!((mapped.planes[0].2, mapped.rows), (8, [2, 1]));
+        let mapped = Mapped::of(
+            0,
+            64,
+            (64, 32),
+            crop(8, 30, 100, 100),
+            1,
+            ChromaFormat::Yuv420,
+        )?;
+        assert_eq!(mapped.planes[0].2, 8);
+        assert_eq!(mapped.rows, [2, 1]);
         assert_eq!(mapped.row_bytes, [56, 56]);
         // A pitch shorter than the rows holds them to it.
-        let mapped = Mapped::of(0, 40, (64, 32), crop(16, 0, 64, 32), 1)?;
+        let mapped = Mapped::of(
+            0,
+            40,
+            (64, 32),
+            crop(16, 0, 64, 32),
+            1,
+            ChromaFormat::Yuv420,
+        )?;
         assert_eq!(mapped.row_bytes, [24, 24]);
         Ok(())
     }
@@ -1708,6 +1924,26 @@ pub(crate) mod tests {
         assert_eq!(rows_that_fit(3, 4, 3, 8), 0);
         assert_eq!(rows_that_fit(3, 0, 64, 8), 0);
         assert_eq!(rows_that_fit(0, 4, 64, 8), 0);
+    }
+
+    /// A copy refuses a decode NVDEC answered failed, or goes on with its
+    /// status kept, as it is asked to; any other status goes on as decoded.
+    #[test]
+    fn a_failed_decode_is_refused_or_copied_with_its_status() {
+        for failed in [
+            ffi::cuvidDecodeStatus_Error,
+            ffi::cuvidDecodeStatus_Error_Concealed,
+        ] {
+            let refused = after_status(Some(failed), OnFailed::Refuse);
+            assert!(matches!(refused, Err(Error::DecodeFailed(_))), "{failed}");
+            let copied = after_status(Some(failed), OnFailed::Copy);
+            assert_eq!(copied.ok(), Some(Some(failed)));
+        }
+        for on_failed in [OnFailed::Refuse, OnFailed::Copy] {
+            // Decoded (`cuvidDecodeStatus_Success`, 2), and a codec NVDEC keeps no status for.
+            assert_eq!(after_status(Some(2), on_failed).ok(), Some(None));
+            assert_eq!(after_status(None, on_failed).ok(), Some(None));
+        }
     }
 
     #[test]
@@ -1772,8 +2008,28 @@ pub(crate) mod tests {
 
     #[test]
     fn a_surface_past_the_address_space_is_an_error_not_a_wrap() {
-        assert!(Mapped::of(u64::MAX - 10, 4096, (64, 64), crop(0, 0, 64, 64), 1).is_err());
-        assert!(Mapped::of(0, u32::MAX, (u32::MAX, u32::MAX), crop(0, 0, 1, 1), 2).is_ok());
+        assert!(
+            Mapped::of(
+                u64::MAX - 10,
+                4096,
+                (64, 64),
+                crop(0, 0, 64, 64),
+                1,
+                ChromaFormat::Yuv420
+            )
+            .is_err()
+        );
+        assert!(
+            Mapped::of(
+                0,
+                u32::MAX,
+                (u32::MAX, u32::MAX),
+                crop(0, 0, 1, 1),
+                2,
+                ChromaFormat::Yuv420
+            )
+            .is_ok()
+        );
     }
 
     /// A 4K HEVC decoder's spec at `bit_depth` with `surfaces`.
@@ -1842,6 +2098,17 @@ pub(crate) mod tests {
         // Two 4K 10-bit decoders of 9 surfaces fit, a third does not.
         let ten = surface_bytes(&hevc_4k(10, 9));
         assert_eq!(ten, 9 * 3840 * 2160 * 3);
+        // 4:2:2's chroma is as large as its luma, 4:4:4's twice.
+        for (chroma, bytes) in [
+            (ChromaFormat::Yuv422, 9 * 3840 * 2160 * 4),
+            (ChromaFormat::Yuv444, 9 * 3840 * 2160 * 6),
+        ] {
+            let spec = DecoderSpec {
+                chroma,
+                ..hevc_4k(10, 9)
+            };
+            assert_eq!(surface_bytes(&spec), bytes, "{chroma:?}");
+        }
         assert_eq!(over_budget(&[ten, ten], KEPT_BYTES), 0);
         assert_eq!(over_budget(&[ten, ten, ten], KEPT_BYTES), 1);
     }

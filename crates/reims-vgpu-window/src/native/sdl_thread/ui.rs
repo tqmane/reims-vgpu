@@ -11,12 +11,13 @@
 //! **SDL's settings**, before its video starts: no signal handlers of its own (the host's stay
 //! the host's), the screen saver allowed (the windows keep the host from sleeping no more than
 //! any other window), `reims-vgpu` the windows' application ID (the task bar's entry on Wayland;
-//! SDL 3.4.18's Windows driver does not read it),
-//! cursors given for the screen's scale ([`crate::sdl::cursor`]), and no quit event when the last
-//! window closes, as the windows' end is the display's.
-//! On Windows, SDL's message path normalizes the high bit of Japanese language
-//! scancodes. An Apple JIS keyboard reported Raw Input make codes 0x71/0x72 with
-//! break flags even on press, and E1 on release; SDL's raw path drops those keys.
+//! SDL 3.4.18's Windows driver does not read it), cursors drawn at the size they are given (no
+//! `SDL_MOUSE_DPI_SCALE_CURSORS`, which SDL 3.4.18's Windows driver alone reads: the window gives
+//! a cursor's image in SDL's sizes, pixels there, which the hint would scale again by the
+//! monitor's content scale; [`crate::sdl::cursor`]), no quit event when the last window closes,
+//! as the windows' end is the display's, and the locked pointer's motion as the compositor or
+//! window system accelerates it, so a captured pointer gone past the image's edge
+//! (`crate::beyond`) moves on as fast as it moved over the image.
 //!
 //! Where SDL's video does not start (no Wayland compositor and no X server to reach on Linux), the
 //! reason is logged once, no window opens, the work posted is dropped, and the host's screens are
@@ -151,21 +152,27 @@ pub(crate) fn screens() -> Vec<HostScreen> {
     screens.clone().unwrap_or_default()
 }
 
+/// SDL's settings (the module doc).
+const HINTS: [(&CStr, &CStr); 6] = [
+    (c"SDL_NO_SIGNAL_HANDLERS", c"1"),
+    (c"SDL_VIDEO_ALLOW_SCREENSAVER", c"1"),
+    (c"SDL_APP_ID", c"reims-vgpu"),
+    (c"SDL_QUIT_ON_LAST_WINDOW_CLOSE", c"0"),
+    (c"SDL_MOUSE_FOCUS_CLICKTHROUGH", c"1"),
+    (c"SDL_MOUSE_RELATIVE_SYSTEM_SCALE", c"1"),
+];
+
 /// Sets SDL's settings (the module doc).
 fn set_hints() {
-    let hints: &[(&CStr, &CStr)] = &[
-        (c"SDL_NO_SIGNAL_HANDLERS", c"1"),
-        (c"SDL_VIDEO_ALLOW_SCREENSAVER", c"1"),
-        (c"SDL_APP_ID", c"reims-vgpu"),
-        (c"SDL_MOUSE_DPI_SCALE_CURSORS", c"1"),
-        (c"SDL_QUIT_ON_LAST_WINDOW_CLOSE", c"0"),
-        (c"SDL_MOUSE_FOCUS_CLICKTHROUGH", c"1"),
-        #[cfg(windows)]
-        (c"SDL_WINDOWS_RAW_KEYBOARD", c"0"),
-    ];
-    for (name, value) in hints {
+    for (name, value) in HINTS {
         // SAFETY: both are NUL-terminated strings SDL copies.
         unsafe { SDL_SetHint(name.as_ptr(), value.as_ptr()) };
+    }
+    #[cfg(windows)]
+    // Normalize Japanese IME scancodes via message path instead of Windows Raw Input, which drops 0x71/0x72 presses.
+    // SAFETY: NUL-terminated strings SDL copies.
+    unsafe {
+        SDL_SetHint(c"SDL_WINDOWS_RAW_KEYBOARD".as_ptr(), c"0".as_ptr());
     }
 }
 
@@ -182,8 +189,6 @@ fn start_video() -> bool {
         );
         return false;
     }
-    #[cfg(windows)]
-    super::windows::install_message_hook();
     // SAFETY: SDL's video runs.
     let kind = unsafe { SDL_RegisterEvents(1) };
     WAKE.store(kind, Ordering::Release);
@@ -232,19 +237,10 @@ fn run() {
         // SAFETY: an all-zero event is a valid one for SDL to fill.
         let mut event: SDL_Event = unsafe { std::mem::zeroed() };
         // SAFETY: SDL's video runs on this thread.
-        let ready = unsafe { SDL_WaitEventTimeout(&mut event, WAIT_MS) };
-        #[cfg(windows)]
-        super::windows::sync_focus();
-        if ready {
+        if unsafe { SDL_WaitEventTimeout(&mut event, WAIT_MS) } {
             dispatch(&event);
             // SAFETY: as above.
-            loop {
-                let ready = unsafe { SDL_PollEvent(&mut event) };
-                #[cfg(windows)]
-                super::windows::sync_focus();
-                if !ready {
-                    break;
-                }
+            while unsafe { SDL_PollEvent(&mut event) } {
                 dispatch(&event);
             }
             crate::sdl::shell::batch_over();
@@ -329,7 +325,7 @@ fn host_screen(id: SDL_DisplayID) -> Option<HostScreen> {
     // SAFETY: as above.
     let content = unsafe { SDL_GetDisplayContentScale(id) };
     let density = f64::from(mode.pixel_density);
-    let scale = crate::sdl::units::pixels_per_point(mode.pixel_density, content);
+    let scale = crate::sdl::units::pixels_per_point(density, content);
     let pixels = (mode_pixels(mode.w, density), mode_pixels(mode.h, density));
     let mut fullscreen = Vec::new();
     let mut count = 0;
@@ -378,5 +374,17 @@ mod tests {
         assert!(driver_note("x11", true).starts_with(", through XWayland"));
         assert_eq!(driver_note("x11", false), "");
         assert_eq!(driver_note("wayland", true), "");
+    }
+
+    /// SDL is not told to scale cursors by the screen's content scale: the window gives a
+    /// cursor's image in SDL's sizes (`crate::sdl::cursor`), pixels on X11 and Windows, where
+    /// SDL 3.4.18's Windows driver would draw it again at the monitor's scale under the hint
+    #[test]
+    fn sdl_draws_a_cursor_at_the_size_it_is_given() {
+        assert!(
+            !HINTS
+                .iter()
+                .any(|&(name, _)| name == c"SDL_MOUSE_DPI_SCALE_CURSORS")
+        );
     }
 }

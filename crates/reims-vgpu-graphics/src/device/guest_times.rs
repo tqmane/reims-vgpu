@@ -23,7 +23,9 @@
 //! `posted` is mapped to the host's clock by the offset; while the guest holds no offset (its
 //! bound 0) only `encode` and `post_wait` are given. The offset is off by at most its bound, half
 //! a `HOST_TIME` read's round trip widened by the reading's age (microseconds), far under the
-//! millisecond spans it splits. A span the clocks' error would make negative is 0.
+//! millisecond spans it splits, as the host's clock runs at the guest's clock's rate (`clock`):
+//! the kext writes it only at a `VBLANK`'s reading, which may be seconds old. A span the clocks'
+//! error would make negative is 0.
 //!
 //! Each buffer's spans go to the host's trace ([`Host::trace`](super::Host::trace)) as
 //! `cbguest queue seqno encode post_wait queued transport bound held`, or
@@ -92,6 +94,13 @@ pub(super) fn clock(region: &Region) -> Option<Clock> {
     })
 }
 
+/// The guest's time `guest_ns` on the host's clock, by `clock`'s offset; 0 where that falls
+/// before the host's clock's start.
+pub(crate) fn on_host(guest_ns: u64, clock: Clock) -> u64 {
+    let ns = i128::from(guest_ns) - i128::from(clock.offset_ns);
+    u64::try_from(ns.max(0)).unwrap_or(u64::MAX)
+}
+
 /// A command buffer's spans before the host took it, in nanoseconds (the module doc).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) struct Spans {
@@ -128,8 +137,7 @@ pub(crate) fn spans(
     noted_ns: u64,
 ) -> Spans {
     let host = clock.map(|clock| {
-        let posted = i128::from(times.posted_ns) - i128::from(clock.offset_ns);
-        let posted = u64::try_from(posted.max(0)).unwrap_or(u64::MAX);
+        let posted = on_host(times.posted_ns, clock);
         HostSpans {
             queued: ring_free_ns.saturating_sub(posted),
             transport: taken_ns.saturating_sub(posted.max(ring_free_ns)),

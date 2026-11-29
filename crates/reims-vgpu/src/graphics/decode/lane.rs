@@ -16,10 +16,11 @@
 //!   holds one thread a busy lane and the budget's at most.
 //! - **Walking and waiting.** At most [`LANE_THREADS`] of a lane's jobs walk at once. A job that
 //!   waits for what is committed before its command buffer (its turn, its tickets in the commit
-//!   order, the buffers its `COMMIT_ORDER` names, a split of its context) waits in
-//!   [`Lane::waiting`], and is not among those meanwhile: the lane starts its next job on another
-//!   thread, so a long walk starts as its buffer comes, not once the buffers before it commit, up
-//!   to [`LANE_MOST`] threads a lane. Counted while they waited, the four threads of Valley's GL
+//!   order, the buffers its `COMMIT_ORDER` names, a split of its context), or for its dispatch's
+//!   stage's fill (`reims_vgpu_vulkan::core::platform::stage`), waits in [`Lane::waiting`], and is
+//!   not among those meanwhile: the lane starts its next job on another thread, so a long walk
+//!   starts as its buffer comes, not once the buffers before it commit, up to [`LANE_MOST`]
+//!   threads a lane. Counted while they waited, the four threads of Valley's GL
 //!   queue each held a job 79% of the run, at 92% of its buffers' arrivals all four did and 23
 //!   buffers waited behind them (the median), 65.5% of its jobs ended within 1 ms of the job
 //!   before them, waiting for their turns, and a walk started 177 ms after the host took its
@@ -40,20 +41,21 @@
 //!   (game_6000 at 92.7 against 105.6 fps, on a Core Ultra 9 275HX host with an RTX 5080 Laptop
 //!   GPU; measured).
 //! - **Woken as the buffer is begun.** A buffer whose walk goes to the lane (one longer than the
-//!   service thread walks itself) has the lane's thread that went idle last woken as its turn is
-//!   taken, before the rest of its begin ([`Lane::expect`]), and the thread waits for the job,
-//!   spinning for at most [`EXPECT_SPIN`], so its wake is made while the service thread begins
-//!   the buffer rather than after. Woken at the hand-off, the 4092 buffers Geekbench 7.1's
+//!   service thread walks itself, and not alone on its queue's ring as it is taken, where the
+//!   service thread walks one of up to 8 KiB) has the lane's thread that went idle last woken as
+//!   its turn is taken, before the rest of its begin ([`Lane::expect`]), and the thread waits for
+//!   the job, spinning for at most [`EXPECT_SPIN`], so its wake is made while the service thread
+//!   begins the buffer rather than after. Woken at the hand-off, the 4092 buffers Geekbench 7.1's
 //!   Super Resolution hands to its lanes waited 10.1 µs at the median, 58.0 ms of the pass, from
-//!   the hand-off to their walk's start, nearly all of it the parked thread's wake, against
-//!   9.6 µs at the median for the begin before it; woken as begun, 4.2 µs and 36.0 ms. The
-//!   wake's call moved into the begin (9.1 ms more of it), and the pass's 6296 buffers went from
-//!   their take to their walk's start in 123.9 ms where they took 136.7, 12.8 ± 3.7 ms sooner
-//!   (8 paired slices); over the benchmark's 11 workloads, 22.0 ± 6.5 ms sooner, for 27.1 ms of
-//!   spins, 4.1 µs at the median (Iris Xe host, m3-max-30439 against m3-max-30453; measured).
-//!   Only a thread woken for a job that is to come spins, and only until it comes, its buffer
-//!   is carried out where it was begun ([`Lane::withdraw`]), the lane closes, or the bound
-//!   passes; the jobs, their order and their turns are as they were.
+//!   the hand-off to their walk's start, nearly all of it the parked thread's wake, against 9.6 µs
+//!   at the median for the begin before it; woken as begun, 4.2 µs and 36.0 ms. The wake's call
+//!   moved into the begin (9.1 ms more of it), and the pass's 6296 buffers went from their take to
+//!   their walk's start in 123.9 ms where they took 136.7, 12.8 ± 3.7 ms sooner (8 paired slices);
+//!   over the benchmark's 11 workloads, 22.0 ± 6.5 ms sooner, for 27.1 ms of spins, 4.1 µs at the
+//!   median (Iris Xe host, m3-max-30439 against m3-max-30453; measured). Only a thread woken for a
+//!   job that is to come spins, and only until it comes, its buffer is carried out where it was
+//!   begun ([`Lane::withdraw`]), the lane closes, or the bound passes; the jobs, their order and
+//!   their turns are as they were.
 //! - **Hints.** Each thread gives the scheduler the walk hints as it starts
 //!   ([`Threads::give_walk_hints`]): a walk's speed is the frame rate. On Linux that is a
 //!   utilization floor of the CPU's full capacity, which the kernel's capacity-aware scheduling
@@ -77,15 +79,18 @@
 //!   or past its first unfinished job, and the device's first unfinished one always runs: the
 //!   waits end. Threads only shared between queues could all be held by later jobs waiting for
 //!   an earlier one not yet started. A job held back by the walks' limit is later than every job
-//!   started, so it holds none of their waits.
+//!   started, so it holds none of their waits. A dispatch's wait for its stage's fill waits for
+//!   no buffer: the fill ends by itself, at its helper's time cap at the latest.
 
 use std::cell::Cell;
 use std::collections::{BTreeSet, HashMap, VecDeque};
+use std::rc::Rc;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::time::Duration;
 
 use reims_vgpu_vulkan::core::platform::os::Threads;
+use reims_vgpu_vulkan::core::platform::stage::{Holder, Holding};
 use reims_vgpu_vulkan::core::sync::{Condvar, Mutex, MutexGuard};
 
 /// The most of a lane's jobs that walk at once, on its own thread and the budget's: those that
@@ -481,6 +486,12 @@ impl Lane {
         }
     }
 
+    /// Whether this thread runs and walks a job of the lane's now (not inside a wait of
+    /// [`Self::waiting`]'s).
+    pub(crate) fn runs_here(self: &Arc<Self>) -> bool {
+        WALKING.get() == Arc::as_ptr(self).addr()
+    }
+
     /// Runs `wait`, a wait of the job this thread runs for what is committed before its command
     /// buffer (its turn, its tickets in the commit order, the buffers its `COMMIT_ORDER` names, a
     /// split of its context), with the thread not among the lane's walking ones meanwhile: the
@@ -504,13 +515,18 @@ impl Lane {
     /// A lane thread: the walk hints, then the jobs, in the order they came, each once fewer
     /// than [`LANE_THREADS`] of the lane's threads walk, until the lane closes with none left or
     /// none comes for the lane's `idle_for`. It goes as one of the budget's where the lane has
-    /// any, else as the lane's own, so the lane's own thread is the last to go.
-    fn serve(&self) {
+    /// any, else as the lane's own, so the lane's own thread is the last to go. A job's dispatch
+    /// that waits for its stage's fill (`reims_vgpu_vulkan::core::platform::stage`) waits in
+    /// [`Self::waiting`], the thread's holder.
+    fn serve(self: &Arc<Self>) {
         if let Some(threads) = &self.budget.hints {
             threads.give_walk_hints();
         }
+        let held = Arc::clone(self);
+        let holder: Holder = Rc::new(move |wait: &mut dyn FnMut()| held.waiting(wait));
+        let _holding = Holding::install(holder);
         let me = Arc::new(Idler::default());
-        let lane = std::ptr::from_ref(self).addr();
+        let lane = Arc::as_ptr(self).addr();
         let mut state = self.state.lock();
         // Made for a job ([`Self::start`]).
         state.woken -= 1;
@@ -655,12 +671,15 @@ impl Turn {
         if state.passed >= self.number {
             return;
         }
+        let began = reims_vgpu_vulkan::core::long_waits::begin();
         let turned = Arc::new(Condvar::new());
         state.turn_waits.insert(self.number, Arc::clone(&turned));
         while state.passed < self.number {
             turned.wait(&mut state);
         }
         state.turn_waits.remove(&self.number);
+        drop(state);
+        began.end("lane-turn");
     }
 }
 
@@ -703,6 +722,9 @@ impl Drop for Walks<'_> {
 mod tests {
     use std::sync::atomic::{AtomicUsize, Ordering};
 
+    use reims_vgpu_vulkan::core::platform::stage::{FillEnd, held};
+    use reims_vgpu_vulkan::core::testkit::FakeStages;
+
     use super::*;
 
     /// A turn is next once every turn before it has passed, whichever order they pass in.
@@ -732,10 +754,17 @@ mod tests {
                 third.wait();
                 order.lock().push(3);
             });
-            std::thread::sleep(Duration::from_millis(30));
+            assert!(
+                until(|| lane.walks_and_turn_waits().1 == 1),
+                "the third waits"
+            );
             // The second passes before the first: the third still waits.
             drop(second);
-            std::thread::sleep(Duration::from_millis(30));
+            assert_eq!(
+                lane.walks_and_turn_waits().1,
+                1,
+                "the third went before the first passed"
+            );
             assert!(
                 order.lock().is_empty(),
                 "the third went before the first passed"
@@ -863,8 +892,8 @@ mod tests {
             (0, 1, 0),
             "(woken by a job, by an expectation, idle)"
         );
-        // The woken thread spins meanwhile, as the buffer's begin ends.
-        std::thread::sleep(Duration::from_millis(10));
+        // The job comes while the woken thread spins, whenever it comes: the spin outlasts the
+        // test's waits, and no thread is idle for the job to wake.
         assert_eq!(ran_on(&lane, 1), first, "the job ran on another thread");
         assert_eq!(lane.wakes(), (0, 1, 1), "the job woke a thread as it came");
         assert_eq!(lane.counts(), (1, 1, 0), "(idle, made, gone)");
@@ -1111,6 +1140,67 @@ mod tests {
         assert!(until(|| lane.threads() == 0));
     }
 
+    /// A job's dispatch held on its stage's fill (`stage::held`) waits in [`Lane::waiting`], the
+    /// lane thread's holder: while [`LANE_THREADS`] jobs wait for one fill, none of them walks, so
+    /// the lane's next job walks meanwhile; each held dispatch is made once more after the fill
+    #[test]
+    fn a_dispatch_held_on_its_stage_s_fill_steps_out_of_the_lane_s_walks() {
+        let lane = Lane::new(13, Budget::new(LANE_THREADS));
+        let stages = Arc::new(FakeStages::new());
+        let started = Arc::new(AtomicUsize::new(0));
+        let answers = Arc::new(Mutex::new(Vec::new()));
+        for _ in 0..LANE_THREADS {
+            let (stages, started, answers) = (
+                Arc::clone(&stages),
+                Arc::clone(&started),
+                Arc::clone(&answers),
+            );
+            lane.run(Box::new(move || {
+                started.fetch_add(1, Ordering::SeqCst);
+                let mut attempts = 0;
+                let answer = held(
+                    stages.fills(),
+                    || {
+                        attempts += 1;
+                        if attempts == 1 {
+                            Err(7_u64)
+                        } else {
+                            Ok(attempts)
+                        }
+                    },
+                    |&stage| Some(stage),
+                );
+                answers.lock().push(answer);
+            }));
+        }
+        let all_wait =
+            || started.load(Ordering::SeqCst) == LANE_THREADS && lane.walks_and_turn_waits().0 == 0;
+        assert!(
+            until(all_wait),
+            "{} jobs started, {} walking",
+            started.load(Ordering::SeqCst),
+            lane.walks_and_turn_waits().0
+        );
+        assert_eq!(stages.started(), [7]);
+        let next = Arc::new(AtomicBool::new(false));
+        let ran = Arc::clone(&next);
+        lane.run(Box::new(move || ran.store(true, Ordering::SeqCst)));
+        assert!(
+            until(|| next.load(Ordering::SeqCst)),
+            "the lane's next job waited behind the held dispatches"
+        );
+        assert!(
+            answers.lock().is_empty(),
+            "a held dispatch went on before its fill"
+        );
+        assert!(stages.end(7, FillEnd::Filled));
+        assert!(until(|| answers.lock().len() == LANE_THREADS));
+        assert!(answers.lock().iter().all(|answer| *answer == Ok(2)));
+        assert_eq!(stages.started(), [7]);
+        lane.close();
+        assert!(until(|| lane.threads() == 0));
+    }
+
     /// Many turns waited for at once each go in their turn, whatever order their waits began in:
     /// each passing wakes the wait of the turn after it.
     #[test]
@@ -1265,9 +1355,6 @@ mod tests {
         assert!(until(|| quiet.threads() == 0));
     }
 
-    /// How long the lanes of the tests below keep a thread with no job.
-    const TEST_IDLE: Duration = Duration::from_millis(100);
-
     /// Runs `n` jobs on `lane` that wait at one gate, and waits until they run at once and the lane
     /// has `n` threads; the gate opened, waits until they are done.
     fn burst(lane: &Arc<Lane>, n: usize) {
@@ -1290,83 +1377,6 @@ mod tests {
         assert_eq!(lane.threads(), n, "a thread a job of the burst");
         gate.open();
         assert!(until(|| done.load(Ordering::Acquire) == n));
-    }
-
-    /// The pause after each job of [`one_at_a_time_until_one_thread`], and how many jobs it runs at
-    /// most: about 4 s of them.
-    const JOB_GAP: Duration = Duration::from_millis(5);
-    const MOST_JOBS: u32 = 800;
-
-    /// Runs jobs on `lane` one at a time, each after the one before has ended and its thread has
-    /// had [`JOB_GAP`] to wait again, until the lane has one thread left after the jobs of more
-    /// than [`TEST_IDLE`]; whether it came to that within [`MOST_JOBS`]. The threads the jobs ran
-    /// on are pushed to `ran_on`.
-    fn one_at_a_time_until_one_thread(
-        lane: &Arc<Lane>,
-        ran_on: &Mutex<Vec<std::thread::ThreadId>>,
-    ) -> bool {
-        let past_idle = u32::try_from(TEST_IDLE.as_millis() / JOB_GAP.as_millis()).unwrap() + 1;
-        for n in 0..MOST_JOBS {
-            let ended = Arc::new(AtomicUsize::new(0));
-            let (job_ended, ran) = (Arc::clone(&ended), Arc::new(Mutex::new(None)));
-            let job_ran = Arc::clone(&ran);
-            lane.run(Box::new(move || {
-                *job_ran.lock() = Some(std::thread::current().id());
-                job_ended.store(1, Ordering::Release);
-            }));
-            assert!(until(|| ended.load(Ordering::Acquire) == 1));
-            ran_on.lock().extend(ran.lock().take());
-            std::thread::sleep(JOB_GAP);
-            if n >= past_idle && lane.threads() == 1 {
-                return true;
-            }
-        }
-        false
-    }
-
-    /// Jobs that come one at a time go to the thread that went idle last, so the threads a burst
-    /// made go after the lane's idle time while the jobs go on, the budget's first: woken the
-    /// longest idle first, each of the three took a job in turn and none went.
-    #[test]
-    fn a_burst_s_threads_go_while_jobs_come_one_at_a_time() {
-        let budget = Budget::new(LANE_THREADS);
-        let lane = Lane::with_idle(4, Arc::clone(&budget), TEST_IDLE);
-        burst(&lane, 3);
-        let ran_on = Mutex::new(Vec::new());
-        assert!(
-            one_at_a_time_until_one_thread(&lane, &ran_on),
-            "{} threads stayed for jobs one at a time",
-            lane.threads()
-        );
-        assert_eq!(budget.taken(), 0, "the lane's own thread is the one left");
-        // The last jobs ran on the one thread left.
-        let ran_on = ran_on.lock();
-        let last = ran_on.last().copied();
-        assert!(ran_on.iter().rev().take(5).all(|id| Some(*id) == last));
-        drop(ran_on);
-        lane.close();
-        assert!(until(|| lane.threads() == 0));
-    }
-
-    /// A burst that comes once a lane is down to one thread grows it to [`LANE_THREADS`] again,
-    /// as the first burst did.
-    #[test]
-    fn a_burst_after_the_threads_went_grows_the_lane_to_its_limit_again() {
-        let budget = Budget::new(LANE_THREADS);
-        let lane = Lane::with_idle(5, Arc::clone(&budget), TEST_IDLE);
-        burst(&lane, LANE_THREADS);
-        assert!(one_at_a_time_until_one_thread(
-            &lane,
-            &Mutex::new(Vec::new())
-        ));
-        burst(&lane, LANE_THREADS);
-        assert_eq!(budget.taken(), LANE_THREADS - 1);
-        // With no job at all, every thread goes.
-        assert!(
-            until(|| lane.threads() == 0),
-            "the idle lane's threads stayed"
-        );
-        assert_eq!(budget.taken(), 0);
     }
 
     /// A lane's threads on a clock the tests move, kept [`KEEP`].
@@ -1455,6 +1465,35 @@ mod tests {
             assert_eq!(budget.taken(), 0, "the lane's own thread is the one left");
             clock.advance(KEEP);
             assert!(until(|| lane.threads() == 0), "the last thread stayed");
+        }
+
+        /// A burst that comes once a lane is down to one thread, its burst's others gone after
+        /// [`KEEP`] while one took the jobs, grows it to [`LANE_THREADS`] again, as the first burst
+        /// did; with no job at all, every thread goes after [`KEEP`].
+        #[test]
+        fn a_burst_after_the_threads_went_grows_the_lane_to_its_limit_again() {
+            let clock = TestClock::new();
+            let budget = Budget::new(LANE_THREADS);
+            let lane = lane_on(&clock, &budget);
+            burst(&lane, LANE_THREADS);
+            assert!(until(|| lane.counts().0 == LANE_THREADS));
+            for _ in 1..KEEP.as_secs() / 2 {
+                clock.advance(Duration::from_secs(2));
+                one_job(&lane, LANE_THREADS);
+            }
+            clock.advance(Duration::from_secs(2));
+            one_job(&lane, 1);
+            assert!(until(|| lane.threads() == 1), "the burst's others went");
+            assert_eq!(budget.taken(), 0, "the lane's own thread is the one left");
+            burst(&lane, LANE_THREADS);
+            assert_eq!(budget.taken(), LANE_THREADS - 1);
+            assert!(until(|| lane.counts().0 == LANE_THREADS));
+            clock.advance(KEEP);
+            assert!(
+                until(|| lane.threads() == 0),
+                "the idle lane's threads stayed"
+            );
+            assert_eq!(budget.taken(), 0);
         }
     }
 }

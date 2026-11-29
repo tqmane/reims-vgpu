@@ -38,17 +38,31 @@ log.workspace = true
 # it cross threads.
 parking_lot = { workspace = true, features = ["arc_lock", "send_guard"] }
 
-# The Vulkan platform (architecture 2.2), the library's only one: natively on Linux, and over
-# MoltenVK on macOS, a build for development and tests.
+# The Vulkan platform (architecture 2.2), the library's only one: natively on Linux and Windows,
+# and on macOS over Mesa's KosmicKrisp where the distribution ships it (`os/macos/rt_driver.rs`).
 reims-vgpu-vulkan.workspace = true
+# The platform's runtime, metal2vulkan-runtime: the pool's block source over it (`pool::rt_blocks`).
 metal2vulkan-runtime.workspace = true
 
-# On Windows, a file's ID and times, which name the library's build (`graphics/answers/windows.rs`).
+# On Windows, a file's ID and times, which name the library's build (`graphics/answers/windows.rs`),
+# and the lines a fault writes (`faults.rs`): its exception handler, the loader's and the unwind's
+# queries, the thread's name and stderr.
 [target.'cfg(windows)'.dependencies]
-windows-sys = { workspace = true, features = ["Win32_Foundation", "Win32_Storage_FileSystem"] }
+windows-sys = { workspace = true, features = [
+    "Win32_Foundation",
+    "Win32_Storage_FileSystem",
+    "Win32_System_Console",
+    "Win32_System_Diagnostics_Debug",
+    "Win32_System_IO",
+    "Win32_System_Kernel",
+    "Win32_System_LibraryLoader",
+    "Win32_System_Threading",
+] }
 
 [dev-dependencies]
 reims-vgpu-vulkan = { workspace = true, features = ["testkit"] }
+# A test's window, which makes the Vulkan surfaces asked of it (`graphics::rt_window`'s tests).
+ash.workspace = true
 # The tests' host calls: on Linux the guest's RAM as a host maps it (`platform::tests`), whether a
 # page is mapped, and the cost measurements' clocks and threads.
 libc.workspace = true
@@ -60,7 +74,6 @@ windows-sys = { workspace = true, features = [
     "Win32_Foundation",
     "Win32_Security",
     "Win32_System_Memory",
-    "Win32_System_Performance",
     "Win32_System_Threading",
     "Win32_System_WindowsProgramming",
 ] }

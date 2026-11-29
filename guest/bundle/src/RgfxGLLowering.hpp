@@ -89,6 +89,12 @@
  * and control stages in software. The variant keeps its module's normalized text
  * (RgfxGLLowered::stageInText), and its pipeline is one of the kernel made a kernel without the
  * input under the pipeline's descriptor (RgfxGLSpecializeStageIn).
+ * The generator declares the AIR functions a variant calls in an order that can change from one
+ * lowering of the variant to the next, in one process and across runs (measured: macOS 26.7.2,
+ * Heaven run twice in one boot on an RTX 3090: 24 of its 135 fragment variants, their
+ * air.sample_texture_* declarations in another order, no other line changed), and the bitcode
+ * writes the module's functions in its order. The declarations are put in the order of their
+ * names (RgfxGLSortDeclarations), so each lowering of a variant writes the same bytes.
  * Measured on an x86 Mac (macOS 26.7.1, Intel UHD 630 and AMD 5300M): the .metallib of each of
  * a vertex and a fragment shader's variants loads with newLibraryWithData:, makes a render
  * pipeline, and draws what the renderer's own pipeline draws (tools/gld_lower.m).
@@ -159,6 +165,11 @@ struct RgfxGLSignature {
 /// has none. True where it changed `text`; `text` is unchanged otherwise.
 bool RgfxGLNormalizeStageText(std::string &text, const RgfxGLSignature &signature);
 
+/// Puts the function declarations of `text`, a module as LLVM prints it (its lines that start
+/// "declare "), in the order of their names, each in the place of one of them, and leaves every
+/// other line where it was. True where it changed `text`; `text` is unchanged otherwise.
+bool RgfxGLSortDeclarations(std::string &text);
+
 /// Makes `text`, a GL kernel variant's normalized module (RgfxGLLowered::stageInText), a kernel
 /// that takes no patch control point input, under the stage input descriptor `in`, as the rules
 /// at RgfxGLSpecializeStageIn say. False, with `why` and `text` unchanged, where the module has no
@@ -190,6 +201,22 @@ bool RgfxGLSpecializeStageInText(std::string &text, const RgfxGLStageIn &in, std
 /// input descriptor (measured: macOS 27.0.1, the M3 Max, m3-max-30229).
 bool RgfxGLSpecializeStageIn(const std::string &stageInText, const RgfxGLStageIn &in, RgfxGLLowered &out,
                              std::string &why);
+
+/// Everything outside a variant's IR and plugin data that its lowering reads, as text, for the
+/// key a lowered variant is kept under (RgfxGLStore.hpp), in `identity`:
+///   - the build of the image that holds this code (the bundle's LC_UUID, its slice's);
+///   - the GL code generator's and the system's LLVM's paths and LC_UUIDs (the libraries
+///     RgfxLowerGLIR calls);
+///   - the OS's build (kern.osversion): the generator's own libraries (libGLVMPlugin) and its
+///     builtins, which it reads from AppleMetalOpenGLRenderer.bundle's GLDBuiltins.bc, are the
+///     sealed system volume's, which changes only with the build; and the builtins file's size
+///     and modification time besides;
+///   - the environment variables the generator names (GLDPLUGIN_OPT, GLR_ABORT_ON_UNSUPPORTED,
+///     GLR_BREAK_ON_UNSUPPORTED), each value or its absence.
+/// The lowering takes no device: what the device answered the renderer reaches the generator
+/// only through the plugin data. Computed once per process, which loads the libraries; false,
+/// with `why`, where they are not there.
+bool RgfxGLLoweringIdentity(std::string &identity, std::string &why);
 
 /// The GL IR a renderer's pointer holds: the u32 length at `ir`, then that many bytes. Writes the
 /// bytes' start and their length; false where `ir` is null.

@@ -35,8 +35,15 @@
  * which the kext serves, and at the commit of each command buffer that uses the surface, which
  * names it before its first encoder with the surface's CPU generation from the block's header
  * (rgfxIOSurfaceNameUses), so the host fills the cache where the CPU wrote the surface under a
- * read-write lock since. The texture's own CPU access takes the surface's lock, as a CPU access
- * does. Whether a block is cached is the kext's answer, the same for every holder.
+ * read-write lock since. The generation moves at the lock, not at its unlock, so a fill made
+ * while a CPU holds the surface locked for writing (a commit's, or the host's own at that
+ * generation) holds the pages mid-write; where the host took RGFX_FEATURE_SURFACE_REFILL
+ * (rgfxIOSurfaceSetRefill), the block's header holds each generation's refill record, which the
+ * kext writes at the lock with the surface's unlock seed then (the kext's RgfxSurfaceRefill.hpp),
+ * and the first commit after the unlock seed moves asks the host to fill the cache again
+ * (RGFX_SURFACE_USE_REFILL), as copy mode syncs again (below). The texture's own CPU access takes
+ * the surface's lock, as a CPU access does. Whether a block is cached is the kext's answer, the
+ * same for every holder.
  *
  * Where it does not, or the device uses no surface in place (no RGFX_FEATURE_SURFACE_PAGES), or
  * the host or the kext refuses the surface's pages, the view is a copy: the surface's own pages
@@ -44,13 +51,16 @@
  * block (RgfxRegion::acquireSurface), found by the pages of plane 0 the process maps, holding
  * every plane. Where the kext gives no shared block, the process keeps a block of its own for the
  * surface. The kext gives a surface's blocks in one mode, so every holder of a surface copied
- * copies it. Each view made, in place or a copy and why, and each copy's block, shared or the
- * process's own, is counted in the "surface copies" line the process logs (os_log, info) once a
- * minute at most while views are made or copied; the kext logs why it first refused a shared
- * block. The line also says whether the kext answers the surfaces' unlock seeds ("unlock seeds
- * on", off, or unknown before a device says), and counts the uploads made while a CPU held the
- * surface locked for writing ("mid-write"), those made again once such a CPU let go ("synced
- * again at the unlock"), and the kext's answers they took ("asks for it").
+ * copies it. Each view made, in place or a copy and why (RgfxSurfaceCopyReason, each reason by its
+ * name), and each copy's block, shared or the process's own, is counted in the "surface copies"
+ * line the process logs (os_log, info) once a minute at most while views are made or copied; the
+ * kext logs why it first refused a shared block. The line also says whether the kext answers the
+ * surfaces' unlock seeds ("unlock seeds on", off, or unknown before a device says), and counts the
+ * uploads made while a CPU held the surface locked for writing ("mid-write"), those made again
+ * once such a CPU let go ("synced again at the unlock"), and the kext's answers they took ("asks
+ * for it"); and, for cached surfaces, the uses named while the lock that moved their generation
+ * was held ("named mid-write"), the refills asked once it let go ("filled again at the unlock"),
+ * and the kext's answers they took.
  *
  * The copy holds the planes in plane order, each from a kShadowRowAlign multiple, its rows
  * kShadowRowAlign apart, as the surface's own memory holds them one after another; a header past
@@ -260,8 +270,12 @@ void rgfxIOSurfaceNoteUse(RgfxEncoder *_Nullable enc, __unsafe_unretained id _Nu
 /// At a commit: names in `enc`'s op stream, before its first encoder, each cached surface the
 /// buffer uses (rgfxIOSurfaceNoteUse) or writes (`writes`, taken from `enc`), once each
 /// (RGFX_OP_SURFACE_USE): its block, its CPU generation as the kext left it at the surface's last
-/// read-write lock, and whether the buffer writes it. The host fills the surface's device cache
-/// from its pages before the buffer's work where the cache holds an older generation. The answer
+/// read-write lock, whether the buffer writes it, and, where the process has caches filled again
+/// (rgfxIOSurfaceSetRefill), whether the read-write lock that moved the surface to that
+/// generation has been let go since its refill record was last settled (RGFX_SURFACE_USE_REFILL,
+/// the kext's RgfxSurfaceRefill.hpp). The host fills the
+/// surface's device cache from its pages before the buffer's work where the cache holds an older
+/// generation, or the use asks it again. The answer
 /// is every surface the buffer uses, taken from `enc`, for its post to name its order by
 /// (rgfxIOSurfaceNameOrder).
 std::vector<std::shared_ptr<void>> rgfxIOSurfaceNameUses(
@@ -287,6 +301,42 @@ std::vector<std::shared_ptr<void>> rgfxIOSurfaceNameOrder(
 /// Whether the process names its command buffers' order over IOSurfaces: where the device's
 /// feature word holds RGFX_FEATURE_SURFACE_ORDER, as the device is made.
 void rgfxIOSurfaceSetOrder(bool on);
+
+/// Whether the process has the host fill a cached surface's device cache again once the read-write
+/// lock that moved its generation has been let go (RGFX_SURFACE_USE_REFILL,
+/// rgfxIOSurfaceNameUses): where the device's feature word holds RGFX_FEATURE_SURFACE_REFILL and
+/// the kext answers surfaces' seeds (kRgfxKextFeatureSurfaceSeeds), as the device is made.
+void rgfxIOSurfaceSetRefill(bool on);
+
+/// Why a GPU view of a surface is a copy of its planes in a block, not its pages in place.
+enum RgfxSurfaceCopyReason : uint32_t {
+	kRgfxSurfaceCopiedAlignment,   // a plane where no host texture lies over it in place
+	kRgfxSurfaceCopiedUnsupported, // the device uses no surface in place (no SURFACE_PAGES)
+	kRgfxSurfaceCopiedRefused,     // the kext gave no block in place
+	kRgfxSurfaceCopiedNoRoom,      // the kext had no room for its block in place
+	kRgfxSurfaceCopiedUncached,    // asked no device cache where the device caches every surface,
+	                               // which the kext refuses (`uncacheable`)
+	kRgfxSurfaceCopiedHost,        // the device refused the surface's pages
+	kRgfxSurfaceCopyReasons
+};
+
+/// Whether the device uses surfaces in place: where the device's feature word holds
+/// RGFX_FEATURE_SURFACE_PAGES, as the device is made. The kext answers an ask in place it does
+/// not carry out kIOReturnUnsupported (RgfxRegion::kPagesUnsupported) for three reasons, which
+/// the copies' counts name apart by this and the ask (RgfxSurfaceCopyReason): the device uses no
+/// surface in place, an ask with no device cache where the device caches every surface, and the
+/// device's refusal of the surface's pages.
+void rgfxIOSurfaceSetPagesTaken(bool on);
+
+/// Whether the device caches every surface the kext gives in place: where the device's feature
+/// word holds RGFX_FEATURE_SURFACE_CACHE_EVERY, as the device is made. A view that is a copy is
+/// then the fallback: still made, counted by its reason (rgfxIOSurfaceCopiedViews), the first of
+/// each reason in the process logged at the default level with the surface's format and shape,
+/// and the minute's summary of copies at the default level where any was made in it.
+void rgfxIOSurfaceSetCacheEvery(bool on);
+
+/// How many GPU views of surfaces the process made as copies for `reason` (for the tests).
+uint64_t rgfxIOSurfaceCopiedViews(RgfxSurfaceCopyReason reason);
 
 /// The textures over IOSurfaces, or views of them, bound at the indexes of one stage of an
 /// encoder, so that each draw or dispatch names as written those its function writes there. A
@@ -417,7 +467,7 @@ void rgfxIOSurfaceWriteBack(const std::vector<std::shared_ptr<void>> &writes);
 bool rgfxIOSurfaceWritesInPlace(const std::vector<std::shared_ptr<void>> &writes);
 
 /// How many textures over `surface` were answered nil for `cause` ("arguments", "plane",
-/// "plane shape", "region", "buffer", "origin", "resource id", "create", "texture"), and the
+/// "plane shape", "view", "region", "buffer", "origin", "resource id", "create", "texture"), and the
 /// "RGFX:" line logged for the first, without the prefix (for the tests): 0 and empty where none
 /// was.
 uint64_t rgfxIOSurfaceNilLog(IOSurfaceRef _Nullable surface, const char *_Nonnull cause,
@@ -428,5 +478,14 @@ uint64_t rgfxIOSurfaceNilLog(IOSurfaceRef _Nullable surface, const char *_Nonnul
 /// write-back at its completion takes the view's lock before the buffer's writes retire, and a
 /// CPU lock of the surface waits for them in the kext, so such a lock waited out the kext's wait.
 uint64_t rgfxIOSurfaceLocksUnderView(void);
+
+/// How many views of surfaces the process found not to lay out their surface's planes as they are
+/// now, as a texture over the surface was asked (RgfxIOSurface.mm, describes; for the tests). Each
+/// gave way to a new view; the first few are logged with the surface as the view was made of it.
+uint64_t rgfxIOSurfaceStaleViews(void);
+
+/// Leaves the live view of `surface` laying out its first `keep` planes alone, as a view made of
+/// the surface as it no longer is would (for the tests).
+void rgfxIOSurfaceKeepViewPlanesForTests(IOSurfaceRef _Nonnull surface, size_t keep);
 
 #endif // RGFX_IOSURFACE_H_

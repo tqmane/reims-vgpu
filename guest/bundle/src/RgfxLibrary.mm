@@ -39,12 +39,13 @@
 #include "RgfxMetallibWriter.hpp"
 #include "RgfxRegion.hpp"
 #include "RgfxSerializer.hpp"
+#include "RgfxLog.hpp"
 
 namespace {
 
 // One entry of a .metallib's function list: the entry point, its stage, its HASH tag (the
-// SHA-256 of its bitcode) when the entry has one, and the constants its public metadata declares
-// (`haveConstants` where that table was read).
+// SHA-256 of its bitcode) when the entry has one, and the constants and stage input attributes its
+// public metadata declares (`haveConstants` and `haveAttributes` where they were read).
 struct MetallibFunction {
 	std::string name;
 	MTLFunctionType type;
@@ -56,6 +57,8 @@ struct MetallibFunction {
 	bool haveConstants = false;
 	uint8_t tess = 0; // the TESS tag of a post-tessellation vertex function (rgfxPatchOf)
 	bool hasTess = false;
+	std::vector<RgfxStageAttributeDecl> attributes; // its stage input attributes (VATT, VATY),
+	bool haveAttributes = false;                    //   where its public metadata read
 	bool exported = false; // a dynamic library's exported function: TYPE 3 (metallibStage)
 };
 
@@ -237,8 +240,10 @@ bool readMetallibFunctions(const uint8_t *p, size_t n, std::vector<MetallibFunct
 			t += 6 + static_cast<uint64_t>(size);
 		}
 		if (!f.name.empty()) {
-			if (f.haveOffsets)
+			if (f.haveOffsets) {
 				f.haveConstants = rgfxReadConstantTable(p, n, f.publicOffset, f.constants);
+				f.haveAttributes = rgfxReadStageAttributes(p, n, f.publicOffset, f.attributes);
+			}
 			out.push_back(std::move(f));
 		}
 		q = end;
@@ -437,6 +442,7 @@ struct LibraryToolState {
 	RgfxShadowMaker _shadowMaker;
 	id<MTLLibrary> _shadow;                   // Metal's own over _source, made on first use
 	BOOL _shadowTried;
+	BOOL _shadowAdopted;                      // whether _shadow was given (rgfxAdoptShadow:)
 	BOOL _madeFromURL; // newLibraryWithURL:'s, which Metal does not serialize
 	NSString *_fileName; // the last part of newLibraryWithURL:'s URL, nil for any other
 	NSURL *_url;         // newLibraryWithURL:'s URL, nil for any other
@@ -648,6 +654,8 @@ static bool rgfxMetallibIsDynamic(const uint8_t *bytes, size_t length)
 			rgfxPatchOf(entry->tess, &patchType, &controlPoints);
 			[fn rgfxSetPatchType:patchType controlPointCount:controlPoints];
 		}
+		if (entry->haveAttributes)
+			[fn rgfxSetDeclaredStageAttributes:entry->attributes];
 		if (entry->type == MTLFunctionTypeVertex || entry->type == MTLFunctionTypeFragment ||
 		    entry->type == MTLFunctionTypeKernel)
 			[fn rgfxSetAirFunction:[self rgfxAirFunctionNamed:entry->name]];
@@ -747,9 +755,9 @@ bool rgfxAirUnreadFirstLog(const std::string &name)
 			air = std::shared_ptr<const RgfxAirFunction>(module, named);
 	}
 	if (air == nullptr && why != nullptr && rgfxAirUnreadFirstLog(name))
-		NSLog(@"RGFX: %s: no arguments read (%s): the textures it binds are taken as written "
-		      @"where their usage has ShaderWrite (logged once a process)",
-		      name.c_str(), why);
+		rgfxLogLine(@"RGFX: %s: no arguments read (%s): the textures it binds are taken as written "
+		            @"where their usage has ShaderWrite (logged once a process)",
+		            name.c_str(), why);
 	_air.emplace(name, air);
 	return air;
 }
@@ -787,8 +795,8 @@ bool rgfxAirUnreadFirstLog(const std::string &name)
 	}
 	static char site;
 	if (entries == nullptr && why != nullptr && rgfxLogFirst(&site, rgfxLogKindOf(why)))
-		NSLog(@"RGFX: %s: its nodes were not read (%s): pipelines of it answer no reflection",
-		      name.c_str(), why);
+		rgfxLogLine(@"RGFX: %s: its nodes were not read (%s): pipelines of it answer no reflection",
+		            name.c_str(), why);
 	_entries.emplace(name, entries);
 	return entries;
 }
@@ -820,9 +828,9 @@ bool rgfxAirUnreadFirstLog(const std::string &name)
 		why = "it has a type the reader does not know";
 	if ((visible == nullptr || visible->signature == RgfxAirVisible::Signature::Unknown) && why != nullptr &&
 	    rgfxAirUnreadFirstLog(name))
-		NSLog(@"RGFX: %s: no signature read (%s): Metal's own function answers its reflection "
-		      @"(logged once a process)",
-		      name.c_str(), why);
+		rgfxLogLine(@"RGFX: %s: no signature read (%s): Metal's own function answers its reflection "
+		            @"(logged once a process)",
+		            name.c_str(), why);
 	_visible.emplace(name, visible);
 	return visible;
 }
@@ -1047,8 +1055,8 @@ rgfxDeclaredConstants(const std::vector<RgfxConstantDecl> &decls)
 		if (overlap != nil) {
 			static char site;
 			if (rgfxLogFirst(&site))
-				NSLog(@"RGFX: function %@ refused, as Metal refuses it: %@ (logged once a process)", name,
-				      overlap.localizedDescription);
+				rgfxLogLine(@"RGFX: function %@ refused, as Metal refuses it: %@ (logged once a process)", name,
+				            overlap.localizedDescription);
 			if (error)
 				*error = overlap;
 			return nil;
@@ -1145,6 +1153,13 @@ rgfxDeclaredConstants(const std::vector<RgfxConstantDecl> &decls)
 	std::lock_guard<std::mutex> hold(_shadowLock);
 	_shadow = shadow;
 	_shadowTried = YES;
+	_shadowAdopted = YES;
+}
+
+- (id<MTLLibrary>)rgfxAdoptedShadow
+{
+	std::lock_guard<std::mutex> hold(_shadowLock);
+	return _shadowAdopted ? _shadow : nil;
 }
 
 - (id<MTLLibrary>)rgfxShadow

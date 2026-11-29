@@ -4,7 +4,7 @@
 //! A pool reads its frames back in one of these ways, the first that its
 //! driver serves:
 //! - **staged**: a video-processing run copies the whole surface on the GPU
-//!   into a linear surface over [`HostMemory`] of ours, and the CPU copies
+//!   into a linear surface over `HostMemory` of ours, and the CPU copies
 //!   the frame's rectangle out of that cached memory;
 //! - **an image**: `vaGetImage` into an image of the pool's format, mapped
 //!   and copied out;
@@ -17,15 +17,18 @@
 //! surface's own dma-buf and reads it with streaming loads.
 //!
 use std::collections::HashMap;
+#[cfg(unix)]
 use std::os::fd::{AsRawFd, FromRawFd, OwnedFd, RawFd};
 use std::sync::atomic::{AtomicU8, Ordering};
 use std::time::Duration;
 
+use crate::core::backend::Chroma;
 use crate::core::runtime::MonoTime;
 
 use super::caps::{Config, Context, Entrypoint, Profile};
 use super::display::{Display, Error, check};
 use super::ffi;
+#[cfg(unix)]
 use super::host_memory::HostMemory;
 use super::surface::{Rect, SurfaceFormat};
 use super::vpp_ffi as vpp;
@@ -108,14 +111,159 @@ pub(crate) fn asked() -> Option<ReadbackWay> {
 
 /// The bytes a row and the rows of `rect`'s two planes: luma, then the
 /// interleaved chroma, whose last pair and row an odd width or height
-/// shares with its last luma column or row.
+/// shares with its last luma column or row; for a packed format, its one
+/// plane's pixels, whole pairs of them for 4:2:2 (`packed_row_bytes`), and no
+/// second plane.
 pub(crate) fn plane_extents(format: SurfaceFormat, rect: Rect) -> [(usize, usize); 2] {
     let sample = format.bytes_per_sample();
     let (width, height) = (to_usize(rect.width), to_usize(rect.height));
+    if format.planes() == 1 {
+        return [(packed_row_bytes(format, width), height), (0, 0)];
+    }
     [
         (width * sample, height),
         (width.div_ceil(2) * 2 * sample, height.div_ceil(2)),
     ]
+}
+
+/// The bytes `width` pixels of a packed format take in a row: a 4:2:2 format's
+/// pixels in whole pairs, the last one's too where the width is odd.
+fn packed_row_bytes(format: SurfaceFormat, width: usize) -> usize {
+    let pixel = format.first_plane_bytes_per_pixel();
+    match format.chroma() {
+        Chroma::Yuv422 => width.div_ceil(2) * 2 * pixel,
+        Chroma::Yuv420 | Chroma::Yuv444 => width * pixel,
+    }
+}
+
+/// The Cb and Cr pairs one row of `width` pixels of a packed format gives:
+/// one for each two pixels of 4:2:2, the last one's too where the width is
+/// odd, and one a pixel of 4:4:4.
+pub(crate) fn packed_pairs(format: SurfaceFormat, width: usize) -> usize {
+    match format.chroma() {
+        Chroma::Yuv422 => width.div_ceil(2),
+        Chroma::Yuv420 | Chroma::Yuv444 => width,
+    }
+}
+
+/// Splits `rect` of a packed plane of `format` in `bytes`, at `plane`'s
+/// offset with its pitch, into two destinations, each with its stride: the
+/// luma, and the chroma, each pair's Cb then Cr, as CoreVideo's two-plane
+/// formats of the chroma format and depth lay them out: a byte a sample at 8
+/// bits; deeper, a little-endian 16-bit word, its bits at the top, as the
+/// sources' 16-bit words already hold them and Y410's 10-bit fields are moved
+/// to. Each source row is first read whole into a row of the caller's with
+/// `copy` (streaming loads where the bytes are a mapping of video memory),
+/// then split. A 4:2:2 `rect.x` is even, so its rows start on a pair.
+pub(crate) fn split_packed(
+    bytes: &[u8],
+    format: SurfaceFormat,
+    (offset, pitch): (usize, usize),
+    rect: Rect,
+    destinations: [(&mut [u8], usize); 2],
+    copy: fn(&mut [u8], &[u8]),
+) -> Result<(), Error> {
+    fn destination(plane: &mut [u8], row: usize, stride: usize, len: usize) -> Option<&mut [u8]> {
+        let start = row.checked_mul(stride)?;
+        plane.get_mut(start..start.checked_add(len)?)
+    }
+    let short = || Error::Unsupported("an image smaller than its pitches".into());
+    let too_small = || Error::PlaneTooSmall("destination");
+    if format.planes() != 1 || (format.chroma() == Chroma::Yuv422 && rect.x % 2 != 0) {
+        return Err(Error::Unsupported(format!(
+            "splitting {} pixels from column {}",
+            format.name(),
+            rect.x
+        )));
+    }
+    let [(y, y_stride), (cbcr, cbcr_stride)] = destinations;
+    let width = to_usize(rect.width);
+    let sample = format.bytes_per_sample();
+    let luma_bytes = width.checked_mul(sample).ok_or_else(short)?;
+    let pairs = packed_pairs(format, width);
+    let chroma_bytes = pairs.checked_mul(2 * sample).ok_or_else(short)?;
+    let x = (to_usize(rect.x))
+        .checked_mul(format.first_plane_bytes_per_pixel())
+        .ok_or_else(short)?;
+    let mut row_bytes = vec![0u8; packed_row_bytes(format, width)];
+    for row in 0..to_usize(rect.height) {
+        let src = to_usize(rect.y)
+            .checked_add(row)
+            .and_then(|row| row.checked_mul(pitch))
+            .and_then(|start| start.checked_add(offset)?.checked_add(x))
+            .and_then(|start| bytes.get(start..start.checked_add(row_bytes.len())?))
+            .ok_or_else(short)?;
+        copy(&mut row_bytes, src);
+        let luma = destination(y, row, y_stride, luma_bytes).ok_or_else(too_small)?;
+        let chroma = destination(cbcr, row, cbcr_stride, chroma_bytes).ok_or_else(too_small)?;
+        split_row(format, &row_bytes, luma, chroma);
+    }
+    Ok(())
+}
+
+/// One row of [`split_packed`]: `packed`'s pixels into `luma`'s samples and
+/// `chroma`'s pairs, as many as each holds.
+fn split_row(format: SurfaceFormat, packed: &[u8], luma: &mut [u8], chroma: &mut [u8]) {
+    match format {
+        SurfaceFormat::Xyuv => {
+            let (pixels, _) = packed.as_chunks::<4>();
+            for (sample, pixel) in luma.iter_mut().zip(pixels) {
+                *sample = pixel[2];
+            }
+            for (pair, pixel) in chroma.as_chunks_mut::<2>().0.iter_mut().zip(pixels) {
+                *pair = [pixel[1], pixel[0]];
+            }
+        }
+        // Y0, Cb, Y1, Cr.
+        SurfaceFormat::Yuy2 => {
+            let (groups, _) = packed.as_chunks::<4>();
+            for (samples, group) in luma.chunks_mut(2).zip(groups) {
+                for (sample, y) in samples.iter_mut().zip([group[0], group[2]]) {
+                    *sample = y;
+                }
+            }
+            for (pair, group) in chroma.as_chunks_mut::<2>().0.iter_mut().zip(groups) {
+                *pair = [group[1], group[3]];
+            }
+        }
+        // As YUY2, in 16-bit words.
+        SurfaceFormat::Y210 | SurfaceFormat::Y212 => {
+            let (groups, _) = packed.as_chunks::<8>();
+            for (samples, group) in luma.chunks_mut(4).zip(groups) {
+                let (y0, y1) = ([group[0], group[1]], [group[4], group[5]]);
+                for (sample, y) in samples.chunks_mut(2).zip([y0, y1]) {
+                    sample.copy_from_slice(&y[..sample.len()]);
+                }
+            }
+            for (pair, group) in chroma.as_chunks_mut::<4>().0.iter_mut().zip(groups) {
+                *pair = [group[2], group[3], group[6], group[7]];
+            }
+        }
+        // Cb, Y and Cr in 10-bit fields of a 32-bit word, moved to the top of 16 bits.
+        SurfaceFormat::Y410 => {
+            let (pixels, _) = packed.as_chunks::<4>();
+            let field = |w: u32, at: u32| ((((w >> at) & 0x3ff) as u16) << 6).to_le_bytes();
+            for (sample, pixel) in luma.as_chunks_mut::<2>().0.iter_mut().zip(pixels) {
+                *sample = field(u32::from_le_bytes(*pixel), 10);
+            }
+            for (pair, pixel) in chroma.as_chunks_mut::<4>().0.iter_mut().zip(pixels) {
+                let w = u32::from_le_bytes(*pixel);
+                let (cb, cr) = (field(w, 0), field(w, 20));
+                *pair = [cb[0], cb[1], cr[0], cr[1]];
+            }
+        }
+        // Cb, Y, Cr and alpha, in 16-bit words.
+        SurfaceFormat::Y412 => {
+            let (pixels, _) = packed.as_chunks::<8>();
+            for (sample, pixel) in luma.as_chunks_mut::<2>().0.iter_mut().zip(pixels) {
+                *sample = [pixel[2], pixel[3]];
+            }
+            for (pair, pixel) in chroma.as_chunks_mut::<4>().0.iter_mut().zip(pixels) {
+                *pair = [pixel[0], pixel[1], pixel[4], pixel[5]];
+            }
+        }
+        SurfaceFormat::Nv12 | SurfaceFormat::P010 | SurfaceFormat::P012 => {}
+    }
 }
 
 /// Copies `rect` out of `bytes`, whose planes are at `offsets` with
@@ -205,7 +353,7 @@ fn copy_streaming_sse41(dst: &mut [u8], src: &[u8]) {
     dst[i..len].copy_from_slice(&src[i..len]);
 }
 
-/// A format a [`HostSurface`] is laid out in: the decoders' two.
+/// A format a `HostSurface` is laid out in: the decoders' two.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum HostFormat {
     /// `VA_FOURCC_NV12`: luma, then the chroma pairs.
@@ -215,11 +363,12 @@ pub(crate) enum HostFormat {
 }
 
 impl HostFormat {
-    /// The decoders' format's.
-    pub(crate) fn of(format: SurfaceFormat) -> Self {
+    /// The decoders' format's; `None` for the others, which no host surface is of.
+    pub(crate) fn of(format: SurfaceFormat) -> Option<Self> {
         match format {
-            SurfaceFormat::Nv12 => Self::Nv12,
-            SurfaceFormat::P010 => Self::P010,
+            SurfaceFormat::Nv12 => Some(Self::Nv12),
+            SurfaceFormat::P010 => Some(Self::P010),
+            _ => None,
         }
     }
 
@@ -239,7 +388,7 @@ impl HostFormat {
         }
     }
 
-    /// Where each plane of a [`HostSurface`] of `width` by `height` is, its
+    /// Where each plane of a `HostSurface` of `width` by `height` is, its
     /// offset and pitch, and the bytes of the whole: each plane's rows
     /// 256-byte aligned, and each plane at a page and a whole number of the
     /// first plane's rows from its first byte, as iHD writes a chroma plane
@@ -278,6 +427,7 @@ impl HostFormat {
 /// the GPU writes and the CPU reads cached: the staged copy back's. Each
 /// plane's rows are 256-byte aligned, as AMD's linear surfaces need, and
 /// each plane starts at a page.
+#[cfg(unix)]
 pub(crate) struct HostSurface {
     display: Display,
     surface: ffi::VASurfaceID,
@@ -286,6 +436,7 @@ pub(crate) struct HostSurface {
     planes: Vec<(usize, usize)>,
 }
 
+#[cfg(unix)]
 impl HostSurface {
     /// A surface of `format`, `width` by `height`, imported from host
     /// memory made for it: refused where the memory cannot be made, as
@@ -340,6 +491,7 @@ impl HostSurface {
     }
 }
 
+#[cfg(unix)]
 impl Drop for HostSurface {
     fn drop(&mut self) {
         // Made behind the display's calls in hand; the driver holds the
@@ -353,6 +505,7 @@ impl Drop for HostSurface {
 /// pitches: refused where the descriptor's 32-bit fields cannot hold them,
 /// or where the driver refuses the import. The driver holds what it
 /// imports until it destroys the surface, so `fd` may be closed after.
+#[cfg(unix)]
 fn import(
     display: &Display,
     format: HostFormat,
@@ -431,6 +584,7 @@ fn import(
 /// `surface`'s memory, exported for reading (`vaExportSurfaceHandle`, its
 /// layers composed into one): the descriptor, and its objects' dma-bufs,
 /// owned.
+#[cfg(unix)]
 fn export(
     display: &Display,
     surface: ffi::VASurfaceID,
@@ -460,6 +614,7 @@ fn export(
 
 /// The staged way back: a [`HostSurface`] of the pool's format, and a
 /// video-processing context that copies a decode surface into it.
+#[cfg(unix)]
 pub(crate) struct Staging {
     /// Destroyed before the surface and the memory under it: the fields
     /// drop in their order.
@@ -467,6 +622,7 @@ pub(crate) struct Staging {
     host: HostSurface,
 }
 
+#[cfg(unix)]
 impl Staging {
     /// A staging surface for `width` by `height` frames of `format`.
     pub(crate) fn new(
@@ -475,7 +631,9 @@ impl Staging {
         width: u32,
         height: u32,
     ) -> Result<Self, Error> {
-        let host = HostSurface::new(display, HostFormat::of(format), width, height)?;
+        let host_format = HostFormat::of(format)
+            .ok_or_else(|| Error::Unsupported(format!("no host surface of {}", format.name())))?;
+        let host = HostSurface::new(display, host_format, width, height)?;
         let context = Config::new(display, Profile::NONE, Entrypoint::VIDEO_PROC, &mut [])
             .and_then(|config| Context::new(display, config, width, height, &mut [host.surface]))?;
         Ok(Self {
@@ -583,10 +741,12 @@ pub(crate) fn destroy_surface(display: &Display, mut surface: ffi::VASurfaceID) 
 /// The `mapped` way back, for comparison: each decode surface's own
 /// dma-buf, mapped once, read with streaming loads.
 #[derive(Default)]
+#[cfg(unix)]
 pub(crate) struct Mappings {
     by_surface: HashMap<ffi::VASurfaceID, Mapping>,
 }
 
+#[cfg(unix)]
 struct Mapping {
     fd: OwnedFd,
     map: *mut u8,
@@ -595,8 +755,10 @@ struct Mapping {
 }
 
 // SAFETY: a read-only mapping of the dma-buf, owned by this value.
+#[cfg(unix)]
 unsafe impl Send for Mapping {}
 
+#[cfg(unix)]
 unsafe extern "C" {
     fn mmap(
         address: *mut core::ffi::c_void,
@@ -618,6 +780,7 @@ const DMA_BUF_SYNC_READ: u64 = 1;
 const DMA_BUF_SYNC_START: u64 = 0;
 const DMA_BUF_SYNC_END: u64 = 1 << 2;
 
+#[cfg(unix)]
 impl Mapping {
     /// The surface's own dma-buf, mapped: refused, with its layout, where
     /// it is not one linear dma-buf.
@@ -659,6 +822,7 @@ impl Mapping {
     }
 }
 
+#[cfg(unix)]
 impl Drop for Mapping {
     fn drop(&mut self) {
         // SAFETY: the mapping made in `Mappings::read`, unmapped once.
@@ -666,6 +830,7 @@ impl Drop for Mapping {
     }
 }
 
+#[cfg(unix)]
 impl Mappings {
     /// Begins a read of `surface` through its own mapping, made on first
     /// use: its bytes, its planes' offsets and pitches, and the dma-buf's
@@ -697,6 +862,7 @@ impl Mappings {
 
 /// A read [`Mappings::begin_read`] began: the surface's bytes, its planes'
 /// offsets and pitches, and the dma-buf whose read [`end_read`] ends.
+#[cfg(unix)]
 pub(crate) struct MappedRead<'a> {
     pub(crate) bytes: &'a [u8],
     pub(crate) planes: [(usize, usize); 2],
@@ -704,11 +870,13 @@ pub(crate) struct MappedRead<'a> {
 }
 
 /// Ends a read [`Mappings::begin_read`] began of the dma-buf `fd`.
+#[cfg(unix)]
 pub(crate) fn end_read(fd: RawFd) {
     sync(fd, DMA_BUF_SYNC_END | DMA_BUF_SYNC_READ);
 }
 
 /// `DMA_BUF_IOCTL_SYNC` of the dma-buf `fd` with `flags`.
+#[cfg(unix)]
 fn sync(fd: RawFd, flags: u64) {
     // SAFETY: a dma-buf's descriptor and a `struct dma_buf_sync`.
     unsafe { ioctl(fd, DMA_BUF_IOCTL_SYNC, &raw const flags) };
@@ -718,9 +886,74 @@ fn to_usize(value: u32) -> usize {
     usize::try_from(value).unwrap_or(usize::MAX)
 }
 
+/// The staged way back on Windows: none, as Windows makes no dma-buf to import host memory of
+/// ours as a surface; a pool's frames come back through images there.
+#[cfg(windows)]
+pub(crate) enum Staging {}
+
+#[cfg(windows)]
+impl Staging {
+    /// Refused: the host imports no memory of ours as a surface.
+    pub(crate) fn new(
+        _display: &Display,
+        _format: SurfaceFormat,
+        _width: u32,
+        _height: u32,
+    ) -> Result<Self, Error> {
+        Err(Error::Unsupported(
+            "a staged copy back: this host makes no dma-buf to import host memory".to_owned(),
+        ))
+    }
+
+    /// The staging surface.
+    pub(crate) fn surface(&self) -> ffi::VASurfaceID {
+        match *self {}
+    }
+
+    /// Never called: no staging is made.
+    pub(crate) fn stage(
+        &self,
+        _source: ffi::VASurfaceID,
+        _deadline: MonoTime,
+    ) -> Result<(), Error> {
+        match *self {}
+    }
+
+    /// Never called: no staging is made.
+    pub(crate) fn bytes(&self) -> (&[u8], [(usize, usize); 2]) {
+        match *self {}
+    }
+}
+
+/// Reads of a decode surface's own dma-buf, on Windows: none, as it makes no dma-buf.
+#[cfg(windows)]
+#[derive(Default)]
+pub(crate) struct Mappings {}
+
+#[cfg(windows)]
+impl Mappings {
+    /// Refused: the host makes no dma-buf of a surface.
+    pub(crate) fn begin_read(
+        &mut self,
+        _display: &Display,
+        _surface: ffi::VASurfaceID,
+    ) -> Result<MappedRead<'_>, Error> {
+        Err(Error::Unsupported(
+            "a mapped read: this host makes no dma-buf of a surface".to_owned(),
+        ))
+    }
+}
+
+/// A read of a surface's own dma-buf, which Windows never begins.
+#[cfg(windows)]
+pub(crate) struct MappedRead<'a> {
+    pub(crate) bytes: &'a [u8],
+    pub(crate) planes: [(usize, usize); 2],
+}
+
 #[cfg(test)]
 mod tests {
-    use super::{HostFormat, Rect, SurfaceFormat, copy_rect, copy_row};
+    use super::{HostFormat, Rect, SurfaceFormat, copy_rect, copy_row, split_packed};
     use crate::vaapi::va::display::Error;
 
     /// An NV12 frame of 4x4 in 8 bytes a row: luma 0 to 31, then chroma
@@ -752,6 +985,163 @@ mod tests {
         assert!(copied.is_ok());
         assert_eq!(y, [18, 19, 26, 27]);
         assert_eq!(uv, [110, 111]);
+    }
+
+    /// An XYUV plane's rectangle splits into luma and the Cb/Cr pairs, Cb first: each pixel's
+    /// bytes are Cr, Cb, Y and one unused, in that order.
+    #[test]
+    fn an_xyuv_rectangle_splits_into_luma_and_cb_cr_pairs() {
+        // 3x2 pixels at 16 bytes a row, from byte 4: pixel (x, y) is Cr 40 + n, Cb 20 + n,
+        // Y n, X 0xff, n = 3y + x.
+        let mut bytes = vec![0xee; 4 + 32];
+        for n in 0..6u8 {
+            let at = 4 + usize::from(n / 3) * 16 + usize::from(n % 3) * 4;
+            bytes[at..at + 4].copy_from_slice(&[40 + n, 20 + n, n, 0xff]);
+        }
+        let (mut y, mut cbcr) = (vec![0; 2 * 3], vec![0; 2 * 5]);
+        let split = split_packed(
+            &bytes,
+            SurfaceFormat::Xyuv,
+            (4, 16),
+            rect(1, 0, 2, 2),
+            [(&mut y, 3), (&mut cbcr, 5)],
+            copy_row,
+        );
+        assert!(split.is_ok());
+        // The second and third columns; past each row's bytes, the strides' spare bytes stay.
+        assert_eq!(y, [1, 2, 0, 4, 5, 0]);
+        assert_eq!(cbcr, [21, 41, 22, 42, 0, 24, 44, 25, 45, 0]);
+        // A crop past the plane, and destinations too small, are refused.
+        let (mut y, mut cbcr) = (vec![0; 6], vec![0; 12]);
+        let past = split_packed(
+            &bytes,
+            SurfaceFormat::Xyuv,
+            (4, 16),
+            rect(0, 1, 3, 2),
+            [(&mut y, 3), (&mut cbcr, 6)],
+            copy_row,
+        );
+        assert!(matches!(past, Err(Error::Unsupported(_))));
+        let (mut y, mut cbcr) = (vec![0; 6], vec![0; 7]);
+        let small = split_packed(
+            &bytes,
+            SurfaceFormat::Xyuv,
+            (4, 16),
+            rect(0, 0, 3, 2),
+            [(&mut y, 3), (&mut cbcr, 6)],
+            copy_row,
+        );
+        assert!(matches!(small, Err(Error::PlaneTooSmall(_))));
+    }
+
+    /// Splits a packed plane of `format`, `pixels` of its row's bytes from byte 2 at `pitch`,
+    /// two rows, from column `x`, `width` wide, into planes of exactly their rows' bytes.
+    fn split(
+        format: SurfaceFormat,
+        row: &[u8],
+        pitch: usize,
+        (x, width): (u32, u32),
+    ) -> Result<(Vec<u8>, Vec<u8>), Error> {
+        let mut bytes = vec![0xee; 2 + 2 * pitch];
+        for r in 0..2 {
+            bytes[2 + r * pitch..2 + r * pitch + row.len()].copy_from_slice(row);
+        }
+        let sample = format.bytes_per_sample();
+        let pairs = super::packed_pairs(format, width as usize);
+        let (y_row, cbcr_row) = (width as usize * sample, pairs * 2 * sample);
+        let (mut y, mut cbcr) = (vec![0; 2 * y_row], vec![0; 2 * cbcr_row]);
+        split_packed(
+            &bytes,
+            format,
+            (2, pitch),
+            rect(x, 0, width, 2),
+            [(&mut y, y_row), (&mut cbcr, cbcr_row)],
+            copy_row,
+        )?;
+        assert_eq!(
+            (y[..y_row].to_vec(), cbcr[..cbcr_row].to_vec()),
+            (y[y_row..].to_vec(), cbcr[cbcr_row..].to_vec())
+        );
+        y.truncate(y_row);
+        cbcr.truncate(cbcr_row);
+        Ok((y, cbcr))
+    }
+
+    /// YUY2's Y0, Cb, Y1, Cr bytes, and Y210's and Y212's 16-bit words in that order, split into
+    /// luma and a Cb/Cr pair for each two pixels; an odd width takes its last pair's first
+    /// luma sample alone.
+    #[test]
+    fn a_4_2_2_rectangle_splits_into_luma_and_a_pair_for_two_pixels() -> Result<(), Error> {
+        let row = [10, 20, 11, 30, 12, 21, 13, 31];
+        let (y, cbcr) = split(SurfaceFormat::Yuy2, &row, 12, (0, 4))?;
+        assert_eq!((y, cbcr), (vec![10, 11, 12, 13], vec![20, 30, 21, 31]));
+        let (y, cbcr) = split(SurfaceFormat::Yuy2, &row, 12, (2, 1))?;
+        assert_eq!((y, cbcr), (vec![12], vec![21, 31]));
+        let words: Vec<u8> = [
+            0x1000u16, 0x2040, 0x1100, 0x3080, 0x1200, 0x20c0, 0x1300, 0x3100,
+        ]
+        .iter()
+        .flat_map(|w| w.to_le_bytes())
+        .collect();
+        for format in [SurfaceFormat::Y210, SurfaceFormat::Y212] {
+            let (y, cbcr) = split(format, &words, 20, (0, 3))?;
+            assert_eq!(y, [0x00, 0x10, 0x00, 0x11, 0x00, 0x12]);
+            assert_eq!(cbcr, [0x40, 0x20, 0x80, 0x30, 0xc0, 0x20, 0x00, 0x31]);
+        }
+        // A first column inside a pair is refused.
+        assert!(matches!(
+            split(SurfaceFormat::Yuy2, &row, 12, (1, 2)),
+            Err(Error::Unsupported(_))
+        ));
+        Ok(())
+    }
+
+    /// Y410's 10-bit fields, Cb in bits 0 to 9, Y in 10 to 19 and Cr in 20 to 29, land at the
+    /// top of 16-bit words, as P010's and CoreVideo's `x444`'s samples lie; Y412's 16-bit Cb, Y,
+    /// Cr and alpha words land as they are.
+    #[test]
+    fn a_4_4_4_rectangle_of_deep_samples_splits_into_16_bit_words() -> Result<(), Error> {
+        let pixel = |cb: u32, y: u32, cr: u32| (3 << 30 | cr << 20 | y << 10 | cb).to_le_bytes();
+        let row: Vec<u8> = [pixel(0x3ff, 64, 512), pixel(1, 940, 0)].concat();
+        let (y, cbcr) = split(SurfaceFormat::Y410, &row, 12, (0, 2))?;
+        let words = |w: &[u16]| -> Vec<u8> { w.iter().flat_map(|w| w.to_le_bytes()).collect() };
+        assert_eq!(y, words(&[64 << 6, 940 << 6]));
+        assert_eq!(cbcr, words(&[0x3ff << 6, 512 << 6, 1 << 6, 0]));
+        let row = words(&[
+            0x1230, 0x4560, 0x7890, 0xfff0, 0xabc0, 0xdef0, 0x0120, 0xfff0,
+        ]);
+        let (y, cbcr) = split(SurfaceFormat::Y412, &row, 20, (0, 2))?;
+        assert_eq!(y, words(&[0x4560, 0xdef0]));
+        assert_eq!(cbcr, words(&[0x1230, 0x7890, 0xabc0, 0x0120]));
+        Ok(())
+    }
+
+    /// A two-plane format, given as packed, is refused, as is a pitch whose rows wrap: none
+    /// indexes out of its slices.
+    #[test]
+    fn a_packed_split_of_a_planar_format_or_a_wrapping_pitch_is_refused() {
+        let bytes = vec![0; 64];
+        let (mut y, mut cbcr) = (vec![0; 8], vec![0; 8]);
+        let planar = split_packed(
+            &bytes,
+            SurfaceFormat::P012,
+            (0, 16),
+            rect(0, 0, 2, 2),
+            [(&mut y, 4), (&mut cbcr, 4)],
+            copy_row,
+        );
+        assert!(matches!(planar, Err(Error::Unsupported(_))));
+        for (offset, pitch) in [(0, usize::MAX), (usize::MAX, 16)] {
+            let wraps = split_packed(
+                &bytes,
+                SurfaceFormat::Y410,
+                (offset, pitch),
+                rect(0, 0, 1, 2),
+                [(&mut y, 4), (&mut cbcr, 4)],
+                copy_row,
+            );
+            assert!(matches!(wraps, Err(Error::Unsupported(_))));
+        }
     }
 
     #[test]

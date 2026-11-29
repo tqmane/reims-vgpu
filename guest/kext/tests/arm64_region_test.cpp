@@ -2,6 +2,7 @@
 // Makefile's rule for this test): a process's page is 16 KiB, so a window's span and a block are
 // whole 16 KiB pages, and no write-combined part is offered, so every span is mapped write-back.
 #include "RgfxBlockTable.hpp"
+#include "RgfxPat.hpp"
 #include "RgfxSurfaceBlocks.hpp"
 #include "RgfxWindowSpans.hpp"
 
@@ -41,12 +42,19 @@ std::string readFile(const char *path)
 // The length each mapSpan and unmapSpan call of `path` passes, its text from the call's first
 // comma to its closing parenthesis, is a span's: rounded by rgfxWindowSpanLength, or one of the
 // lengths that are whole window pages already, a block's as allocated (`bytes`, `bytes -
-// combined` and `combined`, split by rgfxWindowWriteBackPart) and a grant's of the scanout
-// (`scanout->length`, `g.length`), which currentScanout rounds.
+// combined` and `combined`, split by rgfxWindowWriteBackPart), a new block's zeroed spans
+// (`spans[i].length`, rgfxBlockZeroSpans's split of its bytes by rgfxWindowWriteBackPart, and
+// `span.length`, rgfxSurfaceZeroSpan's rgfxWindowSpanLength; block_zero_test checks both), and a
+// grant's of the scanout (`scanout->length`, `g.length`), which currentScanout rounds.
 void spansRounded(const char *path)
 {
 	const std::string source = readFile(path);
-	const char *const whole[] = {"bytes", "bytes - combined", "combined", "scanout->length",
+	const char *const whole[] = {"bytes",
+	                             "bytes - combined",
+	                             "combined",
+	                             "spans[i].length, spans[i].writeCombined",
+	                             "span.length",
+	                             "scanout->length",
 	                             "g.length"};
 	for (const char *call : {"mapSpan(", "unmapSpan("}) {
 		for (size_t at = source.find(call); at != std::string::npos;
@@ -81,6 +89,7 @@ int main()
 	      "the window and the blocks are in the process's pages");
 	check(!kRgfxRegionWriteCombines && kRgfxKextFeatureRegionWriteCombined == 0,
 	      "no write-combined part is offered");
+	check(kRgfxKextFeatureCpuPatsRead == 0, "no PAT read is offered: an arm64 CPU has none");
 	check(RGFX_ALLOCATIONS_OFFSET % kRgfxProcessPage == 0 &&
 	          RGFX_CONTEXT_ALLOCATIONS_OFFSET % kRgfxProcessPage == 0,
 	      "the region's reserved head and the scanout end on a 16 KiB page");

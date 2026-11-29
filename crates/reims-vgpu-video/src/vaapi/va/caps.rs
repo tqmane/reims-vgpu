@@ -3,7 +3,7 @@
 //! video processing, filters.
 //!
 //! A display keeps the driver's first answer to each of these queries
-//! ([`Answers`]), and [`Display::open`] asks them all on the thread that
+//! ([`Answers`]), and `Display::open` asks them all on the thread that
 //! opens it ([`Display::prime`]). A session, on a thread of its own, then
 //! reads what the driver said there, and never asks it again: NVIDIA's
 //! driver answers some of them only on the opening thread.
@@ -15,9 +15,10 @@ use std::sync::atomic::{AtomicBool, Ordering};
 
 use crate::core::sync::MutexGuard;
 
-use super::display::{Display, Error, check};
+use super::display::{Display, Error, Teardown, check};
 use super::ffi;
 use super::ffi::encode as enc;
+use super::surface::{SurfaceFormat, SurfacePool, made_with_context};
 
 /// A `VAProfile`. Drivers may report profiles newer than this crate, so
 /// any value is kept, and [`Profile::name`] names the ones va.h 1.24 has.
@@ -37,6 +38,26 @@ impl Profile {
     pub const HEVC_MAIN: Self = Self(ffi::VAProfileHEVCMain);
     /// `VAProfileHEVCMain10`.
     pub const HEVC_MAIN10: Self = Self(ffi::VAProfileHEVCMain10);
+    /// `VAProfileHEVCMain12`: the range extensions' 4:2:0 to 12 bits.
+    pub const HEVC_MAIN12: Self = Self(ffi::VAProfileHEVCMain12);
+    /// `VAProfileHEVCMain422_10`: the range extensions' 4:2:2 at 8 and 10 bits.
+    pub const HEVC_MAIN422_10: Self = Self(ffi::VAProfileHEVCMain422_10);
+    /// `VAProfileHEVCMain422_12`: the range extensions' 4:2:2 at 12 bits.
+    pub const HEVC_MAIN422_12: Self = Self(ffi::VAProfileHEVCMain422_12);
+    /// `VAProfileHEVCMain444`: the range extensions' 4:4:4 at 8 bits.
+    pub const HEVC_MAIN444: Self = Self(ffi::VAProfileHEVCMain444);
+    /// `VAProfileHEVCMain444_10`: the range extensions' 4:4:4 at 10 bits.
+    pub const HEVC_MAIN444_10: Self = Self(ffi::VAProfileHEVCMain444_10);
+    /// `VAProfileHEVCMain444_12`: the range extensions' 4:4:4 at 12 bits.
+    pub const HEVC_MAIN444_12: Self = Self(ffi::VAProfileHEVCMain444_12);
+    /// `VAProfileVP9Profile0`: 4:2:0 at 8 bits.
+    pub const VP9_PROFILE0: Self = Self(ffi::vp9::VAProfileVP9Profile0);
+    /// `VAProfileVP9Profile1`: 4:2:2, 4:4:0 and 4:4:4 at 8 bits.
+    pub const VP9_PROFILE1: Self = Self(ffi::vp9::VAProfileVP9Profile1);
+    /// `VAProfileVP9Profile2`: 4:2:0 at 10 or 12 bits.
+    pub const VP9_PROFILE2: Self = Self(ffi::vp9::VAProfileVP9Profile2);
+    /// `VAProfileVP9Profile3`: 4:2:2, 4:4:0 and 4:4:4 at 10 or 12 bits.
+    pub const VP9_PROFILE3: Self = Self(ffi::vp9::VAProfileVP9Profile3);
 
     /// va.h's name for the profile, without its `VAProfile` prefix.
     pub fn name(self) -> Option<&'static str> {
@@ -134,6 +155,20 @@ pub struct Fourcc(pub u32);
 impl Fourcc {
     /// `VA_FOURCC_NV12`.
     pub const NV12: Self = Self(ffi::VA_FOURCC_NV12);
+    /// `VA_FOURCC_XYUV`.
+    pub const XYUV: Self = Self(ffi::VA_FOURCC_XYUV);
+    /// `VA_FOURCC_P012`.
+    pub const P012: Self = Self(ffi::VA_FOURCC_P012);
+    /// `VA_FOURCC_YUY2`.
+    pub const YUY2: Self = Self(ffi::VA_FOURCC_YUY2);
+    /// `VA_FOURCC_Y210`.
+    pub const Y210: Self = Self(ffi::VA_FOURCC_Y210);
+    /// `VA_FOURCC_Y212`.
+    pub const Y212: Self = Self(ffi::VA_FOURCC_Y212);
+    /// `VA_FOURCC_Y410`.
+    pub const Y410: Self = Self(ffi::VA_FOURCC_Y410);
+    /// `VA_FOURCC_Y412`.
+    pub const Y412: Self = Self(ffi::VA_FOURCC_Y412);
 }
 
 impl std::fmt::Display for Fourcc {
@@ -325,7 +360,7 @@ impl Display {
     /// Asks the driver, on this thread, every query a session may ask
     /// later: the profiles, each one's entrypoints, every pair's
     /// [`ASKED_ATTRIBUTES`] and surface attributes, and the image formats.
-    /// [`Display::open`] calls it, so the answers are the opening thread's.
+    /// `Display::open` calls it, so the answers are the opening thread's.
     /// A query that fails here is left to be asked again where it is next
     /// needed, which says why.
     pub(crate) fn prime(&self) {
@@ -656,9 +691,10 @@ impl Drop for Config {
         // SAFETY: made by vaCreateConfig on this display, destroyed once,
         // here, behind the destroy of every context on it, as each holds
         // its config.
-        self.display.release(move |raw| unsafe {
-            ffi::vaDestroyConfig(raw, id);
-        });
+        self.display
+            .release_teardown(Teardown::Config, move |raw| unsafe {
+                ffi::vaDestroyConfig(raw, id);
+            });
     }
 }
 
@@ -667,12 +703,65 @@ pub(crate) struct Context {
     display: Display,
     pub(crate) id: ffi::VAContextID,
     /// Held so that the config outlives the context: it drops after
-    /// [`Context`]'s `drop` has destroyed the context.
-    _config: Arc<Config>,
+    /// [`Context`]'s `drop` has destroyed the context. Read on Windows alone, where a decoder's
+    /// context kept takes it along.
+    #[cfg_attr(unix, allow(dead_code))]
+    config: Arc<Config>,
     /// Whether a picture of the context was ended (`vaEndPicture`), which
     /// for a decoder's context on radeonsi begins its session
     /// (`super::buffer::render_decode`).
     ended: AtomicBool,
+    /// On Windows, a decoder's context's shape and the pool its decoder decodes into
+    /// ([`Context::new_decoder`]): on drop the context is kept with them for a decoder of its
+    /// shape while another context lives on the display.
+    #[cfg(windows)]
+    decoder: Option<(ContextShape, SurfacePool)>,
+}
+
+/// What a decoder's context is made of and for, which decides whether a context kept on
+/// Windows is taken back for it ([`Context::new_decoder`]): its config's profile and its
+/// attributes' types and values, in the order given, the format and size of its pool's
+/// surfaces, and the references its decoder is sized by.
+#[cfg(windows)]
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct ContextShape {
+    profile: Profile,
+    attribs: Vec<(ffi::VAConfigAttribType, u32)>,
+    format: SurfaceFormat,
+    width: u32,
+    height: u32,
+    references: u32,
+}
+
+/// On Windows, a decoder's context let go while another context lived on its display, with the
+/// config it was made on and the pool its decoder decoded into, kept for a decoder of its shape
+/// ([`Context::new_decoder`], [`Display::context_let_go`]).
+#[cfg(windows)]
+pub(crate) struct KeptContext {
+    pub(super) shape: ContextShape,
+    id: ffi::VAContextID,
+    config: Arc<Config>,
+    pub(super) pool: SurfacePool,
+    /// Whether a picture of the context was ended ([`Context::first_end`]).
+    ended: bool,
+}
+
+#[cfg(windows)]
+impl KeptContext {
+    /// Destroys the context, as [`Context`]'s drop does, behind the releases asked for before,
+    /// and lets go of its config and its pool, whose teardowns are asked for behind it.
+    pub(super) fn destroy(self, display: &Display) {
+        let KeptContext {
+            id, config, pool, ..
+        } = self;
+        // SAFETY: made by vaCreateContext on this display, destroyed once, here, before its
+        // config and its pool's surfaces, whose teardowns are asked for behind this as they drop.
+        display.release(move |raw| unsafe {
+            ffi::vaDestroyContext(raw, id);
+        });
+        drop(config);
+        drop(pool);
+    }
 }
 
 impl Context {
@@ -705,12 +794,84 @@ impl Context {
                 )
             })?,
         )?;
+        display.context_made();
         Ok(Self {
             display: display.clone_ref(),
             id,
-            _config: config,
+            config,
             ended: AtomicBool::new(false),
+            #[cfg(windows)]
+            decoder: None,
         })
+    }
+
+    /// A decoder's context, on a config of `profile`, the entrypoint `VLD` and `attribs`, and
+    /// the pool of surfaces of `format`, `width` by `height`, that its decoder decodes into. The
+    /// pool makes no surface until a picture needs one (`SurfacePool::get`), so the context has
+    /// no render targets, and a decoder whose every picture is decoded into a target over the
+    /// caller's memory makes no surface at all. On Windows the context is kept on drop, with its
+    /// config and its pool, while another context lives on the display, and taken back, with
+    /// them, by a decoder of its shape (`ContextShape`): the same profile and attributes, the
+    /// same format and size, and the same `references`, the count the picture parameters carry
+    /// that the driver sizes its decoder by (H.264's `num_ref_frames`, HEVC's
+    /// `sps_max_dec_pic_buffering_minus1`). So beside a live context a decoder of a shape kept
+    /// makes no config, pool or context, and one let go destroys none
+    /// ([`Display::release_teardown`]); a pool taken back holds the surfaces its last decoder
+    /// made, and makes more as a picture needs one.
+    ///
+    /// **Measured** on the UHD Graphics 630 (vaon12 of Mesa 26.2.7 over Intel's Direct3D 12
+    /// video driver, 2026-11-20; `super::teardown`'s churn test, beside a 4K H.264 decoder that
+    /// lived throughout): each short 4K H.264 decoder let go with its context held, its pool's
+    /// surfaces and its config destroyed at once, added 35 MB to DXGI's local count of the
+    /// process until no context lived. **Read from code** (Mesa 26.2.4,
+    /// `frontends/va/context.c`, `picture_h264.c`, `drivers/d3d12/d3d12_video_dec.cpp`): the
+    /// frontend's `vlVaCreateContext` reads no render target; its decoder is made at the first
+    /// picture, and for H.264 destroyed and made again where a picture's `num_ref_frames`
+    /// differs from the one it was made for; Direct3D 12's decoder makes its heap again where a
+    /// picture's size or DPB (`num_ref_frames + 1`, HEVC's
+    /// `sps_max_dec_pic_buffering_minus1 + 1`) outgrows it. Both would end a decoder while
+    /// another context lives, which the shape keeps from happening.
+    pub(crate) fn new_decoder(
+        display: &Display,
+        profile: Profile,
+        attribs: &mut [ffi::VAConfigAttrib],
+        format: SurfaceFormat,
+        (width, height): (u32, u32),
+        references: u32,
+    ) -> Result<(Self, SurfacePool), Error> {
+        #[cfg(windows)]
+        let shape = ContextShape {
+            profile,
+            attribs: attribs.iter().map(|a| (a.type_, a.value)).collect(),
+            format,
+            width,
+            height,
+            references,
+        };
+        #[cfg(windows)]
+        if let Some(kept) = display.take_context(&shape) {
+            let pool = kept.pool.clone();
+            let context = Self {
+                display: display.clone_ref(),
+                id: kept.id,
+                config: kept.config,
+                ended: AtomicBool::new(kept.ended),
+                decoder: Some((shape, kept.pool)),
+            };
+            return Ok((context, pool));
+        }
+        #[cfg(unix)]
+        let _ = references;
+        let config = Config::new(display, profile, Entrypoint::VLD, attribs)?;
+        let pool = SurfacePool::new(display, format, width, height, made_with_context())?;
+        let mut targets = pool.ids();
+        #[cfg_attr(unix, allow(unused_mut))]
+        let mut context = Self::new(display, config, width, height, &mut targets)?;
+        #[cfg(windows)]
+        {
+            context.decoder = Some((shape, pool.clone()));
+        }
+        Ok((context, pool))
     }
 
     /// Whether no picture of the context was ended before: `true` once,
@@ -723,10 +884,30 @@ impl Context {
 impl Drop for Context {
     fn drop(&mut self) {
         let id = self.id;
+        #[cfg(windows)]
+        let pool = match self.decoder.take() {
+            Some((shape, pool)) if pool.ready_to_keep() => {
+                self.display.context_let_go(KeptContext {
+                    shape,
+                    id,
+                    config: Arc::clone(&self.config),
+                    pool,
+                    ended: *self.ended.get_mut(),
+                });
+                return;
+            }
+            // A stalled pool's: destroyed, as no decoder decodes into the pool again.
+            decoder => decoder.map(|(_, pool)| pool),
+        };
         // SAFETY: made by vaCreateContext on this display, destroyed once,
         // here, before its config, whose destroy is made behind this.
-        self.display.release(move |raw| unsafe {
-            ffi::vaDestroyContext(raw, id);
-        });
+        self.display
+            .release_teardown(Teardown::Context, move |raw| unsafe {
+                ffi::vaDestroyContext(raw, id);
+            });
+        // The pool's teardown, where this holds the last of it, is asked for behind the
+        // context's.
+        #[cfg(windows)]
+        drop(pool);
     }
 }

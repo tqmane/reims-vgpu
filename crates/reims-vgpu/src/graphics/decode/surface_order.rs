@@ -7,24 +7,65 @@
 //! it. The host makes the buffer wait for each on the GPU, on the named queue's surface timeline:
 //! a shared event each buffer of the queue that holds the op signals to its own seqno as it ends.
 //! A queue's buffers signal in their ring's order, each after the work before it on the queue, so
-//! the timeline at a seqno means the queue's buffers up to that one have finished.
+//! the timeline at a seqno means the queue's buffers up to that one have finished. So a reader
+//! waits out the writer's queue ahead of the write, as another process's read of a surface does on
+//! the 5300M and the 630 (measured: docs/graphics-kext/dgpu-oracle.md, Q16 and Q48).
 //!
 //! - **No wait where none is needed.** A named buffer of the buffer's own queue is in its ring's
 //!   order already. One the host has seen finish (its completed handler raised the queue's
 //!   `done`) is a compare. Only the rest are GPU waits, which hold back none of the buffer's
 //!   records, nor its queue: it gets its `CB_SUBMITTED` at its take and its `CB_SCHEDULED` at its
-//!   commit, as a Mac's order of IOSurface accesses holds back none (`cmdbuf`'s `Line`). Two
-//!   buffers that share no surface never wait for each other, since neither names the other.
+//!   commit, as a Mac's order of IOSurface accesses holds back none (`cmdbuf`'s `Line`); but one
+//!   that names a buffer the host has not walked yet begins after that buffer's commit, and one
+//!   that comes after a decode whose planes are not yet said written begins after they are
+//!   (below).
+//!   Two buffers that share no surface never wait for each other, since neither names the other.
 //! - **A buffer that holds no op pays nothing** but two atomic operations on its own queue's
 //!   [`Marks`], with no lock: it notes itself taken, and signals only where a buffer of another
 //!   queue waits past what its queue signalled ([`Marks::quiet`]).
-//! - **A buffer named before the host takes it.** Each queue's ring is taken on a thread of its
-//!   own, so a buffer may be decoded before a buffer it names, committed earlier on another queue,
-//!   is taken. Its wait is then for a value not yet signalled (Metal and the Vulkan platform wait
-//!   for a value signalled later), and the named queue's buffer at that seqno signals it when the
-//!   host takes it, whether or not it holds the op (`waited`). The waiter raises `waited` and then
-//!   reads `taken`, and a buffer taken raises `taken` and then reads `waited`, each sequentially
-//!   consistent, so at least one of the two sees the other.
+//! - **A buffer named before the host walks it.** Each queue's ring is taken on a thread of its
+//!   own, so a buffer may be taken before a buffer it names, committed earlier on another queue,
+//!   is walked. Its begin then waits, on its queue's thread with no lock held, until that buffer
+//!   is committed ([`SurfaceOrder::unwalked`], [`commit_order::wait_telling`]), before any of its
+//!   uses counts among a device cache's users and before it takes its place among the commit
+//!   order's tickets; then it waits on the GPU as any other. Waiting on the GPU alone, it could
+//!   wait for itself: the named buffer's begin may fill a cache the buffer uses (a decode's
+//!   output, for the CPU's newer generation), the fill waits on the GPU for the ends of the
+//!   cache's users, the buffer among them where it was begun and finished first, the buffer
+//!   waits on the GPU for the named buffer's signal, which comes with its commit after its walk,
+//!   and the walk's video op waits on the CPU for the fill (`video`'s `wait_for_cache`). Counted,
+//!   with the longest; a wait past [`BEGIN_WAIT_LOGGED`] is named in the log with what it waits
+//!   for, and again as it ends. A queue the host does not hold, or a seqno its ring has not
+//!   published, is not waited for so.
+//! - **The begins' waits end.** Each of the order's waits is for a buffer posted before the one
+//!   that waits, or begun before it: the bundle names a buffer only once a surface's slot names
+//!   it, after its post, and so do `COMMIT_ORDER` and a queue's ring order; the tickets of the
+//!   commit order and the users of a cache a fill follows were begun before. A buffer waiting at
+//!   its begin is neither: it is not begun, and it is never answered on a doorbell's thread,
+//!   which answers a buffer only where every buffer it names has finished
+//!   ([`SurfaceOrder::ready`]), so it holds no ticket. It holds its queue's claim on its ring
+//!   through its begin (`begin_taken`), so no later buffer of its queue is answered or taken
+//!   meanwhile. So no wait of the buffer it names, posted before it, is for it, nor any wait
+//!   behind that one. The same holds of a begin held for a decode's planes (below): the decode's
+//!   buffer was posted before the held one, and its landing waits only for the hardware, for
+//!   the session's earlier pictures and for the decode's own fill, made at its begin before the
+//!   held buffer was begun, none of them for the held buffer.
+//! - **Names written wrong.** A process that writes the surfaces' slots itself can name a buffer
+//!   not yet posted (the bundle never does), and two buffers of two queues, of any processes, can
+//!   then name each other, both published before either begins. Each begin then waits for the
+//!   other's commit: the two queues' service threads hold, and so do their doorbells' answers,
+//!   until either queue ends (its destroy, or its context's close) or the device resets
+//!   ([`commit_order::Cancel`]), which ends both waits; each buffer then goes on as one whose
+//!   named queue ended does. Nothing else of the host is held: other queues' buffers, and ring 0,
+//!   go on.
+//! - **A buffer named before the host takes it**, on the GPU. A buffer whose named buffer was not
+//!   published when its begin looked, or whose queue the host does not hold yet (from the
+//!   queue's create's answer until its handle is made), may still wait for a value not yet
+//!   signalled (Metal and the Vulkan platform wait for a value signalled later), and the named
+//!   queue's buffer at that seqno signals it when the host takes it, whether or not it holds the
+//!   op (`waited`). The waiter raises `waited` and then reads `taken`, and a buffer taken raises
+//!   `taken` and then reads `waited`, each sequentially consistent, so at least one of the two
+//!   sees the other.
 //! - **Nothing waits for good.** A named buffer that does not run still signals: a stand-in
 //!   signals at its seqno, and a buffer with none gets a command buffer of its own on its queue
 //!   that only signals ([`SurfaceOrder::release`]). A queue's destroy and its context's close
@@ -41,6 +82,50 @@
 //!   a queue of its own as the host walks the buffer, so the buffer's GPU waits do not hold it:
 //!   the host waits for the same buffers on the CPU first ([`OrderWait`]), so a decode's output
 //!   lands after the reads of other queues committed before it, as any other write does.
+//! - **A decode completed ahead of its end is still waited for.** A command buffer of a decode
+//!   alone may post its `CB_COMPLETE` as its session's decode is done, before the picture's copy
+//!   into the output's device caches has run ([`super::video::Landed`], "Completed at the
+//!   decode" in its module docs). The guest's kext empties the output's slots of the buffer as it
+//!   takes that record, so a buffer posted after it names nothing of the output. The host keeps
+//!   each such decode by its output's blocks until its platform end ([`CompletedAhead`]), and a
+//!   buffer of another queue that uses one of those blocks waits for it as for a named buffer:
+//!   on the GPU at its begin, and on the CPU before work started off it; and a present of a
+//!   surface in one waits for it as for a writer the guest named ([`CompletedAhead::present_writers`]),
+//!   which the host's presents count done at the buffer's end, not at its record
+//!   ([`super::AheadSinks`]). The decode's buffer signals its queue's timeline whether it holds
+//!   the op or not. A lock's download needs no such wait: it waits for the caches' users' ends,
+//!   the decode's buffer among them ([`super::surface_cache`]).
+//! - **A buffer named after a decode whose planes are not yet said written.** A session whose
+//!   picture lands by the host's own work (VA-API's or NVDEC's, and on Windows its draw over
+//!   Direct3D 11 textures) writes the output's planes off the platform's queues, and the
+//!   platform's reads see that write only in the command buffers committed after the landing
+//!   says it done (`SurfaceMemory`'s `external_writes_done`, the acquire, recorded ahead of every
+//!   command buffer committed after it). So no command buffer that uses the output and comes
+//!   after the decode is committed between the decode's start and that acquire. A GPU wait for
+//!   the decode's buffer's end does not keep that: the buffer would be committed before the
+//!   acquire, and read what the planes held before. The key is the decode's buffer, by its queue
+//!   and seqno, as a buffer of another queue comes after it: named in its `SURFACE_ORDER`, which
+//!   names surfaces, whatever shape of one the buffer binds (a plane shape or a plain one), or
+//!   kept among the decodes completed ahead of their ends for a block it uses
+//!   ([`CompletedAhead`]): the buffers the guest orders after the decode by its early
+//!   `CB_COMPLETE` alone, which name nothing of the output. Each such decode is kept in its
+//!   buffer's queue's [`Marks`] from the buffer's walk, before its commit raises the queue's
+//!   mark ([`Marks::landing`]), until its session signals the decode's value, which the landing
+//!   gives once the planes are said written, or once the picture ended without landing (skipped,
+//!   failed, or not drawn and copied by the CPU). The buffer's begin, after the wait above, is
+//!   held on its queue's thread with no lock held: until each such buffer its ring published is
+//!   committed, then until each decode that buffer handed has its value
+//!   ([`SurfaceOrder::after_decodes`]). Its `CB_SUBMITTED`, its uses among the device caches'
+//!   users, its ticket and its commit all come after. Counted, those that waited for a decode's
+//!   landing among them, with the longest; a hold past [`BEGIN_WAIT_LOGGED`] is named in the log
+//!   with what it waits for, and again as it ends. Nothing times it out: it ends with the
+//!   session's signal, or as the queue waited for or the buffer's own ends, or the device
+//!   resets. Not held here: a buffer of the decode's own queue, which its ring orders behind the
+//!   decode's buffer; a buffer answered on a doorbell's thread, which has its ticket already
+//!   (a doorbell answers no buffer that names a buffer not yet finished, nor one that uses a
+//!   block of a decode completed ahead of its end, so such a buffer comes after no decode it is
+//!   held for); and a named buffer its ring has not published and the host has not committed,
+//!   which gets no order (below), counted.
 //!
 //! The order's state is the decoder's `surface_order` lock, a leaf: held while a buffer's waits
 //! and signal are encoded, never across a platform call that may wait. A command buffer made only
@@ -53,16 +138,18 @@
 
 use std::collections::HashMap;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
+use std::time::Duration;
 
 use reims_vgpu_graphics::ops::RgfxSurfaceOrderWait;
-use reims_vgpu_graphics::wire::RGFX_CONTEXT_OBJ_ID_SHIFT;
+use reims_vgpu_graphics::wire::{RGFX_CONTEXT_OBJ_ID_SHIFT, RgfxSurfaceWriter};
 use reims_vgpu_vulkan::core::platform::command::{CommandBuffer, CommandQueue, CompletedInfo};
 use reims_vgpu_vulkan::core::platform::device::GpuDevice;
 use reims_vgpu_vulkan::core::platform::event::{EventRef, SharedEvent};
-use reims_vgpu_vulkan::core::platform::os::clock::MonoTime;
+use reims_vgpu_vulkan::core::platform::os::clock::{Clock as _, MonoTime};
 use reims_vgpu_vulkan::core::platform::{Handle, Platform};
 use reims_vgpu_vulkan::core::raise::{OnFault, RaiseResult, refusals};
+use reims_vgpu_vulkan::core::sync::Mutex;
 
 use super::commit_order;
 
@@ -74,9 +161,48 @@ const ON: OnFault = OnFault::Return;
 /// command buffers a guest sends (docs/conventions.md).
 const LOGGED_AFTER: std::time::Duration = std::time::Duration::from_secs(60);
 
+/// How long a buffer's begin waits for a buffer it names that the host has not walked before the
+/// wait is named in the log ([`SurfaceOrder::unwalked`]).
+pub(crate) const BEGIN_WAIT_LOGGED: Duration = Duration::from_secs(2);
+
 /// What a queue's submission ring has published: the highest seqno of a message on it, taken or
 /// not; `None` where the queue has ended at the device. Given by the host as the queue is made.
 pub(crate) type Published = Arc<dyn Fn() -> Option<u64> + Send + Sync>;
+
+/// A decode a queue's buffer handed a session whose picture lands by the host's own work, from
+/// another API (`super::super::video_host`): the session signals the decode's value once the
+/// landing is over, after its picture's planes are said written (`SurfaceMemory`'s
+/// `external_writes_done`), or once it ended without landing (the module doc, "A buffer named
+/// after a decode whose planes are not yet said written").
+pub(crate) trait Landing: Send + Sync {
+    /// Whether the session signalled the decode's value.
+    fn over(&self) -> bool;
+    /// Waits on the CPU, at most `milliseconds`, for the value; whether it came.
+    fn wait(&self, milliseconds: u64) -> bool;
+    /// The value the session signals.
+    fn value(&self) -> u64;
+}
+
+/// A [`Landing`]: the session's event and the decode's value.
+pub(crate) struct DecodeLanding<P: Platform> {
+    pub(crate) event: P::SharedEvent,
+    pub(crate) value: u64,
+}
+
+impl<P: Platform> Landing for DecodeLanding<P> {
+    fn over(&self) -> bool {
+        self.event.signaled_value() >= self.value
+    }
+
+    fn wait(&self, milliseconds: u64) -> bool {
+        self.event
+            .wait_until_signaled_value(self.value, milliseconds)
+    }
+
+    fn value(&self) -> u64 {
+        self.value
+    }
+}
 
 /// One queue's marks, shared with its table entry (`tables::QueueCounts`), so a buffer that holds
 /// no op reads and writes them with no lock ([`Self::quiet`]). Each only rises.
@@ -96,17 +222,75 @@ pub(crate) struct Marks {
     /// The highest seqno signalled whose command buffer has finished.
     done: AtomicU64,
     /// How far the queue's buffers have been committed, which a buffer of another queue that
-    /// holds `COMMIT_ORDER` waits for ([`super::commit_order`]).
+    /// holds `COMMIT_ORDER` waits for ([`super::commit_order`]), and an entry removed from its
+    /// context's table before they were committed ([`super::tables::Pending`]).
     pub(crate) commit: commit_order::CommitMark,
+    /// How many waits of entries removed from its context's table are for its buffers' commits
+    /// ([`super::tables::Pending`]): a buffer's end looks at its table only where any is.
+    parked: AtomicUsize,
+    /// The decodes its buffers handed sessions whose pictures land by the host's own work, by the
+    /// seqno of the buffer that handed each, kept from the buffer's walk, before its commit
+    /// raises `commit`, until the session signals the decode's value ([`Landing`]).
+    landings: Mutex<Vec<(u64, Arc<dyn Landing>)>>,
 }
 
 impl Marks {
+    /// The queue's buffer at `seqno` handed a session `landing`, walking it: kept until the
+    /// session signals its value; those signalled already go.
+    pub(crate) fn landing(&self, seqno: u64, landing: Arc<dyn Landing>) {
+        let mut landings = self.landings.lock();
+        landings.retain(|(_, l)| !l.over());
+        landings.push((seqno, landing));
+    }
+
+    /// The decodes the queue's buffer at `seqno` handed sessions whose values are still to come.
+    pub(crate) fn landings_at(&self, seqno: u64) -> Vec<Arc<dyn Landing>> {
+        (self.landings.lock().iter())
+            .filter(|(s, l)| *s == seqno && !l.over())
+            .map(|(_, l)| Arc::clone(l))
+            .collect()
+    }
+
+    /// An entry removed from the queue's context's table waits for one of its buffers' commits.
+    pub(crate) fn park(&self) {
+        self.parked.fetch_add(1, Ordering::SeqCst);
+    }
+
+    /// A wait [`Self::park`] counted is over.
+    pub(crate) fn unpark(&self) {
+        self.parked.fetch_sub(1, Ordering::SeqCst);
+    }
+
+    /// Whether an entry removed from the queue's context's table waits for one of its buffers'
+    /// commits: read after the commit mark is raised, as the removal reads the mark after it
+    /// counts its wait, so one of the two sees the other.
+    pub(crate) fn has_parked(&self) -> bool {
+        self.parked.load(Ordering::SeqCst) > 0
+    }
+
     /// Notes the queue's buffer at `seqno` taken; whether it need signal nothing, for it holds no
     /// op: no buffer of another queue waits past what the queue signalled. Where not, the buffer
     /// signals under the order's lock ([`SurfaceOrder::signal`]).
     pub(crate) fn quiet(&self, seqno: u64) -> bool {
         self.taken.fetch_max(seqno, Ordering::SeqCst);
         self.waited.load(Ordering::SeqCst) <= self.signalled.load(Ordering::SeqCst)
+    }
+
+    /// Whether the queue's buffers through `seqno` have finished, as far as its timeline's
+    /// signals tell (`done`).
+    pub(crate) fn finished(&self, seqno: u64) -> bool {
+        self.done.load(Ordering::Acquire) >= seqno
+    }
+
+    /// How far the queue's buffers have got, for the log: the highest seqno the host took, the
+    /// highest committed, stood in for or failed, and the highest signalled whose command buffer
+    /// has finished.
+    pub(crate) fn progress(&self) -> (u64, u64, u64) {
+        (
+            self.taken.load(Ordering::SeqCst),
+            self.commit.through(),
+            self.done.load(Ordering::Acquire),
+        )
     }
 }
 
@@ -216,17 +400,29 @@ impl<P: Platform> Release<P> {
 pub(crate) struct OrderWait<P: Platform> {
     event: P::SharedEvent,
     value: u64,
+    /// The queue waited for, and its marks.
+    queue: u64,
     marks: Arc<Marks>,
 }
 
 impl<P: Platform> OrderWait<P> {
+    /// The queue waited for, its marks, and the value of its timeline waited for: what the
+    /// caches keep of a command buffer that waits, for a later fill behind its end
+    /// ([`super::surface_cache::Uses::waits_on`]).
+    pub(crate) fn held(&self) -> (u64, Arc<Marks>, u64) {
+        (self.queue, Arc::clone(&self.marks), self.value)
+    }
+
     /// Waits on the CPU, at most `milliseconds`, for the buffer waited for to finish; whether it
     /// did.
     fn wait(&self, milliseconds: u64) -> bool {
-        self.marks.done.load(Ordering::Acquire) >= self.value
-            || self
-                .event
-                .wait_until_signaled_value(self.value, milliseconds)
+        if self.marks.done.load(Ordering::Acquire) >= self.value {
+            return true;
+        }
+        let began = reims_vgpu_vulkan::core::long_waits::begin();
+        let done = (self.event).wait_until_signaled_value(self.value, milliseconds);
+        began.end("surface-order-cpu");
+        done
     }
 }
 
@@ -245,6 +441,229 @@ pub(crate) struct OrderCounts {
     pub(crate) stale: u64,
     /// Signals for buffers that did not run: a command buffer of their own, or a CPU set.
     pub(crate) released: u64,
+    /// Waits for a decode completed ahead of its end that a buffer's named waits did not cover
+    /// ([`CompletedAhead`]): the buffers it held.
+    pub(crate) held: u64,
+    /// Begins that waited for a buffer they named that the host had not walked
+    /// ([`SurfaceOrder::unwalked`]), and the longest such wait, in microseconds.
+    pub(crate) begins_waited: u64,
+    pub(crate) begin_wait_longest_us: u64,
+    /// Begins held for a decode they come after until its picture's planes were said written
+    /// ([`SurfaceOrder::after_decodes`]), of them how many waited for a decode's landing and not
+    /// only for a named buffer's commit, and the longest hold, in microseconds.
+    pub(crate) landing_holds: u64,
+    pub(crate) landing_holds_for_planes: u64,
+    pub(crate) landing_hold_longest_us: u64,
+    /// Buffers such a begin came after that their rings had not published and the host had not
+    /// committed, which held nothing ([`SurfaceOrder::after_decodes`]).
+    pub(crate) unpublished: u64,
+}
+
+/// The decodes whose command buffers posted their `CB_COMPLETE` ahead of their platform end, by
+/// the blocks of their outputs, until that end (the module doc, "A decode completed ahead of its
+/// end is still waited for").
+#[derive(Default)]
+pub(crate) struct CompletedAhead {
+    /// Each block's decode.
+    blocks: Mutex<HashMap<u64, Ahead>>,
+    /// How many blocks it holds, read with no lock, so a buffer that uses a surface finds none
+    /// with an atomic load where no decode is out ahead ([`Self::waits_for`]).
+    live: AtomicUsize,
+    /// The longest a buffer of another queue that waited for one of them was begun before its
+    /// end, in nanoseconds (diagnostics only).
+    longest: AtomicU64,
+    /// How many decodes' command buffers posted their completion at their decodes (diagnostics
+    /// only).
+    posted: AtomicU64,
+    /// How many of the host's presents waited for one that the guest's writers named not
+    /// (diagnostics only).
+    presents: AtomicU64,
+}
+
+/// A decode in [`CompletedAhead`].
+struct Ahead {
+    /// Its command buffer's queue and seqno.
+    queue: u64,
+    seqno: u64,
+    /// When the first buffer of another queue that waits for it was begun.
+    since: Option<MonoTime>,
+}
+
+/// A decode's place in [`CompletedAhead`], from before its command buffer's commit until its
+/// completion handler has run, which drops it.
+pub(crate) struct AheadEntry<P: Platform> {
+    table: Arc<CompletedAhead>,
+    platform: Arc<P>,
+    blocks: Vec<u64>,
+    queue: u64,
+    seqno: u64,
+}
+
+impl CompletedAhead {
+    /// Keeps the decode of queue `queue`'s buffer at `seqno`, whose output lies in `blocks`, until
+    /// the entry answered is dropped, which reads the time on `platform`'s clock. A later decode
+    /// into a block takes its place there.
+    pub(crate) fn enter<P: Platform>(
+        self: &Arc<Self>,
+        platform: &Arc<P>,
+        blocks: Vec<u64>,
+        queue: u64,
+        seqno: u64,
+    ) -> AheadEntry<P> {
+        let mut map = self.blocks.lock();
+        for &block in &blocks {
+            let ahead = Ahead {
+                queue,
+                seqno,
+                since: None,
+            };
+            if map.insert(block, ahead).is_none() {
+                self.live.fetch_add(1, Ordering::AcqRel);
+            }
+        }
+        AheadEntry {
+            table: Arc::clone(self),
+            platform: Arc::clone(platform),
+            blocks,
+            queue,
+            seqno,
+        }
+    }
+
+    /// Whether it keeps any decode, read with no lock.
+    pub(crate) fn any(&self) -> bool {
+        self.live.load(Ordering::Acquire) > 0
+    }
+
+    /// A decode's command buffer posted its completion at its decode.
+    pub(crate) fn posted(&self) {
+        self.posted.fetch_add(1, Ordering::Relaxed);
+    }
+
+    /// How many decodes' command buffers posted their completion at their decodes.
+    pub(crate) fn posts(&self) -> u64 {
+        self.posted.load(Ordering::Relaxed)
+    }
+
+    /// The writers a present of a surface in `block` waits for besides `named`, those the guest's
+    /// writers record names: the decode kept there, where one is and `named` holds nothing of its
+    /// queue at its seqno or past it, at `now`. Counted.
+    pub(crate) fn present_writers(
+        &self,
+        block: u64,
+        named: &[RgfxSurfaceWriter],
+        now: MonoTime,
+    ) -> Option<RgfxSurfaceWriter> {
+        let wait = self.waits_for(0, std::iter::once(block), now).pop()?;
+        let covered =
+            (named.iter()).any(|w| w.queue_obj_id == wait.queue_obj_id && w.seqno >= wait.seqno);
+        if covered {
+            return None;
+        }
+        self.presents.fetch_add(1, Ordering::Relaxed);
+        Some(RgfxSurfaceWriter {
+            queue_obj_id: wait.queue_obj_id,
+            seqno: wait.seqno,
+        })
+    }
+
+    /// How many presents waited for a decode the guest's writers named not.
+    pub(crate) fn presents_held(&self) -> u64 {
+        self.presents.load(Ordering::Relaxed)
+    }
+
+    /// The decodes of other queues than `queue` whose outputs lie in `blocks`, as the waits a
+    /// buffer of `queue` that uses those blocks makes for them, begun at `now`. No lock is taken,
+    /// and nothing allocated, where no decode is kept.
+    pub(crate) fn waits_for(
+        &self,
+        queue: u64,
+        blocks: impl Iterator<Item = u64>,
+        now: MonoTime,
+    ) -> Vec<RgfxSurfaceOrderWait> {
+        if self.live.load(Ordering::Acquire) == 0 {
+            return Vec::new();
+        }
+        let mut map = self.blocks.lock();
+        let mut waits = Vec::new();
+        for block in blocks {
+            if let Some(ahead) = map.get_mut(&block)
+                && ahead.queue != queue
+            {
+                ahead.since.get_or_insert(now);
+                waits.push(RgfxSurfaceOrderWait {
+                    queue_obj_id: ahead.queue,
+                    seqno: ahead.seqno,
+                });
+            }
+        }
+        waits
+    }
+
+    /// The decodes of other queues than `queue` whose outputs lie in `blocks`, as
+    /// [`Self::waits_for`] answers them, with nothing noted: what a buffer's begin is held for
+    /// until their planes are said written ([`SurfaceOrder::after_decodes`]).
+    pub(crate) fn decodes_for(
+        &self,
+        queue: u64,
+        blocks: impl Iterator<Item = u64>,
+    ) -> Vec<RgfxSurfaceOrderWait> {
+        if self.live.load(Ordering::Acquire) == 0 {
+            return Vec::new();
+        }
+        let map = self.blocks.lock();
+        (blocks.filter_map(|block| map.get(&block)))
+            .filter(|ahead| ahead.queue != queue)
+            .map(|ahead| RgfxSurfaceOrderWait {
+                queue_obj_id: ahead.queue,
+                seqno: ahead.seqno,
+            })
+            .collect()
+    }
+
+    /// Whether it keeps no decode whose output lies in `blocks`, its lock not waited for: `None`
+    /// where the lock is held, for an answer on a doorbell's thread, which waits for nothing
+    /// (`super::cmdbuf`'s `answer_at_doorbell`).
+    pub(crate) fn try_none_of(&self, mut blocks: impl Iterator<Item = u64>) -> Option<bool> {
+        if self.live.load(Ordering::Acquire) == 0 {
+            return Some(true);
+        }
+        let map = self.blocks.try_lock()?;
+        Some(!blocks.any(|block| map.contains_key(&block)))
+    }
+
+    /// Whether it keeps a decode (for the tests).
+    #[cfg(test)]
+    pub(crate) fn holds(&self, block: u64) -> bool {
+        self.blocks.lock().contains_key(&block)
+    }
+
+    /// The longest a buffer of another queue that waited for a decode kept here was begun before
+    /// the decode's end.
+    pub(crate) fn longest(&self) -> Duration {
+        Duration::from_nanos(self.longest.load(Ordering::Acquire))
+    }
+}
+
+impl<P: Platform> Drop for AheadEntry<P> {
+    fn drop(&mut self) {
+        let now = self.platform.clock().now_mono();
+        let table = &self.table;
+        let mut map = table.blocks.lock();
+        for block in &self.blocks {
+            let ours = map
+                .get(block)
+                .is_some_and(|a| a.queue == self.queue && a.seqno == self.seqno);
+            if ours && let Some(ahead) = map.remove(block) {
+                table.live.fetch_sub(1, Ordering::AcqRel);
+                if let Some(since) = ahead.since {
+                    let held = now.saturating_duration_since(since).as_nanos();
+                    let held = u64::try_from(held).unwrap_or(u64::MAX);
+                    table.longest.fetch_max(held, Ordering::AcqRel);
+                }
+            }
+        }
+    }
 }
 
 /// One queue the host holds, from its create to its end.
@@ -254,6 +673,11 @@ struct Queue<P: Platform> {
     /// What its ring has published, as the host gave it; `None` where it gave nothing (the
     /// decoder's own tests).
     published: Option<Published>,
+    /// What its ring has published of command buffers alone, as the host gave it; `None` where
+    /// it gave nothing (the decoder's own tests).
+    buffers: Option<Published>,
+    /// The decoder made it ([`SurfaceOrder::made`]), so its buffers raise its marks.
+    held: bool,
     /// Its surface timeline, made with the queue ([`SurfaceOrder::made`]), or at the first buffer
     /// that signals or waits on it where it was not.
     event: Option<P::SharedEvent>,
@@ -266,6 +690,8 @@ impl<P: Platform> Queue<P> {
         Queue {
             marks: Arc::default(),
             published: None,
+            buffers: None,
+            held: false,
             event: None,
             ended: false,
         }
@@ -303,6 +729,91 @@ impl<P: Platform> SurfaceOrder<P> {
         self.counts
     }
 
+    /// The buffers of other queues that `waits`, the `SURFACE_ORDER` of a buffer of queue
+    /// `queue`, names and the host has not walked yet, which the buffer's begin waits for until
+    /// they are committed (the module doc, "A buffer named before the host walks it"): each
+    /// queue once, at its highest seqno named, with its id and its marks. Only a queue the host
+    /// holds and has not ended, whose ring has published the seqno, and whose buffers the host
+    /// has neither taken nor committed through it, names one; a queue whose ring's seqnos the
+    /// host gave nothing to read of (the decoder's own tests) names none.
+    pub(crate) fn unwalked(
+        &self,
+        queue: u64,
+        waits: impl Iterator<Item = RgfxSurfaceOrderWait>,
+    ) -> Vec<(u64, Arc<Marks>, u64)> {
+        let mut after: Vec<(u64, Arc<Marks>, u64)> = Vec::new();
+        for w in waits {
+            let (q, s) = (w.queue_obj_id, w.seqno);
+            if q == queue || q == 0 || s == 0 {
+                continue;
+            }
+            let Some(named) = self.queues.get(&q).filter(|n| n.held && !n.ended) else {
+                continue;
+            };
+            let published = named.published.as_ref().and_then(|p| p());
+            if published.is_none_or(|p| s > p)
+                || named.marks.taken.load(Ordering::SeqCst) >= s
+                || (named.marks.commit).reached(s, commit_order::Until::Committed)
+            {
+                continue;
+            }
+            match after.iter_mut().find(|(aq, ..)| *aq == q) {
+                Some((_, _, v)) => *v = (*v).max(s),
+                None => after.push((q, Arc::clone(&named.marks), s)),
+            }
+        }
+        after
+    }
+
+    /// A buffer's begin waited `took` for buffers it named that the host had not walked
+    /// ([`Self::unwalked`]): counted, the longest kept.
+    pub(crate) fn begin_waited(&mut self, took: Duration) {
+        let us = u64::try_from(took.as_micros()).unwrap_or(u64::MAX);
+        self.counts.begins_waited += 1;
+        self.counts.begin_wait_longest_us = self.counts.begin_wait_longest_us.max(us);
+    }
+
+    /// The buffers of other queues a buffer of queue `queue` comes after, whose decodes it is
+    /// held for until their pictures' planes are said written (the module doc, "A buffer named
+    /// after a decode whose planes are not yet said written"): those `waits` holds, its
+    /// `SURFACE_ORDER`'s and the decodes completed ahead of their ends whose outputs it uses, each
+    /// once, with its queue's id and marks, and whether its ring has published it. Only a queue
+    /// the host holds and has not ended names one.
+    ///
+    /// One its ring has not published, and that is not yet committed, holds nothing: counted
+    /// (`unpublished`), as a buffer neither this hold nor [`Self::unwalked`]'s waits for.
+    pub(crate) fn after_decodes(
+        &mut self,
+        queue: u64,
+        waits: impl Iterator<Item = RgfxSurfaceOrderWait>,
+    ) -> Vec<(u64, Arc<Marks>, u64, bool)> {
+        let mut after: Vec<(u64, Arc<Marks>, u64, bool)> = Vec::new();
+        for w in waits {
+            let (q, s) = (w.queue_obj_id, w.seqno);
+            if q == queue || q == 0 || s == 0 || after.iter().any(|a| a.0 == q && a.2 == s) {
+                continue;
+            }
+            let Some(named) = self.queues.get(&q).filter(|n| n.held && !n.ended) else {
+                continue;
+            };
+            let published = (named.published.as_ref().and_then(|p| p())).is_some_and(|p| s <= p);
+            if !published && !named.marks.commit.committed_through(s) {
+                self.counts.unpublished += 1;
+            }
+            after.push((q, Arc::clone(&named.marks), s, published));
+        }
+        after
+    }
+
+    /// A buffer's begin was held `took` for decodes it comes after ([`Self::after_decodes`]),
+    /// waiting for a decode's landing where `planes`: counted, the longest kept.
+    pub(crate) fn landing_held(&mut self, took: Duration, planes: bool) {
+        let us = u64::try_from(took.as_micros()).unwrap_or(u64::MAX);
+        self.counts.landing_holds += 1;
+        self.counts.landing_holds_for_planes += u64::from(planes);
+        self.counts.landing_hold_longest_us = self.counts.landing_hold_longest_us.max(us);
+    }
+
     /// The marks of queue `queue`, which the host holds from now where it did not (the tests'
     /// look at a queue's marks; a create takes them from [`Self::made`]).
     #[cfg(test)]
@@ -325,6 +836,7 @@ impl<P: Platform> SurfaceOrder<P> {
         timeline: Option<P::SharedEvent>,
     ) -> (Arc<Marks>, Option<P::SharedEvent>) {
         let q = self.queues.entry(queue).or_insert_with(Queue::new);
+        q.held = true;
         let spare = match q.event {
             None => {
                 q.event = timeline;
@@ -340,6 +852,32 @@ impl<P: Platform> SurfaceOrder<P> {
     pub(crate) fn queue_made(&mut self, queue: u64, published: Published) {
         let q = self.queues.entry(queue).or_insert_with(Queue::new);
         q.published = Some(published);
+    }
+
+    /// Queue `queue` was made, the seqnos of the command buffers its ring published read through
+    /// `buffers`: what a removal from its context's table waits for of it
+    /// ([`Self::uncommitted`]).
+    pub(crate) fn buffers_made(&mut self, queue: u64, buffers: Published) {
+        let q = self.queues.entry(queue).or_insert_with(Queue::new);
+        q.buffers = Some(buffers);
+    }
+
+    /// What a removal from context `context`'s table waits for before its entry is let go of
+    /// ([`super::tables`], "After the buffers posted before it"): each queue of the context the
+    /// decoder made and that has not ended, whose ring published a command buffer its commit mark
+    /// has not reached, with that buffer's seqno, the highest so published. A queue whose ring's
+    /// seqnos the host gave nothing to read of (the decoder's own tests) is waited for in nothing.
+    pub(crate) fn uncommitted(&self, context: u32) -> Vec<(Arc<Marks>, u64)> {
+        (self.queues.iter())
+            .filter(|&(&id, q)| {
+                id >> RGFX_CONTEXT_OBJ_ID_SHIFT == u64::from(context) && q.held && !q.ended
+            })
+            .filter_map(|(_, q)| {
+                let seqno = (q.buffers.as_ref()?)()?;
+                let reached = (q.marks.commit).reached(seqno, commit_order::Until::Committed);
+                (!reached).then(|| (Arc::clone(&q.marks), seqno))
+            })
+            .collect()
     }
 
     /// The queues of context `context` the host holds, not yet ended.
@@ -432,18 +970,24 @@ impl<P: Platform> SurfaceOrder<P> {
         })
     }
 
-    /// Makes `cb`, a command buffer of queue `queue` that holds the op, wait on the GPU for each
-    /// buffer of `waits` not yet finished (the module doc); the waits it made, one a queue. Logs
-    /// the counts where it comes [`LOGGED_AFTER`] or more after their last log, at `now`.
+    /// Makes `cb`, a command buffer of queue `queue`, wait on the GPU for each buffer not yet
+    /// finished of `waits`, those its op names where it holds one, and of `ahead`, the decodes
+    /// completed ahead of their ends whose outputs it uses ([`CompletedAhead::waits_for`]; the
+    /// module doc); the waits it made, one a queue. Logs the counts where it comes
+    /// [`LOGGED_AFTER`] or more after their last log, at `now`, with the longest wait `kept`
+    /// saw.
     pub(crate) fn before(
         &mut self,
         device: &P::Device,
         queue: u64,
         cb: &P::CommandBuffer,
-        waits: &[RgfxSurfaceOrderWait],
+        (waits, ahead): (Option<&[RgfxSurfaceOrderWait]>, &[RgfxSurfaceOrderWait]),
+        kept: &CompletedAhead,
         now: MonoTime,
     ) -> RaiseResult<Vec<OrderWait<P>>> {
-        self.counts.buffers += 1;
+        if waits.is_some() {
+            self.counts.buffers += 1;
+        }
         let last = *self.logged_at.get_or_insert(now);
         if now.saturating_duration_since(last) >= LOGGED_AFTER {
             self.logged_at = Some(now);
@@ -451,58 +995,67 @@ impl<P: Platform> SurfaceOrder<P> {
             log::info!(
                 target: "reims_vgpu::graphics",
                 "surface order: {} command buffers named {} buffers of other queues: {} GPU \
-                 waits ({} for buffers not yet taken), {} naming no buffer; {} signals for \
-                 buffers that did not run",
-                c.buffers, c.named, c.waits, c.ahead, c.stale, c.released
+                 waits ({} for buffers not yet taken), {} naming no buffer; {} begins waited for \
+                 a buffer named that the host had not walked to be committed (the longest {} \
+                 us); {} begins held for a decode they come after until its picture's planes \
+                 were said written, {} of them for a landing (the longest {} us), {} buffers \
+                 they came after not yet published, which held none; {} signals for buffers \
+                 that did not run; {} decodes completed ahead of their ends, {} buffers and {} \
+                 presents held behind them (the longest begun {} us before one's end)",
+                c.buffers,
+                c.named,
+                c.waits,
+                c.ahead,
+                c.stale,
+                c.begins_waited,
+                c.begin_wait_longest_us,
+                c.landing_holds,
+                c.landing_holds_for_planes,
+                c.landing_hold_longest_us,
+                c.unpublished,
+                c.released,
+                kept.posts(),
+                c.held,
+                kept.presents_held(),
+                kept.longest().as_micros()
             );
         }
         // One wait a queue, for the highest value of it.
         let mut targets: Vec<(u64, u64)> = Vec::new();
-        for w in waits {
+        for w in waits.unwrap_or_default() {
             let (q, s) = (w.queue_obj_id, w.seqno);
             if q == queue || q == 0 || s == 0 {
                 continue;
             }
             self.counts.named += 1;
-            let Some(named) = self.queues.get_mut(&q) else {
-                self.counts.stale += 1;
+            let Some(target) = self.target(device, q, s) else {
                 continue;
             };
-            let marks = Arc::clone(&named.marks);
-            let done = marks.done.load(Ordering::Acquire);
-            if done >= s || named.event(device).is_none() {
-                continue;
-            }
-            let signalled = marks.signalled.load(Ordering::Acquire);
-            let target = if named.ended {
-                s.min(signalled)
-            } else if s <= signalled {
-                s
-            } else {
-                if let Some(published) = named.published.as_ref().and_then(|p| p())
-                    && s > published
-                {
-                    self.counts.stale += 1;
-                    continue;
-                }
-                // Not yet signalled. Raised before `taken` is read ([`Marks::quiet`]).
-                marks.waited.fetch_max(s, Ordering::SeqCst);
-                if marks.taken.load(Ordering::SeqCst) >= s {
-                    // Taken without a signal: it held no op, so it used no surface the bundle
-                    // named. What the queue signalled before it is what it can be ordered after.
-                    signalled
-                } else {
-                    // Not yet taken: it signals once taken, if its ring holds it.
-                    self.counts.ahead += 1;
-                    s
-                }
-            };
-            if target <= done {
-                continue;
-            }
             match targets.iter_mut().find(|(tq, _)| *tq == q) {
                 Some((_, v)) => *v = (*v).max(target),
                 None => targets.push((q, target)),
+            }
+        }
+        // A decode completed ahead of its end, past what the named waits wait for of its queue,
+        // holds the buffer.
+        for w in ahead {
+            let (q, s) = (w.queue_obj_id, w.seqno);
+            if q == queue || q == 0 || s == 0 {
+                continue;
+            }
+            let Some(target) = self.target(device, q, s) else {
+                continue;
+            };
+            match targets.iter_mut().find(|(tq, _)| *tq == q) {
+                Some((_, v)) if *v >= target => {}
+                Some((_, v)) => {
+                    self.counts.held += 1;
+                    *v = target;
+                }
+                None => {
+                    self.counts.held += 1;
+                    targets.push((q, target));
+                }
             }
         }
         let mut made = Vec::with_capacity(targets.len());
@@ -516,11 +1069,53 @@ impl<P: Platform> SurfaceOrder<P> {
                 made.push(OrderWait {
                     event: event.clone_ref(),
                     value,
+                    queue: q,
                     marks: Arc::clone(&named.marks),
                 });
             }
         }
         Ok(made)
+    }
+
+    /// The value of queue `q`'s timeline a wait for its buffer at `s` waits for, where it waits:
+    /// `None` where the host does not hold the queue (counted stale), the buffer has finished,
+    /// the platform makes no shared event, or `s` lies past what the queue's ring has published
+    /// (counted stale).
+    fn target(&mut self, device: &P::Device, q: u64, s: u64) -> Option<u64> {
+        let Some(named) = self.queues.get_mut(&q) else {
+            self.counts.stale += 1;
+            return None;
+        };
+        let marks = Arc::clone(&named.marks);
+        let done = marks.done.load(Ordering::Acquire);
+        if done >= s || named.event(device).is_none() {
+            return None;
+        }
+        let signalled = marks.signalled.load(Ordering::Acquire);
+        let target = if named.ended {
+            s.min(signalled)
+        } else if s <= signalled {
+            s
+        } else {
+            if let Some(published) = named.published.as_ref().and_then(|p| p())
+                && s > published
+            {
+                self.counts.stale += 1;
+                return None;
+            }
+            // Not yet signalled. Raised before `taken` is read ([`Marks::quiet`]).
+            marks.waited.fetch_max(s, Ordering::SeqCst);
+            if marks.taken.load(Ordering::SeqCst) >= s {
+                // Taken without a signal: it held no op, so it used no surface the bundle
+                // named. What the queue signalled before it is what it can be ordered after.
+                signalled
+            } else {
+                // Not yet taken: it signals once taken, if its ring holds it.
+                self.counts.ahead += 1;
+                s
+            }
+        };
+        (target > done).then_some(target)
     }
 
     /// Notes queue `queue`'s buffer at `seqno` taken, and has `cb`, its command buffer or its
@@ -595,6 +1190,7 @@ impl<P: Platform> SurfaceOrder<P> {
         if let Some(q) = self.queues.get_mut(&queue) {
             q.ended = true;
             q.published = None;
+            q.buffers = None;
             let marks = Arc::clone(&q.marks);
             // Nothing waits for its commits any more ([`super::commit_order`]).
             marks.commit.end();
@@ -993,7 +1589,7 @@ mod tests {
 
     /// A buffer that holds no op waits for nothing, signals nothing and makes nothing; one that
     /// names a queue the host does not hold, or a seqno past every one the named queue's ring has
-    /// published, waits for nothing
+    /// published, waits for nothing; one that names a buffer within it, walked, waits on the GPU
     #[test]
     fn buffers_that_share_no_named_buffer_wait_for_nothing() {
         let mut r = rig();
@@ -1010,6 +1606,10 @@ mod tests {
         let (_, calls) = r.commit(B, 1, &ops(Some(&[(unknown, 4), (A, 11)]), &[]));
         assert!(events(&calls, WAIT).is_empty());
         assert_eq!(r.timeline(A)[2], 0, "nothing waits for A");
+        // A's buffer at 10, walked, signals 10; a buffer named within what A published that the
+        // host had not walked would hold the begin of the buffer that names it until committed.
+        let (outcome, _) = r.commit(A, 10, &ops(Some(&[]), &[]));
+        assert_eq!(outcome, Ok(()));
         let (_, calls) = r.commit(B, 2, &ops(Some(&[(A, 10)]), &[]));
         assert_eq!(
             events(&calls, WAIT),
@@ -1510,6 +2110,134 @@ mod tests {
                 (DONE, d)
             ],
             "posted once each"
+        );
+    }
+
+    /// A decoder for a message of `queue`'s, as the host makes one for each.
+    fn sender(r: &Rig, queue: u64) -> GraphicsDecoder<FakePlatform> {
+        (r.dec.decoders()).sender(Some(context(queue)), r.dec.sinks.clone())
+    }
+
+    /// Carries out queue `queue`'s buffer at `seqno` of `ops` on a thread of its own, as a queue's
+    /// service thread does: begun, then walked and committed, and let go of. Its outcome, and
+    /// whether queue `named`'s buffers were committed through `through` as its begin ended.
+    fn carry_out(
+        r: &Rig,
+        queue: u64,
+        seqno: u64,
+        ops: &[u8],
+        (named, through): (u64, u64),
+    ) -> std::thread::JoinHandle<(bool, Result<(), DecodeError>)> {
+        let mut dec = sender(r, queue);
+        let marks = r.dec.shared.surface_order.lock().marks(named);
+        let (p, message) = (Arc::clone(&r.p), message(queue, seqno, ops));
+        (std::thread::Builder::new().name(format!("queue-{queue:#x}")))
+            .spawn(move || {
+                let device = p.device();
+                let begun = dec.begin_taken(&device, &message, Some(queue), false);
+                let after = marks.commit.committed_through(through);
+                let done = match begun.unwrap() {
+                    Ok(begun) => dec.finish_command_buffer(&device, &message, begun).unwrap(),
+                    Err(e) => Err(e),
+                };
+                (after, done)
+            })
+            .unwrap()
+    }
+
+    /// Two buffers whose `SURFACE_ORDER`s name each other, as names written wrong do (the bundle
+    /// names only buffers posted before the post that names them), both published on their rings
+    /// and neither walked, hold each other's begin: both queues' threads wait, and past
+    /// [`BEGIN_WAIT_LOGGED`] each begin names in the log the buffer it waits for. A guest's own
+    /// teardown ends the hold: the close of one buffer's process ends its queue, and with it both
+    /// waits, and the other process's buffer goes on as one whose named queue ended does
+    #[test]
+    fn buffers_naming_each_other_hold_their_queues_until_a_process_closes() {
+        let r = rig();
+        for queue in [A, B] {
+            r.dec.surface_order_queue_made(queue, Arc::new(|| Some(1)));
+        }
+        let logs = reims_vgpu_vulkan::core::testkit::logs::capture();
+        let x = carry_out(&r, A, 1, &ops(Some(&[(B, 1)]), &[]), (B, 1));
+        let y = carry_out(&r, B, 1, &ops(Some(&[(A, 1)]), &[]), (A, 1));
+        let (a, b) = {
+            let mut order = r.dec.shared.surface_order.lock();
+            (order.marks(A), order.marks(B))
+        };
+        assert!(
+            crate::graphics::tests::eventually(|| a.commit.has_waiters() && b.commit.has_waiters()),
+            "each begin waits for the other's buffer"
+        );
+        r.p.virtual_clock().advance(BEGIN_WAIT_LOGGED);
+        let line = |queue: u64, named: u64| {
+            format!(
+                "queue {queue:#x}'s buffer 1 has waited {BEGIN_WAIT_LOGGED:?} at its begin for \
+                 queue {named:#x}'s buffer 1 (the host took that queue's buffers through 0 and \
+                 committed them through 0)"
+            )
+        };
+        let mut lines = Vec::new();
+        let both = crate::graphics::tests::eventually(|| {
+            lines.extend(logs.take().into_iter().map(|(_, _, line)| line));
+            [line(A, B), line(B, A)]
+                .iter()
+                .all(|want| lines.iter().any(|l| l.contains(want.as_str())))
+        });
+        assert!(both, "each begin's wait is named: {lines:?}");
+        assert!(!x.is_finished() && !y.is_finished(), "a begin went on");
+
+        r.dec.drop_context(&r.device, context(A));
+        assert!(
+            crate::graphics::tests::eventually(|| x.is_finished() && y.is_finished()),
+            "the close ended neither wait"
+        );
+        let _ = x.join().unwrap();
+        let (_, done) = y.join().unwrap();
+        assert_eq!(done, Ok(()), "process 2's buffer goes on");
+        assert_eq!(r.dec.shared.surface_order.lock().counts().begins_waited, 2);
+    }
+
+    /// A buffer whose begin waits for a buffer it names that the host has not walked holds no
+    /// ticket of the commit order meanwhile: a doorbell's thread does not answer it, as the
+    /// buffer it names has not finished, so the named buffer, carried out meanwhile, is committed
+    /// waiting for nothing of it, and only then does the waiting buffer begin, get its
+    /// `CB_SUBMITTED` and commit. Answered on the doorbell's thread, it would take its ticket
+    /// before the named buffer's begin; the named buffer's commit would wait for that ticket, and
+    /// the ticket's buffer for the named buffer's commit
+    #[test]
+    fn a_buffer_waiting_for_one_it_names_is_answered_on_no_doorbell() {
+        let mut r = rig();
+        let posted = posting(&mut r);
+        for queue in [A, B] {
+            r.dec.surface_order_queue_made(queue, Arc::new(|| Some(1)));
+        }
+        let waiting = message(B, 1, &ops(Some(&[(A, 1)]), &asks()));
+        let answered = (r.dec.decoders()).answer_at_doorbell(context(B), &waiting, |_| true);
+        assert!(!answered, "answered with the buffer it names not walked");
+        let x = carry_out(&r, B, 1, &ops(Some(&[(A, 1)]), &asks()), (A, 1));
+        let a = r.dec.shared.surface_order.lock().marks(A);
+        assert!(
+            crate::graphics::tests::eventually(|| a.commit.has_waiters()),
+            "its begin does not wait"
+        );
+        assert!(of(&posted, &[cb(B, 1)]).is_empty(), "answered at its take");
+
+        let named = message(A, 1, &ops(Some(&[]), &[]));
+        let mut dec = sender(&r, A);
+        let begun = (dec.begin_taken(&r.device, &named, Some(A), false).unwrap()).unwrap();
+        let done = dec.finish_command_buffer(&r.device, &named, begun).unwrap();
+        assert_eq!(done, Ok(()));
+        drop(dec);
+        assert!(
+            crate::graphics::tests::eventually(|| x.is_finished()),
+            "the waiting buffer never began"
+        );
+        let (after, done) = x.join().unwrap();
+        assert!(after, "begun before the buffer it names was committed");
+        assert_eq!(done, Ok(()));
+        assert!(
+            of(&posted, &[cb(B, 1)]).contains(&(RGFX_EVT_CB_SUBMITTED, cb(B, 1))),
+            "no CB_SUBMITTED"
         );
     }
 }

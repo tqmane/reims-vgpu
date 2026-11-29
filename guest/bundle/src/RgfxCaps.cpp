@@ -5,11 +5,13 @@
 
 #include "RgfxCaps.hpp"
 
+#include "../../kext/src/RgfxDeviceName.hpp"
 #include "../../kext/src/RgfxUserClientABI.hpp"
 
 #include <algorithm>
 
 #include <cstring>
+#include <sys/sysctl.h>
 #include <vector>
 
 // The enum counts match the blob's arrays: a drift in either is caught here, at
@@ -321,6 +323,27 @@ std::string rgfxVendorNameOf(const char *name)
 	if (first == "Intel" || first == "Intel(R)")
 		return "Intel(R)";
 	return "AMD";
+}
+
+std::string rgfxMetalNameOf(const char *hostName)
+{
+	char out[kRgfxX86NameMax];
+	const size_t n = rgfxX86Name(reinterpret_cast<const uint8_t *>(hostName), strlen(hostName), out);
+	return std::string(out, n);
+}
+
+std::string rgfxMetalVendorNameOf(const char *hostName)
+{
+	return rgfxVendorNameOf(rgfxMetalNameOf(hostName).c_str());
+}
+
+uint64_t rgfxConcurrentCompilationTaskCount()
+{
+	int cpus = 0;
+	size_t length = sizeof(cpus);
+	if (sysctlbyname("hw.logicalcpu", &cpus, &length, nullptr, 0) != 0 || cpus < 1)
+		return 1;
+	return static_cast<uint64_t>(cpus);
 }
 
 std::string rgfxFamilyNameOf(const char *name)

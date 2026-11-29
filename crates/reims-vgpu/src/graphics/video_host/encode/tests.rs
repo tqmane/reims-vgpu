@@ -57,9 +57,9 @@ fn settings() -> RgfxVideoEncodeSettings {
 /// What the encoder and its frames saw, in order.
 #[derive(Debug, Clone, PartialEq, Eq)]
 enum Seen {
-    /// A frame taken: its index, whether it carried settings, and whether it was forced a
-    /// keyframe.
-    Took(u64, bool, bool),
+    /// A frame taken: its index, whether it carried settings, whether it was forced a keyframe,
+    /// and whether it is coded in place of the last.
+    Took(u64, bool, bool, bool),
     /// A frame finished: its index, its source's first luma byte and chroma byte, and the
     /// capacity it had.
     Finished(u64, u8, u8, usize),
@@ -83,7 +83,7 @@ struct Encoder {
     answers: VecDeque<Answer>,
 }
 
-impl HostEncoder for Encoder {
+impl HostEncoder<P> for Encoder {
     fn check(&self, settings: &RgfxVideoEncodeSettings) -> Result<(), BackendError> {
         if settings.width > 4096 {
             return Err("past the test's largest".into());
@@ -91,11 +91,12 @@ impl HostEncoder for Encoder {
         Ok(())
     }
 
-    fn encode(&mut self, frame: EncodeFrame) -> Result<Box<dyn HostEncodedFrame>, BackendError> {
+    fn encode(&mut self, frame: EncodeFrame) -> Result<Box<dyn HostEncodedFrame<P>>, BackendError> {
         self.log.lock().push(Seen::Took(
             frame.frame_index,
             frame.settings.is_some(),
             frame.force_keyframe,
+            frame.in_place,
         ));
         let answer = self.answers.pop_front().unwrap_or(Answer::Unit(10));
         Ok(Box::new(Frame {
@@ -112,12 +113,13 @@ struct Frame {
     answer: Answer,
 }
 
-impl HostEncodedFrame for Frame {
+impl HostEncodedFrame<P> for Frame {
     fn finish(
         self: Box<Self>,
-        source: &EncodeSource,
+        source: &mut FrameSource<'_, P>,
         out: &mut [u8],
     ) -> Result<Encoded, BackendError> {
+        let source = source.host()?;
         // SAFETY: each plane's first row lies in the source's host bytes.
         let (luma, chroma) = unsafe { (*source.luma.at, *source.chroma.at) };
         (self.log.lock()).push(Seen::Finished(self.index, luma, chroma, out.len()));
@@ -170,6 +172,11 @@ fn planes(source: &FakeBuffer, width: u64, height: u64) -> (VideoPlane<'_, P>, V
         cached: source.contents().is_null(),
         pages: None,
         cache: None,
+        rows_room: None,
+        #[cfg(unix)]
+        surface: None,
+        #[cfg(windows)]
+        drawn: None,
     };
     (plane(0, height), plane(8192, height / 2))
 }
@@ -193,6 +200,7 @@ fn encode<'a>(
         result_offset: 1024,
         frame_index: index,
         force_keyframe: false,
+        in_place: false,
         settings,
     }
 }
@@ -235,7 +243,14 @@ fn an_encode_writes_its_access_unit_then_its_result_then_signals() {
         1
     );
     assert_eq!(s.encode(&encode(&src, &second, 1, None)).unwrap(), 2);
-    assert!(event_of(&s).wait_until_signaled_value(2, 10_000));
+    // Frame 1 again, in place of the last: the backend is told so.
+    let again = buffer(&p, 4096, SHARED);
+    let in_place = VideoEncode {
+        in_place: true,
+        ..encode(&src, &again, 1, None)
+    };
+    assert_eq!(s.encode(&in_place).unwrap(), 3);
+    assert!(event_of(&s).wait_until_signaled_value(3, 10_000));
     let b = bytes(&first);
     assert!(b[..256].iter().all(|&x| x == UNTOUCHED));
     assert!(b[256..276].iter().all(|&x| x == 0));
@@ -264,12 +279,17 @@ fn an_encode_writes_its_access_unit_then_its_result_then_signals() {
         (log.lock().iter().cloned()).partition(|seen| matches!(seen, Seen::Took(..)));
     assert_eq!(
         took,
-        [Seen::Took(0, true, false), Seen::Took(1, false, false)]
+        [
+            Seen::Took(0, true, false, false),
+            Seen::Took(1, false, false, false),
+            Seen::Took(1, false, false, true),
+        ]
     );
     assert_eq!(
         finished,
         [
             Seen::Finished(0, 0x11, 0x22, 512),
+            Seen::Finished(1, 0x11, 0x22, 512),
             Seen::Finished(1, 0x11, 0x22, 512),
         ]
     );
@@ -392,6 +412,51 @@ fn a_source_in_a_device_cache_is_copied_out_of_it_first() {
     assert_eq!(s.counts.lock().staged, 1);
     let finished = log.lock().last().cloned();
     assert!(matches!(finished, Some(Seen::Finished(0, _, 0x22, 512))));
+    drop(s);
+}
+
+/// A source plane in a device cache whose copy out the platform makes no blit encoder for fails
+/// its frame, signalled with a failed result, rather than handing the encoder the staging
+/// buffer's earlier bytes (`Stage::copy_with_caches`); the next frame's copy runs as any.
+#[test]
+fn a_source_whose_copy_out_has_no_blit_encoder_fails_its_frame() {
+    use reims_vgpu_vulkan::core::testkit::Step;
+    let p = FakePlatform::new();
+    p.world().set_auto_complete(Some(CompleteOn::Caller));
+    let log = Log::default();
+    let s = session(&p, vec![], &log);
+    let cache = buffer(&p, 16384, PRIVATE);
+    let pages = source(&p);
+    let (failed, next) = (buffer(&p, 4096, SHARED), buffer(&p, 4096, SHARED));
+    let (luma, _) = planes(&cache, 64, 32);
+    let (_, chroma) = planes(&pages, 64, 32);
+    p.script().push("blitCommandEncoder", Step::Nil);
+    let mut e = encode(&pages, &failed, 0, Some(settings()));
+    (e.luma, e.chroma) = (luma, chroma);
+    assert_eq!(s.encode(&e).unwrap(), 1);
+    assert!(event_of(&s).wait_until_signaled_value(1, 10_000));
+    assert!(
+        p.call_log().calls_to(COPY).is_empty(),
+        "no copy out of the cache"
+    );
+    assert_eq!(result_in(&bytes(&failed)).status, RGFX_VIDEO_ENCODE_FAILED);
+    assert!(
+        !(log.lock().iter()).any(|seen| matches!(seen, Seen::Finished(..))),
+        "the encoder read no source"
+    );
+
+    let (luma, _) = planes(&cache, 64, 32);
+    let (_, chroma) = planes(&pages, 64, 32);
+    let mut e = encode(&pages, &next, 1, None);
+    (e.luma, e.chroma) = (luma, chroma);
+    assert_eq!(s.encode(&e).unwrap(), 2);
+    assert!(event_of(&s).wait_until_signaled_value(2, 10_000));
+    assert_eq!(
+        p.call_log().calls_to(COPY).len(),
+        32,
+        "the next frame's copy, one a row"
+    );
+    assert_eq!(result_in(&bytes(&next)).status, RGFX_VIDEO_ENCODE_OK);
     drop(s);
 }
 

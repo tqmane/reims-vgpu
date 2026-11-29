@@ -14,8 +14,10 @@
 #import <objc/message.h>
 
 #include <algorithm>
+#include <chrono>
 #include <cstdint>
 #include <cstring>
+#include <functional>
 #include <string>
 #include <thread>
 #include <utility>
@@ -56,7 +58,8 @@
 #include "rgfx_test_ring.hpp" // CHECK, g_checks, TestRing, expectMessage
 #include "../../kext/src/RgfxQueuePublish.hpp"
 
-void rgfxProtocolTests();
+void rgfxProtocolTests(const char *self);
+int rgfxProtocolFairShareCase(const char *name);
 void drainRing(TestRing &ring); // shell_tests.mm
 
 namespace {
@@ -447,6 +450,332 @@ void test_inline_bytes_parallel()
 	} // @autoreleasepool
 }
 
+// Where the device keeps a GPU copy of a Managed buffer (uploadsManaged), the chunks are Managed,
+// and each commit tells the host what its encoders wrote in each chunk it used: one
+// BUFFER_DID_MODIFY_RANGE a chunk, from its start to the end of the last bytes put there, on the
+// control ring before the buffer goes on its own ring. A command buffer committed while an
+// earlier one is in flight takes a chunk of its own, and a chunk the host completed is reused
+// with the extent of its new bytes alone. With Shared chunks a commit tells nothing.
+void test_inline_bytes_managed()
+{
+	MTLTextureDescriptor *shape =
+	    [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:MTLPixelFormatBGRA8Unorm
+	                                                       width:64
+	                                                      height:64
+	                                                   mipmapped:NO];
+	RgfxMsgHeader none = {};
+	std::vector<uint8_t> noneBytes;
+	const uint32_t a[4] = {0x11111111, 0x22222222, 0x33333333, 0x44444444};
+	const uint8_t t[8] = {9, 8, 7, 6, 5, 4, 3, 2};
+	{
+		QueueFixture fx;
+		@autoreleasepool {
+		fx.queue.uploadsManaged = YES;
+		RgfxTexture *target = shapeTexture(shape, 0x42);
+
+		// Two encoders fill one chunk: the render encoder's 16 bytes at 0, the compute
+		// encoder's 8 at 256.
+		id<MTLCommandBuffer> cb = [fx.queue commandBuffer];
+		id<MTLRenderCommandEncoder> renc = [cb renderCommandEncoderWithDescriptor:onePass(target)];
+		[renc setVertexBytes:a length:sizeof(a) atIndex:1];
+		[renc endEncoding];
+		id<MTLComputeCommandEncoder> cenc = [cb computeCommandEncoder];
+		[cenc setBytes:t length:sizeof(t) atIndex:5];
+		[cenc endEncoding];
+		auto chunk =
+		    expectMessage<RgfxBufferOverHostMemory>(fx.control, RGFX_CMD_BUFFER_OVER_HOST_MEMORY);
+		CHECK(chunk.length == RgfxUploadArena::kUploadChunkSize);
+		CHECK(chunk.options == MTLResourceStorageModeManaged);
+		// Nothing is told before the commit.
+		CHECK(!fx.control.next(&none, &noneBytes));
+		[cb commit];
+		// The range is on the control ring by the time the buffer is on its own.
+		auto range =
+		    expectMessage<RgfxBufferDidModifyRange>(fx.control, RGFX_CMD_BUFFER_DID_MODIFY_RANGE);
+		CHECK(range.obj_id == chunk.obj_id && range.location == 0 && range.length == 256 + 8);
+		CHECK(!fx.control.next(&none, &noneBytes));
+		uint64_t seqno = 0;
+		std::vector<Op> ops = fx.nextOps(&seqno);
+		auto cse = findOp(ops, RGFX_OP_COMPUTE_SET_BUFFERS)
+		               ->elem<RgfxComputeOpSetBuffers, RgfxComputeBufferBinding>(0);
+		CHECK(cse.buffer_obj_id == chunk.obj_id && cse.offset == 256);
+		CHECK(std::memcmp(fx.regionAt(chunk.region_offset, 256), t, sizeof(t)) == 0);
+
+		// In flight still: the next buffer's bytes go in a chunk of their own, told alone.
+		id<MTLCommandBuffer> cb2 = [fx.queue commandBuffer];
+		id<MTLComputeCommandEncoder> cenc2 = [cb2 computeCommandEncoder];
+		[cenc2 setBytes:a length:12 atIndex:0];
+		[cenc2 endEncoding];
+		auto chunk2 =
+		    expectMessage<RgfxBufferOverHostMemory>(fx.control, RGFX_CMD_BUFFER_OVER_HOST_MEMORY);
+		CHECK(chunk2.obj_id != chunk.obj_id && chunk2.options == MTLResourceStorageModeManaged);
+		[cb2 commit];
+		auto range2 =
+		    expectMessage<RgfxBufferDidModifyRange>(fx.control, RGFX_CMD_BUFFER_DID_MODIFY_RANGE);
+		CHECK(range2.obj_id == chunk2.obj_id && range2.location == 0 && range2.length == 12);
+		uint64_t seqno2 = 0;
+		(void)fx.nextOps(&seqno2);
+		// The first chunk's bytes are still the first buffer's.
+		CHECK(std::memcmp(fx.regionAt(chunk.region_offset, 0), a, sizeof(a)) == 0);
+
+		// Once the host completed the first buffer, its chunk is reused from its start, and the
+		// next commit tells the new bytes' extent alone.
+		fx.complete(cb, seqno);
+		id<MTLCommandBuffer> cb3 = [fx.queue commandBuffer];
+		id<MTLComputeCommandEncoder> cenc3 = [cb3 computeCommandEncoder];
+		[cenc3 setBytes:t length:4 atIndex:0];
+		[cenc3 endEncoding];
+		CHECK(!fx.control.next(&none, &noneBytes));
+		[cb3 commit];
+		auto range3 =
+		    expectMessage<RgfxBufferDidModifyRange>(fx.control, RGFX_CMD_BUFFER_DID_MODIFY_RANGE);
+		CHECK(range3.obj_id == chunk.obj_id && range3.location == 0 && range3.length == 4);
+		uint64_t seqno3 = 0;
+		std::vector<Op> ops3 = fx.nextOps(&seqno3);
+		auto cse3 = findOp(ops3, RGFX_OP_COMPUTE_SET_BUFFERS)
+		                ->elem<RgfxComputeOpSetBuffers, RgfxComputeBufferBinding>(0);
+		CHECK(cse3.buffer_obj_id == chunk.obj_id && cse3.offset == 0);
+		CHECK(std::memcmp(fx.regionAt(chunk.region_offset, 0), t, 4) == 0);
+
+		// Bytes past the run's room take the next chunk: each chunk's extent is told, the first
+		// up to the run it left.
+		std::vector<uint8_t> most(RgfxUploadArena::kUploadChunkSize - 0x80, 0x3c);
+		fx.complete(cb2, seqno2);
+		fx.complete(cb3, seqno3);
+		id<MTLCommandBuffer> cb4 = [fx.queue commandBuffer];
+		id<MTLComputeCommandEncoder> cenc4 = [cb4 computeCommandEncoder];
+		[cenc4 setBytes:a length:sizeof(a) atIndex:0];
+		[cenc4 setBytes:most.data() length:most.size() atIndex:1];
+		[cenc4 endEncoding];
+		CHECK(!fx.control.next(&none, &noneBytes));
+		[cb4 commit];
+		auto r4a =
+		    expectMessage<RgfxBufferDidModifyRange>(fx.control, RGFX_CMD_BUFFER_DID_MODIFY_RANGE);
+		auto r4b =
+		    expectMessage<RgfxBufferDidModifyRange>(fx.control, RGFX_CMD_BUFFER_DID_MODIFY_RANGE);
+		CHECK(r4a.obj_id != r4b.obj_id && r4a.location == 0 && r4b.location == 0);
+		CHECK((r4a.length == sizeof(a) && r4b.length == most.size()) ||
+		      (r4b.length == sizeof(a) && r4a.length == most.size()));
+		CHECK(!fx.control.next(&none, &noneBytes));
+		uint64_t seqno4 = 0;
+		(void)fx.nextOps(&seqno4);
+		fx.complete(cb4, seqno4);
+		} // @autoreleasepool
+	}
+	{
+		// Shared chunks: the host reads them in place, and a commit tells nothing.
+		QueueFixture fx;
+		@autoreleasepool {
+		id<MTLCommandBuffer> cb = [fx.queue commandBuffer];
+		id<MTLComputeCommandEncoder> cenc = [cb computeCommandEncoder];
+		[cenc setBytes:t length:sizeof(t) atIndex:5];
+		[cenc endEncoding];
+		auto chunk =
+		    expectMessage<RgfxBufferOverHostMemory>(fx.control, RGFX_CMD_BUFFER_OVER_HOST_MEMORY);
+		CHECK(chunk.options == MTLResourceStorageModeShared);
+		[cb commit];
+		CHECK(!fx.control.next(&none, &noneBytes));
+		uint64_t seqno = 0;
+		(void)fx.nextOps(&seqno);
+		fx.complete(cb, seqno);
+		} // @autoreleasepool
+	}
+}
+
+// Where the device takes them in the buffer's stream too (uploadsWritten), a commit names the
+// bytes its encoders wrote in each Managed chunk in one RGFX_OP_UPLOADS_WRITTEN before its first
+// encoder, a record a chunk from its start, and posts no range message on the control ring; a
+// buffer that put no bytes carries no such op.
+void test_inline_bytes_written()
+{
+	MTLTextureDescriptor *shape =
+	    [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:MTLPixelFormatBGRA8Unorm
+	                                                       width:64
+	                                                      height:64
+	                                                   mipmapped:NO];
+	RgfxMsgHeader none = {};
+	std::vector<uint8_t> noneBytes;
+	const uint32_t a[4] = {0x11111111, 0x22222222, 0x33333333, 0x44444444};
+	const uint8_t t[8] = {9, 8, 7, 6, 5, 4, 3, 2};
+	// The records of the stream's UPLOADS_WRITTEN, which lies before its first encoder; none
+	// where it holds none.
+	auto writtenOf = [](const std::vector<Op> &ops) {
+		std::vector<RgfxUploadWritten> written;
+		bool seen = false, encoder = false;
+		for (const Op &op : ops) {
+			if (op.tag == RGFX_OP_ENCODER_BEGIN_RENDER || op.tag == RGFX_OP_ENCODER_BEGIN_COMPUTE ||
+			    op.tag == RGFX_OP_ENCODER_BEGIN_BLIT)
+				encoder = true;
+			if (op.tag != RGFX_OP_UPLOADS_WRITTEN)
+				continue;
+			CHECK(!seen && !encoder);
+			seen = true;
+			CHECK(op.body.size() % sizeof(RgfxUploadWritten) == 0);
+			for (size_t at = 0; at + sizeof(RgfxUploadWritten) <= op.body.size();
+			     at += sizeof(RgfxUploadWritten)) {
+				RgfxUploadWritten w = {};
+				std::memcpy(&w, op.body.data() + at, sizeof(w));
+				written.push_back(w);
+			}
+		}
+		return written;
+	};
+	QueueFixture fx;
+	@autoreleasepool {
+	fx.queue.uploadsManaged = YES;
+	fx.queue.uploadsWritten = YES;
+	RgfxTexture *target = shapeTexture(shape, 0x42);
+
+	// Two encoders fill one chunk: 16 bytes at 0, 8 at 256.
+	id<MTLCommandBuffer> cb = [fx.queue commandBuffer];
+	id<MTLRenderCommandEncoder> renc = [cb renderCommandEncoderWithDescriptor:onePass(target)];
+	[renc setVertexBytes:a length:sizeof(a) atIndex:1];
+	[renc endEncoding];
+	id<MTLComputeCommandEncoder> cenc = [cb computeCommandEncoder];
+	[cenc setBytes:t length:sizeof(t) atIndex:5];
+	[cenc endEncoding];
+	auto chunk =
+	    expectMessage<RgfxBufferOverHostMemory>(fx.control, RGFX_CMD_BUFFER_OVER_HOST_MEMORY);
+	CHECK(chunk.options == MTLResourceStorageModeManaged);
+	[cb commit];
+	CHECK(!fx.control.next(&none, &noneBytes));
+	uint64_t seqno = 0;
+	std::vector<Op> ops = fx.nextOps(&seqno);
+	std::vector<RgfxUploadWritten> written = writtenOf(ops);
+	CHECK(written.size() == 1);
+	if (written.size() == 1)
+		CHECK(written[0].buffer_obj_id == chunk.obj_id && written[0].length == 256 + 8);
+	auto cse = findOp(ops, RGFX_OP_COMPUTE_SET_BUFFERS)
+	               ->elem<RgfxComputeOpSetBuffers, RgfxComputeBufferBinding>(0);
+	CHECK(cse.buffer_obj_id == chunk.obj_id && cse.offset == 256);
+	fx.complete(cb, seqno);
+
+	// Bytes past the run's room take the next chunk: a record each, the first up to the run it
+	// left.
+	std::vector<uint8_t> most(RgfxUploadArena::kUploadChunkSize - 0x80, 0x3c);
+	id<MTLCommandBuffer> cb2 = [fx.queue commandBuffer];
+	id<MTLComputeCommandEncoder> cenc2 = [cb2 computeCommandEncoder];
+	[cenc2 setBytes:a length:sizeof(a) atIndex:0];
+	[cenc2 setBytes:most.data() length:most.size() atIndex:1];
+	[cenc2 endEncoding];
+	auto chunk2 =
+	    expectMessage<RgfxBufferOverHostMemory>(fx.control, RGFX_CMD_BUFFER_OVER_HOST_MEMORY);
+	[cb2 commit];
+	CHECK(!fx.control.next(&none, &noneBytes));
+	uint64_t seqno2 = 0;
+	written = writtenOf(fx.nextOps(&seqno2));
+	CHECK(written.size() == 2);
+	if (written.size() == 2) {
+		const bool inOrder = written[0].buffer_obj_id == chunk.obj_id;
+		const RgfxUploadWritten &first = inOrder ? written[0] : written[1];
+		const RgfxUploadWritten &second = inOrder ? written[1] : written[0];
+		CHECK(first.buffer_obj_id == chunk.obj_id && first.length == sizeof(a));
+		CHECK(second.buffer_obj_id == chunk2.obj_id && second.length == most.size());
+	}
+	fx.complete(cb2, seqno2);
+
+	// No bytes put: no record.
+	id<MTLCommandBuffer> cb3 = [fx.queue commandBuffer];
+	id<MTLComputeCommandEncoder> cenc3 = [cb3 computeCommandEncoder];
+	[cenc3 endEncoding];
+	[cb3 commit];
+	CHECK(!fx.control.next(&none, &noneBytes));
+	uint64_t seqno3 = 0;
+	std::vector<Op> ops3 = fx.nextOps(&seqno3);
+	CHECK(findOp(ops3, RGFX_OP_UPLOADS_WRITTEN) == nullptr);
+	fx.complete(cb3, seqno3);
+	} // @autoreleasepool
+}
+
+// A parallel pass's sub-encoders fill Managed chunks from threads of their own: each chunk's
+// told extent holds every binding's bytes in it.
+void test_inline_bytes_managed_parallel()
+{
+	QueueFixture fx;
+	@autoreleasepool {
+	fx.queue.uploadsManaged = YES;
+	RgfxTexture *target = shapeTexture(
+	    [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:MTLPixelFormatBGRA8Unorm
+	                                                       width:64
+	                                                      height:64
+	                                                   mipmapped:NO],
+	    0x42);
+	constexpr uint32_t kSubs = 4, kPuts = 40;
+	id<MTLCommandBuffer> cb = [fx.queue commandBuffer];
+	id<MTLParallelRenderCommandEncoder> par =
+	    [cb parallelRenderCommandEncoderWithDescriptor:onePass(target)];
+	std::vector<id<MTLRenderCommandEncoder>> subs;
+	for (uint32_t i = 0; i < kSubs; i++)
+		subs.push_back([par renderCommandEncoder]);
+	std::vector<std::thread> threads;
+	for (uint32_t i = 0; i < kSubs; i++) {
+		id<MTLRenderCommandEncoder> sub = subs[i];
+		threads.emplace_back([sub, i] {
+			@autoreleasepool {
+				for (uint32_t j = 0; j < kPuts; j++) {
+					const uint32_t v[4] = {i, j, 0, 0};
+					[sub setVertexBytes:v length:sizeof(v) atIndex:0];
+				}
+				[sub endEncoding];
+			}
+		});
+	}
+	for (std::thread &t : threads)
+		t.join();
+	[par endEncoding];
+	id<MTLComputeCommandEncoder> cenc = [cb computeCommandEncoder];
+	const uint32_t last[4] = {9, 8, 7, 6};
+	[cenc setBytes:last length:sizeof(last) atIndex:0];
+	[cenc endEncoding];
+	std::vector<uint64_t> chunkIds;
+	RgfxMsgHeader h = {};
+	std::vector<uint8_t> bytes;
+	while (fx.control.next(&h, &bytes)) {
+		CHECK(h.type == RGFX_CMD_BUFFER_OVER_HOST_MEMORY);
+		RgfxBufferOverHostMemory c = {};
+		std::memcpy(&c, bytes.data(), sizeof(c));
+		CHECK(c.options == MTLResourceStorageModeManaged);
+		chunkIds.push_back(c.obj_id);
+	}
+	CHECK(!chunkIds.empty());
+	[cb commit];
+	std::vector<std::pair<uint64_t, uint64_t>> told; // chunk, extent
+	while (fx.control.next(&h, &bytes)) {
+		CHECK(h.type == RGFX_CMD_BUFFER_DID_MODIFY_RANGE);
+		RgfxBufferDidModifyRange r = {};
+		std::memcpy(&r, bytes.data(), sizeof(r));
+		CHECK(r.location == 0);
+		CHECK(std::find_if(told.begin(), told.end(),
+		                   [&](const auto &p) { return p.first == r.obj_id; }) == told.end());
+		told.emplace_back(r.obj_id, r.length);
+	}
+	CHECK(told.size() == chunkIds.size());
+	auto extentOf = [&](uint64_t objId) -> uint64_t {
+		for (const auto &p : told) {
+			if (p.first == objId)
+				return p.second;
+		}
+		return 0;
+	};
+	uint64_t seqno = 0;
+	std::vector<Op> ops = fx.nextOps(&seqno);
+	uint32_t bound = 0;
+	for (const Op &op : ops) {
+		if (op.tag == RGFX_OP_RENDER_SET_VERTEX_BUFFER) {
+			auto vb = op.as<RgfxOpSetVertexBuffer>();
+			CHECK(vb.offset + 16 <= extentOf(vb.buffer_obj_id));
+			bound++;
+		} else if (op.tag == RGFX_OP_COMPUTE_SET_BUFFERS) {
+			auto cse = op.elem<RgfxComputeOpSetBuffers, RgfxComputeBufferBinding>(0);
+			CHECK(cse.offset + sizeof(last) <= extentOf(cse.buffer_obj_id));
+			bound++;
+		}
+	}
+	CHECK(bound == kSubs * kPuts + 1);
+	fx.complete(cb, seqno);
+	} // @autoreleasepool
+}
+
 // Without a region the bytes have nowhere to go: no binding is made (and it is logged), and the
 // command buffer fails with MTLCommandBufferErrorOutOfMemory.
 void test_inline_bytes_without_region()
@@ -660,6 +989,12 @@ struct PublishingKext {
 	std::string calls;
 	uint64_t heldAtPublish = 0;
 	uint32_t word = 0;
+	// At most this many messages of a call are posted, the rest refused, as where the control ring
+	// fills.
+	uint32_t takes = UINT32_MAX;
+	// Run once, at the next batch call with a publish, before it posts: the bundle's held messages
+	// are locked for the call then.
+	std::function<void()> once = nullptr;
 
 	static bool submitOne(void *context, const void *message, uint32_t size, uint64_t *out_seqno,
 	                      uint32_t *out_status)
@@ -676,7 +1011,7 @@ struct PublishingKext {
 	{
 		const uint8_t *m = static_cast<const uint8_t *>(messages);
 		uint32_t posted = 0;
-		for (uint32_t at = 0; at < bytes && !refuse; posted++) {
+		for (uint32_t at = 0; at < bytes && !refuse && posted < takes; posted++) {
 			RgfxMsgHeader header;
 			std::memcpy(&header, m + at, sizeof(header));
 			if (!direct->tryPost(header.type, m + at, header.size, nullptr))
@@ -711,6 +1046,8 @@ struct PublishingKext {
 	{
 		PublishingKext *kext = static_cast<PublishingKext *>(context);
 		kext->calls += 'P';
+		if (std::function<void()> once = std::exchange(kext->once, nullptr))
+			once();
 		uint32_t count = 0;
 		for (uint32_t at = 0; at < bytes; count++) {
 			RgfxMsgHeader header;
@@ -909,6 +1246,119 @@ void test_commit_hands_its_publish_to_the_held()
 			CHECK(writer.flushLater());
 			CHECK(control.next(&h, &bytes) && h.type == RGFX_CMD_OBJECT_DESTROY);
 		}
+	}
+}
+
+// A create another thread makes while a commit's held messages are in the kext's call with the
+// buffer's publish (kRgfxKextFeatureQueuePublish) is none the buffer names, as it was made after
+// the commit began, and fails nothing: where the kext refused only a held destroy, the buffer goes
+// on its ring, published by the bundle, and completes; the create, held once the call is done,
+// goes behind the destroy at the next post. Run in a process of its own on fair-share mutexes
+// (rgfxRunFairShare): the other thread then takes the held messages between the call's hold and
+// any later one. A commit with nothing held makes no call, and its answer is the same
+// (RgfxRingWriter::flushPublishing).
+void test_commit_counts_only_the_held_it_posted()
+{
+	CHECK(rgfxMutexesFairShare());
+	TestRing control(0x8000);
+	RgfxRingWriter direct(control.base(), control.dataSize, RGFX_CONTROL_RING_ID,
+	                      TestRing::doorbell, nullptr);
+	TestRing submit(0x8000);
+	PublishingKext kext{&direct, &control, &submit, false, {}, 0, 0};
+	RgfxRingWriter writer(&PublishingKext::submitOne, &kext, 0x4000);
+	writer.setBatch(&PublishingKext::batch, 4096, 600ull * 1000000000);
+	writer.setBatchPublish(&PublishingKext::batchPublish);
+	RgfxIdSpace ids;
+	RgfxSerializer ser(writer, ids);
+	RgfxRingWriter submitWriter(submit.base(), submit.dataSize, PublishingKext::kQueueRing,
+	                            &PublishingKext::doorbell, &kext);
+	TestRing completion(0x8000);
+	RgfxReplyReader reader(completion.base(), completion.dataSize);
+	std::vector<uint8_t> mem(0x800000, 0);
+	RgfxRegion region(mem.data(), mem.size());
+	control.setConsumerIdle(1);
+	submit.setConsumerIdle(RGFX_CONSUMER_ASLEEP);
+	RgfxTextureDescriptor desc = {};
+	desc.texture_type = 2;
+	desc.pixel_format = 70;
+	desc.width = 4;
+	desc.height = 4;
+	desc.depth = 1;
+	desc.mipmap_level_count = 1;
+	desc.sample_count = 1;
+	desc.array_length = 1;
+	@autoreleasepool {
+		RgfxCommandQueue *queue = nil;
+		@autoreleasepool {
+			queue = [RgfxCommandQueue queueWithSubmitRing:&submitWriter
+			                                 submitOffset:PublishingKext::kQueueRing
+			                               completeOffset:0
+			                             completeDataSize:0
+			                                          ids:&ids
+			                                     maxCount:0
+			                                       device:nil
+			                                   serializer:&ser];
+		}
+		CHECK(queue != nil);
+		queue.replyReader = &reader;
+		queue.region = &region;
+		(void)expectQueueCreate(control);
+		MTLHeapDescriptor *hd = [[MTLHeapDescriptor alloc] init];
+		hd.size = 0x100000;
+		hd.storageMode = MTLStorageModePrivate;
+		RgfxHeap *heap = [RgfxHeap heapWithDescriptor:hd device:nil serializer:&ser];
+		CHECK(heap != nil);
+		drainRing(control);
+
+		// A heap-placed buffer and a destroy, held; the commit's call posts the buffer and refuses
+		// the destroy, and meanwhile another thread makes a texture, whose create waits for the
+		// held messages the call has locked.
+		id<MTLBuffer> buffer = [heap newBufferWithLength:256 options:MTLResourceStorageModePrivate];
+		CHECK(buffer != nil);
+		CHECK(ser.destroy(0x101));
+		kext.takes = 1;
+		RgfxCreated made = {};
+		std::thread other;
+		kext.once = [&] {
+			other = std::thread([&] { made = ser.createTexture(desc); });
+			std::this_thread::sleep_for(std::chrono::milliseconds(20));
+		};
+		kext.calls.clear();
+		id<MTLCommandBuffer> cb = [queue commandBuffer];
+		id<MTLBlitCommandEncoder> blit = [cb blitCommandEncoder];
+		[blit fillBuffer:buffer range:NSMakeRange(0, 256) value:0];
+		[blit endEncoding];
+		[cb commit];
+		other.join();
+		CHECK(made.posted && made.obj_id != 0 && made.seqno == 0);
+		RgfxMsgHeader h = {};
+		std::vector<uint8_t> bytes;
+		CHECK(control.next(&h, &bytes) && h.type == RGFX_CMD_BUFFER_AT_OFFSET);
+		CHECK(!control.next(&h, &bytes));
+		// The held in the kext's call, which refused the destroy and published nothing, then the
+		// bundle's publish and doorbell.
+		CHECK(submit.next(&h, &bytes) && h.type == RGFX_CMD_COMMAND_BUFFER && h.seqno == 1);
+		CHECK(kext.calls == "PD");
+		RgfxCbComplete done = {};
+		done.header.type = RGFX_EVT_CB_COMPLETE;
+		done.header.size = sizeof(done);
+		done.header.seqno = h.seqno;
+		done.cb_obj_id = ((RgfxResource *)cb).rgfxObjId;
+		done.status = RGFX_CB_OK;
+		CHECK(completion.postFromHost(&done, sizeof(done)));
+		[cb waitUntilCompleted];
+		CHECK(cb.status == MTLCommandBufferStatusCompleted);
+		CHECK(cb.error == nil);
+
+		// The texture's create, held behind the destroy, goes with it at the next post.
+		CHECK(writer.holdsBut(RGFX_CMD_OBJECT_DESTROY));
+		kext.takes = UINT32_MAX;
+		CHECK(ser.postHeldCreates());
+		CHECK(control.next(&h, &bytes) && h.type == RGFX_CMD_OBJECT_DESTROY);
+		CHECK(control.next(&h, &bytes) && h.type == RGFX_CMD_TEXTURE_CREATE);
+		uint64_t obj = 0;
+		std::memcpy(&obj, bytes.data() + sizeof(h), sizeof(obj));
+		CHECK(obj == made.obj_id);
 	}
 }
 
@@ -3203,15 +3653,93 @@ void test_surface_texture_alloc_sizes()
 	CHECK(none == 0);
 }
 
+// A texture let go while a command buffer committed before is in flight keeps its resource id
+// until the host completes the buffer, a failed completion counting, so a texture made meanwhile
+// takes another; one let go with none in flight gives its id back at once (RgfxRetireGate).
+void test_a_release_waits_for_the_buffers_committed_before_it()
+{
+	QueueFixture fx;
+	// Drained while fx lives: what the test lets go posts its destroy through fx.
+	@autoreleasepool {
+		MTLTextureDescriptor *td =
+		    [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:MTLPixelFormatRGBA8Unorm
+		                                                       width:16
+		                                                      height:16
+		                                                   mipmapped:NO];
+		td.storageMode = MTLStorageModePrivate;
+		auto make = [&]() -> RgfxTexture * {
+			RgfxTexture *t = nil;
+			@autoreleasepool {
+				t = [RgfxTexture textureWithDescriptor:td
+				                                  heap:RGFX_OBJ_NONE
+				                            heapOffset:0
+				                                device:nil
+				                            serializer:&fx.ser];
+			}
+			CHECK(t != nil);
+			return t;
+		};
+		auto let_go = [](RgfxTexture *__strong &t) {
+			@autoreleasepool {
+				t = nil;
+			}
+		};
+		// None in flight: the id goes back at once, and the next texture takes it.
+		RgfxTexture *t = make();
+		const uint64_t first = t.gpuResourceID._impl;
+		let_go(t);
+		t = make();
+		CHECK(t.gpuResourceID._impl == first);
+
+		// Let go after a commit: kept until the buffer completes.
+		id<MTLCommandBuffer> cb = [fx.queue commandBuffer];
+		[cb commit];
+		uint64_t seqno = 0;
+		(void)fx.nextOps(&seqno);
+		let_go(t);
+		CHECK(fx.ser.heldGiveBacks() == 1);
+		RgfxTexture *meanwhile = make();
+		CHECK(meanwhile.gpuResourceID._impl != first);
+		fx.complete(cb, seqno);
+		CHECK(fx.ser.heldGiveBacks() == 0);
+		t = make();
+		CHECK(t.gpuResourceID._impl == first);
+
+		// A buffer the host fails is done too.
+		id<MTLCommandBuffer> failing = [fx.queue commandBuffer];
+		[failing commit];
+		(void)fx.nextOps(&seqno);
+		let_go(t);
+		CHECK(fx.ser.heldGiveBacks() == 1);
+		RgfxCbComplete failed = {};
+		failed.header.type = RGFX_EVT_CB_COMPLETE;
+		failed.header.size = sizeof(failed);
+		failed.header.seqno = seqno;
+		failed.cb_obj_id = ((RgfxResource *)failing).rgfxObjId;
+		failed.status = RGFX_CB_INTERNAL;
+		failed.error_code = MTLCommandBufferErrorInternal;
+		CHECK(fx.completion.postFromHost(&failed, sizeof(failed)));
+		[failing waitUntilCompleted];
+		CHECK(failing.status == MTLCommandBufferStatusError);
+		CHECK(fx.ser.heldGiveBacks() == 0);
+		t = make();
+		CHECK(t.gpuResourceID._impl == first);
+	}
+}
+
 } // namespace
 
-void rgfxProtocolTests()
+void rgfxProtocolTests(const char *self)
 {
 	test_inline_bytes();
 	test_inline_bytes_parallel();
+	test_inline_bytes_managed();
+	test_inline_bytes_written();
+	test_inline_bytes_managed_parallel();
 	test_inline_bytes_without_region();
 	test_commit_behind_an_untaken_buffer_fails();
 	test_commit_hands_its_publish_to_the_held();
+	rgfxRunFairShare(self, "--protocol-fair-share", "commit-counts-only-the-held-it-posted");
 	test_doorbell_page_rings_at_its_first_byte();
 	test_render_barriers();
 	test_compute_dispatch_type();
@@ -3240,4 +3768,17 @@ void rgfxProtocolTests()
 	test_heap_sizes();
 	test_surface_texture_alloc_sizes();
 	test_queue_barriers();
+	test_a_release_waits_for_the_buffers_committed_before_it();
+}
+
+// A case rgfxRunFairShare runs in a process of its own (shell_tests --protocol-fair-share NAME): 0
+// where it passed.
+int rgfxProtocolFairShareCase(const char *name)
+{
+	if (std::strcmp(name, "commit-counts-only-the-held-it-posted") == 0) {
+		test_commit_counts_only_the_held_it_posted();
+		return 0;
+	}
+	std::fprintf(stderr, "no protocol fair-share case %s\n", name);
+	return 2;
 }

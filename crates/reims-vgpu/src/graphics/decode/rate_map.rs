@@ -70,13 +70,16 @@ fn write_samples(at: *mut u32, bits: &[u32]) {
 }
 
 impl<P: Platform> GraphicsDecoder<P> {
-    /// The platform's descriptor of the map `m` describes, with its layers set; `None` where the
-    /// message does not hold them, or the platform makes no layer of a layer's sample counts.
+    /// The platform's descriptor of the map `m` describes, with its layers set; else the status
+    /// its create or reset answers: [`RGFX_STATUS_INVALID_ARGUMENT`] where the message does not
+    /// hold a layer's record or samples, which every layer is read for before the platform makes
+    /// any, and [`RGFX_STATUS_REFUSED`] where the platform makes no layer of a layer's sample
+    /// counts, or makes one of other counts.
     fn rate_map_descriptor(
         &self,
         message: &[u8],
         m: &RgfxRateMapCreate,
-    ) -> RaiseResult<Option<P::RateMapDescriptor>> {
+    ) -> RaiseResult<Result<P::RateMapDescriptor, u32>> {
         let desc = self.platform.rate_map_descriptor(&RateMapDesc {
             screen_size: MtlSize::new(m.screen_width, m.screen_height, m.screen_depth),
             mutability: (m.flags & RGFX_RATE_MAP_MUTABILITY_SET != 0)
@@ -84,50 +87,49 @@ impl<P: Platform> GraphicsDecoder<P> {
             min_factor: None,
         });
         let stride = size_of::<RgfxRateMapLayer>() as u64;
+        let mut layers = Vec::new();
         for index in 0..u64::from(m.layer_count) {
             let Some(layer) = u32::try_from(u64::from(m.layers_offset) + index * stride)
                 .ok()
                 .and_then(|at| read_at::<RgfxRateMapLayer>(message, at))
             else {
-                return Ok(None);
+                return Ok(Err(RGFX_STATUS_INVALID_ARGUMENT));
             };
-            let (h, v) = (
-                layer.horizontal_count as usize,
-                layer.vertical_count as usize,
-            );
+            let h = layer.horizontal_count as usize;
             let Some(bits) = h
-                .checked_add(v)
+                .checked_add(layer.vertical_count as usize)
                 .and_then(|n| samples(message, layer.samples_offset as usize, n))
             else {
-                return Ok(None);
+                return Ok(Err(RGFX_STATUS_INVALID_ARGUMENT));
             };
-            let Some(made) = self.platform.new_rate_map_layer(
-                ON,
-                MtlSize::new(
-                    layer.horizontal_count.into(),
-                    layer.vertical_count.into(),
-                    0,
-                ),
-            )?
+            layers.push((layer, bits));
+        }
+        for (index, (layer, bits)) in (0..).zip(layers) {
+            let (h, v) = (layer.horizontal_count, layer.vertical_count);
+            let Some(made) = self
+                .platform
+                .new_rate_map_layer(ON, MtlSize::new(h.into(), v.into(), 0))?
             else {
-                return Ok(None);
+                return Ok(Err(RGFX_STATUS_REFUSED));
             };
             let counts = made.sample_count();
-            if counts.width != h as u64 || counts.height != v as u64 {
-                return Ok(None);
+            if counts.width != u64::from(h) || counts.height != u64::from(v) {
+                return Ok(Err(RGFX_STATUS_REFUSED));
             }
-            write_samples(made.horizontal_sample_storage().as_ptr(), &bits[..h]);
-            write_samples(made.vertical_sample_storage().as_ptr(), &bits[h..]);
+            let (horizontal, vertical) = bits.split_at(h as usize);
+            write_samples(made.horizontal_sample_storage().as_ptr(), horizontal);
+            write_samples(made.vertical_sample_storage().as_ptr(), vertical);
             desc.set_layer(ON, &made, index)?;
         }
-        Ok(Some(desc))
+        Ok(Ok(desc))
     }
 
     /// `RATE_MAP_CREATE` or `RATE_MAP_RESET` (`reset`): the map made under the message's id, or
     /// the map it names compiled again, and its state, the answer; `None` for a message too short
     /// to carry its seqno. A create's id must be the sender's; a malformed message is answered
     /// invalid, a reset of a map the sender does not hold not found, and a map the platform does
-    /// not make, or a layer it makes none of, refused, with nothing made.
+    /// not make, or a layer it makes none of or one of other sample counts, refused, with nothing
+    /// made.
     pub(crate) fn rate_map_state(
         &self,
         device: &P::Device,
@@ -160,8 +162,9 @@ impl<P: Platform> GraphicsDecoder<P> {
         } else {
             None
         };
-        let Some(desc) = self.rate_map_descriptor(message, &m)? else {
-            return Ok(Some(answer(RGFX_STATUS_INVALID_ARGUMENT)));
+        let desc = match self.rate_map_descriptor(message, &m)? {
+            Ok(desc) => desc,
+            Err(status) => return Ok(Some(answer(status))),
         };
         let state = |map: &P::RateMap| {
             let screen = map.screen_size();
@@ -427,18 +430,61 @@ mod tests {
     }
 
     /// A create whose layer records or samples run past the message is answered invalid, and
-    /// makes nothing.
+    /// makes nothing: every layer is read before the platform makes any, so the first layer,
+    /// which the message holds, is not made either.
     #[test]
     fn a_rate_map_create_past_its_message_is_invalid_and_makes_nothing() {
         let (p, dec) = decoder();
-        let mut message = create(RGFX_CMD_RATE_MAP_CREATE, 8, 8, None, &[(&[1.0], &[1.0])]);
+        let mut message = create(
+            RGFX_CMD_RATE_MAP_CREATE,
+            8,
+            8,
+            None,
+            &[(&[1.0], &[1.0]), (&[1.0], &[1.0])],
+        );
         message.truncate(message.len() - 8);
+        let m = p.call_log().mark();
         let state = dec
             .rate_map_state(&p.device(), &message, false)
             .unwrap()
             .unwrap();
         assert_eq!(state.status, RGFX_STATUS_INVALID_ARGUMENT);
         assert!(dec.named(MAP).is_none());
+        let sels = p.call_log().sels_since(m);
+        assert!(!sels.contains(&"initWithSampleCount:"), "{sels:?}");
+    }
+
+    /// A create or a reset of a layer the platform makes none of is refused, not invalid: the
+    /// message is well formed. The create makes nothing, and the reset leaves the map it names
+    /// as it was.
+    #[test]
+    fn a_rate_map_of_a_layer_the_platform_makes_none_of_is_refused() {
+        use reims_vgpu_vulkan::core::testkit::Step;
+        let (p, dec) = decoder();
+        let made = create(RGFX_CMD_RATE_MAP_CREATE, 8, 8, None, &[(&[1.0], &[1.0])]);
+        p.script().push("initWithSampleCount:", Step::Nil);
+        let state = dec
+            .rate_map_state(&p.device(), &made, false)
+            .unwrap()
+            .unwrap();
+        assert_eq!(state.status, RGFX_STATUS_REFUSED);
+        assert!(dec.named(MAP).is_none());
+
+        let state = dec
+            .rate_map_state(&p.device(), &made, false)
+            .unwrap()
+            .unwrap();
+        assert_eq!(state.status, RGFX_STATUS_OK);
+        let reset = create(RGFX_CMD_RATE_MAP_RESET, 16, 16, None, &[(&[1.0], &[1.0])]);
+        p.script().push("initWithSampleCount:", Step::Nil);
+        let m = p.call_log().mark();
+        let state = dec
+            .rate_map_state(&p.device(), &reset, true)
+            .unwrap()
+            .unwrap();
+        assert_eq!(state.status, RGFX_STATUS_REFUSED);
+        let sels = p.call_log().sels_since(m);
+        assert!(!sels.iter().any(|s| s.starts_with("reset")), "{sels:?}");
     }
 
     /// A reset of a map the sender does not hold is not found; of one it holds, it is the
@@ -530,6 +576,7 @@ mod tests {
                 contents: None,
                 no_copy: false,
                 deallocator: None,
+                zero_from: None,
             })
             .unwrap()
             .unwrap();
@@ -556,16 +603,18 @@ mod tests {
         assert_eq!(sels, ["copyParameterDataToBuffer:offset:"]);
     }
 
-    /// What a map of one layer whose rates vary answers through the decoder on platform `P`: its
-    /// state, its layer 0's physical size, a coordinate mapped either way, and the bytes its copy
-    /// wrote into a Shared buffer of the sender's at offset 4, past 4 bytes of 0xa5.
-    fn round_trip<P: crate::platform::ApiPlatform>()
-    -> (RgfxRateMapState, [u64; 3], [u64; 3], [u64; 3], Vec<u8>) {
-        use reims_vgpu_vulkan::core::platform::resource::Buffer as _;
-        use reims_vgpu_vulkan::core::platform::values::{BufferDesc, OptionSet};
-        let platform = P::process();
+    /// On the rt platform a map of one layer whose rates vary makes nothing through the decoder,
+    /// as rt builds no rasterization rate map: the map's descriptor and its layer are each
+    /// refused, counted under rt's code (`rt-unbuilt-rate-map`), and the create answers refused,
+    /// as [`GraphicsDecoder::rate_map_descriptor`] makes no descriptor where the platform makes
+    /// no layer of a well-formed message's, with no size, granularity, layer or parameters; a
+    /// query of it is not found, as the sender holds no map.
+    #[test]
+    fn on_vulkan_rt_refuses_a_rate_map_through_the_decoder() {
+        use crate::platform::ApiPlatform as _;
+        let platform = reims_vgpu_vulkan::RtPlatform::process();
         let device = platform.metal_device(None).unwrap();
-        let dec = GraphicsDecoder::<P>::new(
+        let dec = GraphicsDecoder::<reims_vgpu_vulkan::RtPlatform>::new(
             Arc::clone(&platform),
             Arc::new(crate::platform::test_region(&*platform, 0x10000)),
         );
@@ -576,75 +625,19 @@ mod tests {
             None,
             &[(&[1.0, 0.25, 1.0], &[1.0, 0.5])],
         );
+        let refused = crate::platform::counted("rt-unbuilt-rate-map");
         let state = dec.rate_map_state(&device, &made, false).unwrap().unwrap();
-        const BUFFER: u64 = 0x32;
-        let length = state.parameter_size + 0x40;
-        let buffer = device
-            .new_buffer(BufferDesc {
-                length,
-                options: vec![OptionSet::ResourceOptions(0)],
-                pinned_gpu_address: None,
-                contents: None,
-                no_copy: false,
-                deallocator: None,
-            })
-            .unwrap()
-            .unwrap();
-        let contents = buffer.contents().as_ptr::<u8>();
-        // SAFETY: the buffer's `length` bytes, which no command uses.
-        unsafe { std::ptr::write_bytes(contents, 0xa5, length as usize) };
-        dec.insert(BUFFER, ObjHandle::Buffer(buffer))
-            .unwrap()
-            .unwrap();
-        let ask = |q, at, buffer, x, y| {
-            let answer = dec
-                .rate_map_answer(&query(q, at, buffer, x, y))
-                .unwrap()
-                .unwrap();
-            assert_eq!(answer.status, RGFX_STATUS_OK, "query {q}");
-            answer.values
-        };
-        let physical = ask(RGFX_RATE_MAP_QUERY_PHYSICAL_SIZE, 0, 0, 0.0, 0.0);
-        let to_physical = ask(RGFX_RATE_MAP_QUERY_SCREEN_TO_PHYSICAL, 0, 0, 200.0, 100.0);
-        let to_screen = ask(RGFX_RATE_MAP_QUERY_PHYSICAL_TO_SCREEN, 0, 0, 10.0, 10.0);
-        ask(RGFX_RATE_MAP_QUERY_COPY_PARAMETER_DATA, 4, BUFFER, 0.0, 0.0);
-        // SAFETY: as above; the copy is done.
-        let bytes = unsafe { std::slice::from_raw_parts(contents, length as usize) }.to_vec();
-        (state, physical, to_physical, to_screen, bytes)
-    }
-
-    /// On the Vulkan platform a map whose rates vary is compiled by the platform: its state is
-    /// the runtime's (24,624 bytes of parameter data aligned to 4, a granularity of 32 by 32), its
-    /// physical size is below its screen's, its coordinate maps answer the platform's, and its
-    /// copy writes the parameter data where the sender's buffer's contents lie, at the offset
-    /// asked and nowhere else.
-    #[test]
-    fn on_vulkan_a_rate_map_is_the_platform_s_through_the_decoder() {
-        let (state, physical, to_physical, to_screen, bytes) =
-            round_trip::<reims_vgpu_vulkan::VulkanPlatform>();
-        assert_eq!(state.status, RGFX_STATUS_OK);
-        assert_eq!((state.screen_width, state.screen_height), (256, 128));
+        assert_eq!(crate::platform::counted("rt-unbuilt-rate-map") - refused, 2);
+        assert_eq!(state.status, RGFX_STATUS_REFUSED);
         assert_eq!(
-            (
-                state.granularity_width,
-                state.granularity_height,
-                state.granularity_depth
-            ),
-            (32, 32, 1)
+            (state.screen_width, state.layer_count, state.parameter_size),
+            (0, 0, 0)
         );
-        assert_eq!(state.layer_count, 1);
-        assert_eq!((state.parameter_size, state.parameter_align), (24624, 4));
-        assert!(physical[0] < 256 && physical[0] > 0, "{physical:?}");
-        assert!(physical[1] < 128 && physical[1] > 0, "{physical:?}");
-        assert_eq!(physical[2], 1);
-        let x = f32::from_bits(to_physical[0] as u32);
-        assert!(x > 0.0 && x < 200.0, "{x}");
-        let back = f32::from_bits(to_screen[0] as u32);
-        assert!(back > 0.0, "{back}");
-        assert_eq!(bytes[..4], [0xa5; 4]);
-        let end = 4 + state.parameter_size as usize;
-        assert!(bytes[4..end].iter().any(|&b| b != 0xa5));
-        assert!(bytes[end..].iter().all(|&b| b == 0xa5));
+        let answer = dec
+            .rate_map_answer(&query(RGFX_RATE_MAP_QUERY_PHYSICAL_SIZE, 0, 0, 0.0, 0.0))
+            .unwrap()
+            .unwrap();
+        assert_eq!(answer.status, RGFX_STATUS_NOT_FOUND);
     }
 
     /// A query of a map the sender does not hold is not found.

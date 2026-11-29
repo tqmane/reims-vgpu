@@ -21,24 +21,65 @@
 //!   [`crate::scroll::POINTS_PER_LINE`] points a line, with its notches, in no gesture (SDL gives
 //!   no phases). The guest gets the device's own direction: SDL's "flipped" (natural scrolling)
 //!   deltas are flipped back, so the guest's own setting applies; left is above 0, as the host's
-//!   callbacks take it.
+//!   callbacks take it. Where the guest's own devices take scrolling
+//!   ([`crate::PointerMotion::scrolled`]), it goes to them instead: an event in whole lines as
+//!   its notches, one in parts of a line (a touchpad's) as its distance, at the same
+//!   [`crate::scroll::POINTS_PER_LINE`].
 //! - **Keys** by position ([`super::keymap`]), one down and one up each: the host's repeats are
 //!   dropped, since the guest repeats a held key itself. With no menu of the host's to drive,
 //!   every key goes to the guest, captured or not, but what the compositor keeps for itself while
-//!   not captured. Pressing Ctrl, Alt and Super together while captured lifts every key held and
-//!   releases capture: the chord the title names.
+//!   not captured. Pressing Ctrl, Alt and SDL's GUI key together while captured lifts every key
+//!   held and releases capture: the chord the title names, as the host's OS names its keys
+//!   (`super::super::HOST_OS`): Ctrl+Alt+Super on Linux, Ctrl+Alt+Win on Windows.
 //! - **No stuck keys**: losing the keyboard, releasing capture and closing send an up for every
 //!   key held; losing the keyboard and closing lift the buttons held too.
+//! - **While a close's question is open** ([`Input::question_opened`], `crate::close`), nothing of
+//!   the window's reaches the guest, no key, button, pointer or wheel, from the close's lift of
+//!   every key and button to the answer. A key that goes down after the lift never reaches it,
+//!   nor does its up: SDL on Windows hands Alt+F4's close over before F4's down (read from SDL
+//!   3.4.18's code, `WIN_WindowProc`), and a question in a dialog of its own takes the ups of the
+//!   keys held as it shows (SDL's message box lifts the keys SDL holds as it shows,
+//!   `SDL_ResetKeyboard`, and their ups come once it is answered). The keys and clicks that answer
+//!   the question are the question's.
+//! - **With capture off** ([`crate::capture`], the VM's setting): a click in the image is sent,
+//!   but nothing is captured, grabbed, held or locked; the pointer is sent over the image alone,
+//!   and outside it only in a drag; keys go to the guest while the window has the keyboard, but
+//!   what the compositor keeps. A game gets the absolute pointer alone, which stops at the
+//!   image's edge.
+//!
+//! - **For games**, where the guest has its own mouse ([`crate::PointerMotion`]): captured, once
+//!   the guest's hide of its cursor on every display has outlived the hide's first move, which
+//!   the tablet takes, by the settle ([`crate::game::SETTLE_NS`]), the window locks the host's
+//!   pointer (SDL's relative mode, its motion the device's own counts) and hands its motion, its
+//!   buttons pressed meanwhile and its wheel to the guest's mouse ([`crate::game`]), until the
+//!   guest shows its cursor again, where the host's pointer is let go over it; a button comes up
+//!   by the route it went down by. Releasing capture, losing the keyboard and closing let the
+//!   pointer go where it was held; releasing capture also leaves the rest of that hide to the
+//!   tablet, captured again or not, until the guest shows its cursor ([`Game::released`]).
+//! - **Past the image's edge**, where the host gives the window the guest's other displays
+//!   ([`crate::PointerBeyond`]): the captured pointer moving toward an edge another display meets,
+//!   within reach of it, goes on onto it ([`crate::beyond`]). The window locks the host's pointer
+//!   (SDL's relative mode, [`Input::take_hold`]) and hands its motion to the guest's desktop,
+//!   which sends the guest the pointer, and the buttons and their changes, on whichever display
+//!   it lands on, through that display's window; the wheel goes on where the pointer is. Back
+//!   over the window's display, out of reach of the edge, the pointer is unlocked there and is
+//!   the window's again; releasing capture, losing the keyboard and closing unlock it where it
+//!   was held.
 //!
 //! While captured, the window grabs the keyboard (`SDL_SetWindowKeyboardGrab`): on Wayland the
 //! compositor's shortcuts inhibitor, so its own shortcuts reach the guest; and SDL holds the
 //! pointer over the image ([`Input::pointer_confinement`], `crate::sdl::shell`).
 
-use crate::capture::{Capture, UNCAPTURED_SUFFIX};
+use std::sync::Arc;
+
+use super::super::HOST_OS;
+use crate::beyond::{Back, Beyond, Hold, point_of};
+use crate::capture::Capture;
 use crate::config::{
-    BUTTON_EXTRA, BUTTON_LEFT, BUTTON_MIDDLE, BUTTON_RIGHT, BUTTON_SIDE, ScrollEvent,
-    WindowCallbacks,
+    BUTTON_EXTRA, BUTTON_LEFT, BUTTON_MIDDLE, BUTTON_RIGHT, BUTTON_SIDE, PointerBeyond,
+    PointerMotion, ScrollEvent, WindowCallbacks,
 };
+use crate::game::Game;
 use crate::geometry::{self, Rect};
 use crate::keys::{KeyEvent, KeyState};
 use crate::scroll::POINTS_PER_LINE;
@@ -46,13 +87,6 @@ use crate::scroll::POINTS_PER_LINE;
 /// How soon after the window gains the keyboard a click is the one that focused it, in
 /// nanoseconds of SDL's event clock: the compositor gives the keyboard and the click together.
 pub(crate) const FOCUS_CLICK_NS: u64 = 100_000_000;
-
-/// What the title ends with while captured: what capture is on and how to release it.
-#[cfg(windows)]
-const CAPTURED_SUFFIX: &str =
-    " \u{2014} input captured (press Ctrl+Alt+Win or Ctrl+Alt+Home to release)";
-#[cfg(not(windows))]
-const CAPTURED_SUFFIX: &str = " \u{2014} input captured (press Ctrl+Alt+Super to release)";
 
 /// What the window knows when an event reaches it.
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
@@ -63,6 +97,8 @@ pub(crate) struct At {
     pub(crate) image: Rect,
     /// The guest's mode, once it has set one.
     pub(crate) guest: Option<(u16, u16)>,
+    /// The guest's cursor, in its mode's pixels, where it shows over the window's display.
+    pub(crate) cursor: Option<(u16, u16)>,
 }
 
 /// What the window does after an event.
@@ -85,8 +121,6 @@ pub(crate) enum ToHost {
         /// The `BUTTON_*` bits held.
         buttons: u32,
     },
-    /// Signed SDL motion, or a button change with zero motion.
-    RelativePointer { dx: i32, dy: i32, buttons: u32 },
     /// `wheel(dy, dx)` or, where the host takes it, `scroll(event)`.
     Wheel {
         /// Notches up, then left.
@@ -127,6 +161,14 @@ fn guest_mode(at: &At) -> Option<(u16, u16)> {
     at.guest.filter(|&(width, height)| width > 0 && height > 0)
 }
 
+/// The window's point over the guest's cursor in `at`, where it shows over the window's display.
+fn cursor_point(at: &At) -> Option<(f64, f64)> {
+    let mode = guest_mode(at)?;
+    let cursor = at.cursor?;
+    let inside = (cursor.0.min(mode.0 - 1), cursor.1.min(mode.1 - 1));
+    Some(point_of(inside, at.image, mode))
+}
+
 /// `points` in 1/256 point, rounded; 0 for what is not a number.
 fn fixed(points: f64) -> i32 {
     if points.is_finite() {
@@ -139,7 +181,7 @@ fn fixed(points: f64) -> i32 {
 }
 
 /// One window's input decisions (the module doc).
-#[derive(Debug, Default)]
+#[derive(Default)]
 pub(crate) struct Input {
     /// The keys the guest was told are down.
     keys: KeyState,
@@ -155,97 +197,111 @@ pub(crate) struct Input {
     focused_at: Option<u64>,
     /// What to send, in order, since [`send`] last took it.
     out: Vec<ToHost>,
-    /// Requested policy, including while uncaptured; it never falls back to ABS.
-    relative_mouse: bool,
-    /// SDL successfully enabled relative mode for this capture.
-    relative_active: bool,
-    /// Sub-unit SDL motion not yet sent as whole relative units.
-    relative_remainder: (f64, f64),
+    /// Where the captured pointer goes past the image's edge, where the host gives it.
+    beyond: Option<Arc<dyn PointerBeyond>>,
+    /// Whether it has gone.
+    away: Beyond,
+    /// What the window does with the host's pointer next, since [`Self::take_hold`] last took it.
+    hold: Option<Hold>,
+    /// The guest's own mouse, where the host gives it.
+    motion: Option<Arc<dyn PointerMotion>>,
+    /// Whether the captured pointer drives it.
+    game: Game,
+    /// A close's question is open over the window: nothing reaches the guest (the module doc).
+    question: bool,
+}
+
+impl std::fmt::Debug for Input {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Input")
+            .field("capture", &self.capture)
+            .field("buttons", &self.buttons)
+            .field("away", &self.away)
+            .field("game", &self.game)
+            .finish_non_exhaustive()
+    }
 }
 
 impl Input {
     /// Nothing held, nothing captured, no keyboard.
+    #[cfg(test)]
     pub(crate) fn new() -> Input {
         Input::default()
     }
 
-    /// Whether input, the keyboard and the pointer, is captured.
-    pub(crate) fn is_captured(&self) -> bool {
-        self.capture.is_captured()
-    }
-
-    /// The requested policy, independent of the current capture.
-    pub(crate) fn relative_mouse_mode(&self) -> bool {
-        self.relative_mouse
-    }
-
-    /// A policy change first releases keys/buttons through their old callback kind.
-    pub(crate) fn set_relative_mouse_mode(&mut self, enabled: bool) -> bool {
-        if self.relative_mouse == enabled {
-            return false;
+    /// `Self::new`, its captured pointer going past the image's edge through `beyond`, and
+    /// driving the guest's own mouse `motion` while the guest hides its cursor, where the host
+    /// gives each.
+    pub(crate) fn with_links(
+        beyond: Option<Arc<dyn PointerBeyond>>,
+        motion: Option<Arc<dyn PointerMotion>>,
+    ) -> Input {
+        Input {
+            beyond,
+            motion,
+            ..Input::default()
         }
-        self.lift_buttons();
-        self.release_capture();
-        self.relative_mouse = enabled;
-        self.relative_active = false;
-        self.relative_remainder = (0.0, 0.0);
-        self.last = None;
-        true
     }
 
-    /// SDL's activation result. A capture's first button waits for successful activation.
-    pub(crate) fn set_relative_active(&mut self, active: bool) {
-        if self.relative_active == active {
+    /// This input with `capture` in place of capture on: off where the host's setting turns it
+    /// off ([`Capture::with_setting`]).
+    pub(crate) fn with_capture(self, capture: Capture) -> Input {
+        Input { capture, ..self }
+    }
+
+    /// Whether the captured pointer has gone past the image's edge.
+    #[cfg(test)]
+    pub(crate) fn is_away(&self) -> bool {
+        self.away.is_away()
+    }
+
+    /// Whether the host's pointer is locked: gone past the image's edge, or driving the guest's
+    /// mouse. SDL reports its moves as motion alone ([`Self::moved_by`]).
+    pub(crate) fn is_locked(&self) -> bool {
+        self.away.is_away() || self.game.is_on()
+    }
+
+    /// Whether the captured pointer drives the guest's own mouse.
+    #[cfg(test)]
+    pub(crate) fn drives_the_guest_s_mouse(&self) -> bool {
+        self.game.is_on()
+    }
+
+    /// What the window does with the host's pointer next, taken: lock it as it goes past the
+    /// edge, or let it go where it comes back.
+    pub(crate) fn take_hold(&mut self) -> Option<Hold> {
+        self.hold.take()
+    }
+
+    /// The window could not lock the host's pointer: the pointer is the window's again, where it
+    /// was held.
+    pub(crate) fn lock_refused(&mut self) {
+        if let Some(hold) = self.game.refused() {
+            self.hold = Some(hold);
             return;
         }
-        self.relative_active = active;
-        self.relative_remainder = (0.0, 0.0);
-        if active && self.buttons != 0 {
-            self.relative_pointer(0, 0);
+        let beyond = self.beyond.clone();
+        if let Some(back) = self.away.let_go(beyond.as_deref()) {
+            self.came_back(back);
         }
     }
 
-    /// Failed OS activation: nothing went down in the guest, and capture must end.
-    pub(crate) fn relative_activation_failed(&mut self) {
-        self.buttons = 0;
-        self.set_relative_active(false);
-        self.release_capture();
-    }
-
-    /// Only the captured, focused owner may send relative motion.
-    pub(crate) fn wants_relative_mouse(&self) -> bool {
-        self.relative_mouse && self.focused && self.is_captured()
-    }
-
-    fn relative_pointer(&mut self, dx: i32, dy: i32) {
-        if self.relative_active {
-            self.out.push(ToHost::RelativePointer {
-                dx,
-                dy,
+    /// The pointer came back to the window at `back`: the host's pointer is let go there, and the
+    /// guest pixel is the last sent.
+    fn came_back(&mut self, back: Back) {
+        self.hold = Some(Hold::Unlock(back.point));
+        if let Some(ToHost::Pointer { mode, .. }) = self.last {
+            self.last = Some(ToHost::Pointer {
+                at: back.at,
+                mode,
                 buttons: self.buttons,
             });
         }
     }
 
-    /// Continuous signed motion even at an image edge. Never derives deltas from ABS axes.
-    pub(crate) fn moved_relative(&mut self, delta: (f32, f32), at: &At) {
-        if !self.wants_relative_mouse() || !self.relative_active || guest_mode(at).is_none() {
-            return;
-        }
-        let whole = |value: f32, carry: &mut f64| {
-            if !value.is_finite() {
-                return 0;
-            }
-            let total = (f64::from(value) + *carry).clamp(f64::from(i32::MIN), f64::from(i32::MAX));
-            let units = total.trunc() as i32;
-            *carry = total - f64::from(units);
-            units
-        };
-        let dx = whole(delta.0, &mut self.relative_remainder.0);
-        let dy = whole(delta.1, &mut self.relative_remainder.1);
-        if dx != 0 || dy != 0 {
-            self.relative_pointer(dx, dy);
-        }
+    /// Whether input, the keyboard and the pointer, is captured.
+    pub(crate) fn is_captured(&self) -> bool {
+        self.capture.is_captured()
     }
 
     /// Where the pointer is held over `image`, the image's rectangle in the window's points: the
@@ -254,13 +310,10 @@ impl Input {
         self.capture.pointer_confinement(image)
     }
 
-    /// What the title ends with: the release chord while captured, that a click captures while not.
+    /// What the title ends with: the release chord while captured, in the host's OS's names for
+    /// its keys, and that a click captures while not ([`Capture::title_suffix`]).
     pub(crate) fn title_suffix(&self) -> &'static str {
-        if self.is_captured() {
-            CAPTURED_SUFFIX
-        } else {
-            UNCAPTURED_SUFFIX
-        }
+        self.capture.title_suffix(HOST_OS)
     }
 
     /// What to send, taken.
@@ -271,12 +324,6 @@ impl Input {
     /// Queues the pointer at `point` over `image` in `mode`, with the buttons held, where it
     /// differs from the one last sent (or `always`).
     fn pointer(&mut self, point: (f64, f64), image: Rect, mode: (u16, u16), always: bool) {
-        if self.relative_mouse {
-            if self.wants_relative_mouse() {
-                self.relative_pointer(0, 0);
-            }
-            return;
-        }
         let event = ToHost::Pointer {
             at: geometry::pointer_to_guest(point, image, mode),
             mode,
@@ -288,26 +335,116 @@ impl Input {
         }
     }
 
-    /// The pointer moved.
+    /// The pointer moved. Captured, with the guest's cursor hidden, it drives the guest's mouse
+    /// ([`crate::game`]); moving toward an edge another display meets and within reach of it, it
+    /// goes past it ([`crate::beyond`]). Outside the image with capture off, it is sent only in a
+    /// drag ([`Capture::pointer_outside_image`]). A place SDL reports while the pointer is locked
+    /// is SDL's own (the lock's warp): the pointer's moves are [`Self::moved_by`]'s.
     pub(crate) fn moved(&mut self, at: &At) {
-        if self.relative_mouse {
+        if self.is_locked() || self.question {
             return;
         }
         if let (Some(point), Some(mode)) = (at.point, guest_mode(at)) {
+            if self.capture.is_captured()
+                && let Some(motion) = self.motion.clone()
+                && let Some(hold) = self.game.begin(motion.as_ref(), point)
+            {
+                self.hold = Some(hold);
+                return;
+            }
+            let from = match self.last {
+                Some(ToHost::Pointer { at, .. }) => Some(at),
+                _ => None,
+            };
+            if self.capture.is_captured()
+                && let Some(beyond) = self.beyond.clone()
+                && let Some(hold) =
+                    self.away
+                        .reached(beyond.as_ref(), point, at.image, mode, self.buttons, from)
+            {
+                self.hold = Some(hold);
+                return;
+            }
+            if !geometry::contains(at.image, point)
+                && !self.capture.pointer_outside_image(self.buttons != 0)
+            {
+                return;
+            }
             self.pointer(point, at.image, mode, false);
+        }
+    }
+
+    /// The locked pointer moved by `by` (SDL's relative motion): driving the guest's mouse, by
+    /// the device's counts, until the guest shows its cursor; gone past the edge, by the window's
+    /// points, on, coming back where it lands on the window's display, away from the edge, or
+    /// driving the guest's mouse from where it is once the guest hides its cursor.
+    pub(crate) fn moved_by(&mut self, by: (f64, f64), at: &At) {
+        if self.question {
+            return;
+        }
+        if let Some(motion) = self.motion.clone() {
+            if self.game.is_on() {
+                let cursor = cursor_point(at);
+                if let Some(hold) = self.game.moved(motion.as_ref(), by, cursor) {
+                    self.hold = Some(hold);
+                }
+                return;
+            }
+            if self.away.is_away()
+                && let Some(back) = self.away.held()
+                && let Some(hold) = self.game.begin(motion.as_ref(), back)
+            {
+                // Away, the guest hid its cursor: the lock stays, its motion now raw.
+                let beyond = self.beyond.clone();
+                self.away.let_go(beyond.as_deref());
+                self.hold = Some(hold);
+                return;
+            }
+        }
+        let Some(beyond) = self.beyond.clone() else {
+            return;
+        };
+        if let Some(back) = self.away.moved(beyond.as_ref(), by, at.image, self.buttons) {
+            self.came_back(back);
+        }
+    }
+
+    /// The buttons changed while away: the guest's desktop sends them where the pointer is.
+    fn away_buttons(&mut self) {
+        if let Some(beyond) = self.beyond.clone() {
+            self.away.buttons(beyond.as_ref(), self.buttons);
+        }
+    }
+
+    /// Lets go of the pointer gone past the edge, where it is: it is the window's again, where it
+    /// was held.
+    fn let_go_away(&mut self) {
+        let beyond = self.beyond.clone();
+        if let Some(back) = self.away.let_go(beyond.as_deref()) {
+            self.came_back(back);
         }
     }
 
     /// Button `bit` went down at `timestamp` (SDL's event clock).
     pub(crate) fn button_down(&mut self, bit: u32, timestamp: u64, at: &At) -> Reaction {
+        if self.question {
+            return Reaction::default();
+        }
+        if self.game.press(self.motion.as_deref(), bit) {
+            return Reaction::default();
+        }
+        if self.away.is_away() {
+            // Captured: the button goes where the pointer is.
+            if bit != 0 {
+                self.buttons |= bit;
+                self.away_buttons();
+            }
+            return Reaction::default();
+        }
         let (Some(point), Some(mode)) = (at.point, guest_mode(at)) else {
             return Reaction::default();
         };
-        if bit == 0
-            || !(geometry::contains(at.image, point)
-                || self.relative_active && self.wants_relative_mouse())
-            || self.relative_mouse && !self.focused
-        {
+        if bit == 0 || !geometry::contains(at.image, point) {
             return Reaction::default();
         }
         let focusing = !self.focused
@@ -329,12 +466,29 @@ impl Input {
         }
     }
 
-    /// Button `bit` went up: sent where the guest was told it is down, wherever the pointer is.
+    /// Button `bit` went up: sent where the guest was told it is down, wherever the pointer is,
+    /// by the route it went down by (the guest's mouse, or the tablet).
     pub(crate) fn button_up(&mut self, bit: u32, at: &At) {
+        if self.question {
+            return;
+        }
+        if self.game.release(self.motion.as_deref(), bit) {
+            return;
+        }
         if self.buttons & bit == 0 {
             return;
         }
         self.buttons &= !bit;
+        if self.away.is_away() {
+            self.away_buttons();
+            return;
+        }
+        if self.game.is_on() {
+            // The tablet's button, pressed before the guest's mouse was driven: up where the
+            // tablet is.
+            self.resend_buttons();
+            return;
+        }
         if let (Some(point), Some(mode)) = (at.point, guest_mode(at)) {
             self.pointer(point, at.image, mode, true);
         }
@@ -342,18 +496,25 @@ impl Input {
 
     /// The wheel turned (the module doc).
     pub(crate) fn wheel(&mut self, wheel: Wheel, at: &At) {
-        if self.relative_mouse && (!self.wants_relative_mouse() || !self.relative_active) {
+        if self.question {
             return;
         }
         let (Some(point), Some(_)) = (at.point, guest_mode(at)) else {
             return;
         };
-        if !geometry::contains(at.image, point)
-            && !(self.relative_active && self.wants_relative_mouse())
-        {
-            return;
+        if self.game.is_on() {
+            let sign = if wheel.flipped { -1 } else { 1 };
+            let up = wheel.notches.1.saturating_mul(sign);
+            if up != 0 {
+                self.game.wheel(self.motion.as_deref(), up);
+                return;
+            }
+        } else if !self.away.is_away() {
+            if !geometry::contains(at.image, point) {
+                return;
+            }
+            self.moved(at);
         }
-        self.moved(at);
         let sign = if wheel.flipped { -1 } else { 1 };
         let notches = (
             wheel.notches.1.saturating_mul(sign),
@@ -365,14 +526,24 @@ impl Input {
             fixed(sign * POINTS_PER_LINE * lines.0),
             fixed(-sign * POINTS_PER_LINE * lines.1),
         );
-        if notches != (0, 0) || smooth != (0, 0) {
+        if notches == (0, 0) && smooth == (0, 0) {
+            return;
+        }
+        // Lines in parts are a precise device's (a touchpad's); whole lines, a wheel's notches.
+        let precise = lines.0.fract() != 0.0 || lines.1.fract() != 0.0;
+        let delta = if precise { smooth } else { notches };
+        if !self
+            .motion
+            .as_ref()
+            .is_some_and(|motion| motion.scrolled(delta, precise))
+        {
             self.out.push(ToHost::Wheel { notches, smooth });
         }
     }
 
     /// A key, `usage`, went down (`down`) or up; `repeat` for the host's repeat of a held key.
     pub(crate) fn key(&mut self, usage: u16, down: bool, repeat: bool) -> Reaction {
-        if !self.focused {
+        if !self.focused || self.question {
             return Reaction::default();
         }
         if !down {
@@ -380,21 +551,6 @@ impl Input {
                 self.out.push(ToHost::Key(event));
             }
             return Reaction::default();
-        }
-        // Windows host-return chord. Consume Home (USB usage 0x4a) before the guest sees it.
-        #[cfg(windows)]
-        if self.capture.is_captured()
-            && usage == 0x4a
-            && matches!(
-                self.keys.held_modifiers(),
-                crate::keys::Modifiers {
-                    control: true,
-                    option: true,
-                    ..
-                }
-            )
-        {
-            return self.release_capture();
         }
         if let Some(event) = self.keys.key_down(usage, repeat) {
             self.out.push(ToHost::Key(event));
@@ -416,18 +572,21 @@ impl Input {
         self.focused = false;
         self.lift_keys();
         self.lift_buttons();
+        self.let_go_game();
+        self.let_go_away();
         Reaction {
             capture_changed: self.capture.resign_key(),
         }
     }
 
-    /// Releases capture, lifting every key held.
+    /// Releases capture (the release chord), lifting every key held: the rest of a hide the
+    /// pointer drove the guest's mouse in is the tablet's ([`Game::released`]).
     pub(crate) fn release_capture(&mut self) -> Reaction {
         self.lift_keys();
-        if self.relative_mouse {
-            self.lift_buttons();
-            self.relative_remainder = (0.0, 0.0);
+        if let Some(hold) = self.game.released(self.motion.as_deref()) {
+            self.hold = Some(hold);
         }
+        self.let_go_away();
         Reaction {
             capture_changed: self.capture.release(),
         }
@@ -437,7 +596,23 @@ impl Input {
     pub(crate) fn closing(&mut self) {
         self.lift_keys();
         self.lift_buttons();
+        self.let_go_game();
+        self.let_go_away();
         self.capture.release();
+    }
+
+    /// A close's question opened over the window: every key and button held is lifted, capture
+    /// ends, and nothing reaches the guest until it is answered ([`Self::question_answered`], the
+    /// module doc).
+    pub(crate) fn question_opened(&mut self) {
+        self.closing();
+        self.question = true;
+    }
+
+    /// The question was answered: the input goes on. Nothing is held in the guest: what went down
+    /// while the question was open never reached it, so its ups go nowhere either.
+    pub(crate) fn question_answered(&mut self) {
+        self.question = false;
     }
 
     /// Ups for every key held.
@@ -446,14 +621,53 @@ impl Input {
         self.out.extend(ups.into_iter().map(ToHost::Key));
     }
 
+    /// The guest showed or hid its cursor: driving the guest's mouse, the pointer is the
+    /// window's again once the guest shows it, the host's pointer let go over it.
+    pub(crate) fn cursor_changed(&mut self, at: &At) {
+        if let Some(motion) = self.motion.clone()
+            && let Some(hold) = self.game.shown(motion.as_ref(), cursor_point(at))
+        {
+            self.hold = Some(hold);
+        }
+    }
+
+    /// Lifts the buttons held through the guest's mouse, and lets go of the pointer driving it
+    /// where it was held.
+    fn let_go_game(&mut self) {
+        self.game.lift(self.motion.as_deref());
+        self.end_game();
+    }
+
+    /// The pointer driving the guest's mouse is the window's again, where it was held; a refused
+    /// lock may be tried again.
+    fn end_game(&mut self) {
+        if let Some(hold) = self.game.end() {
+            self.hold = Some(hold);
+        }
+    }
+
+    /// The tablet's buttons changed while the pointer drives the guest's mouse: the last
+    /// pointer's pixel with them.
+    fn resend_buttons(&mut self) {
+        if let Some(ToHost::Pointer { at, mode, .. }) = self.last {
+            let event = ToHost::Pointer {
+                at,
+                mode,
+                buttons: self.buttons,
+            };
+            self.last = Some(event);
+            self.out.push(event);
+        }
+    }
+
     /// A pointer event with no button, where one is held, at the last pointer's pixel.
     fn lift_buttons(&mut self) {
         if self.buttons == 0 {
             return;
         }
         self.buttons = 0;
-        if self.relative_mouse {
-            self.relative_pointer(0, 0);
+        if self.away.is_away() {
+            self.away_buttons();
             return;
         }
         if let Some(ToHost::Pointer { at, mode, .. }) = self.last {
@@ -472,11 +686,6 @@ impl Input {
 /// gives it, else notches to `wheel`.
 pub(crate) fn send(callbacks: &WindowCallbacks, event: ToHost) {
     match event {
-        ToHost::RelativePointer { dx, dy, buttons } => {
-            if let Some(f) = &callbacks.pointer_relative {
-                f(dx, dy, buttons);
-            }
-        }
         ToHost::Pointer { at, mode, buttons } => {
             if let Some(f) = &callbacks.pointer {
                 f(at.0, at.1, mode.0, mode.1, buttons);
@@ -506,7 +715,12 @@ pub(crate) fn send(callbacks: &WindowCallbacks, event: ToHost) {
 
 #[cfg(test)]
 mod tests {
+    use reims_vgpu_vulkan::core::sync::Mutex;
+
     use super::*;
+    use crate::capture::{OFF_SUFFIX, UNCAPTURED_SUFFIX, captured_suffix};
+    use crate::game::SETTLE_NS;
+    use crate::game::tests::Mouse;
 
     /// A 100×50 image at the window's origin, a 200×100 guest mode, the pointer at `point`.
     fn at(point: (f64, f64)) -> At {
@@ -519,6 +733,7 @@ mod tests {
                 height: 50.0,
             },
             guest: Some((200, 100)),
+            cursor: None,
         }
     }
 
@@ -527,184 +742,6 @@ mod tests {
         let mut input = Input::new();
         input.focus_gained(0);
         input
-    }
-
-    fn relative(dx: i32, dy: i32, buttons: u32) -> ToHost {
-        ToHost::RelativePointer { dx, dy, buttons }
-    }
-
-    fn captured_relative() -> Input {
-        let mut input = focused();
-        input.set_relative_mouse_mode(true);
-        input.button_down(BUTTON_LEFT, 1_000_000_000, &at((10.0, 10.0)));
-        assert!(
-            input.take().is_empty(),
-            "first button waits for SDL activation"
-        );
-        input.set_relative_active(true);
-        assert_eq!(input.take(), [relative(0, 0, BUTTON_LEFT)]);
-        input
-    }
-
-    #[test]
-    fn relative_mouse_signed_motion_continues_at_every_image_edge() {
-        let mut input = captured_relative();
-        let edge = at((0.0, 0.0));
-        for _ in 0..3 {
-            input.moved_relative((-8.0, 3.0), &edge);
-        }
-        assert_eq!(input.take(), vec![relative(-8, 3, BUTTON_LEFT); 3]);
-        for _ in 0..4 {
-            input.moved_relative((-0.25, 0.25), &edge);
-        }
-        assert_eq!(input.take(), [relative(-1, 1, BUTTON_LEFT)]);
-        input.moved_relative((f32::NAN, f32::INFINITY), &edge);
-        assert!(input.take().is_empty());
-        input.moved_relative((f32::MAX, f32::MIN), &edge);
-        assert_eq!(input.take(), [relative(i32::MAX, i32::MIN, BUTTON_LEFT)]);
-        // Coordinates outside the image do not limit an already captured relative pointer.
-        let outside = at((-1000.0, 9000.0));
-        input.button_down(BUTTON_RIGHT, 2_000_000_000, &outside);
-        input.button_up(BUTTON_RIGHT, &outside);
-        assert_eq!(
-            input.take(),
-            [
-                relative(0, 0, BUTTON_LEFT | BUTTON_RIGHT),
-                relative(0, 0, BUTTON_LEFT)
-            ]
-        );
-    }
-
-    #[test]
-    fn relative_mouse_never_falls_back_to_absolute_or_uncaptured_motion() {
-        let mut input = focused();
-        let pos = at((10.0, 10.0));
-        input.moved(&pos);
-        assert_eq!(input.take(), [pointer(20, 20, 0)], "default remains ABS");
-        input.set_relative_mouse_mode(true);
-        input.moved(&pos);
-        input.moved_relative((-5.0, 4.0), &pos);
-        input.wheel(
-            Wheel {
-                notches: (0, 1),
-                ..Wheel::default()
-            },
-            &pos,
-        );
-        assert!(input.take().is_empty());
-        input.button_down(BUTTON_LEFT, 1_000_000_000, &pos);
-        input.moved_relative((-5.0, 4.0), &pos);
-        assert!(input.take().is_empty(), "no motion before OS activation");
-        input.relative_activation_failed();
-        assert!(!input.is_captured());
-        input.moved(&pos);
-        input.moved_relative((-5.0, 4.0), &pos);
-        assert!(
-            input.take().is_empty(),
-            "failed activation sends no button, REL or ABS"
-        );
-        assert!(input.relative_mouse_mode());
-    }
-
-    #[test]
-    fn relative_mouse_release_focus_close_and_mode_change_lift_held_input() {
-        for end in 0..4 {
-            let mut input = captured_relative();
-            input.key(0x04, true, false);
-            input.take();
-            match end {
-                0 => {
-                    input.release_capture();
-                }
-                1 => {
-                    input.focus_lost();
-                }
-                2 => input.closing(),
-                _ => {
-                    input.set_relative_mouse_mode(false);
-                }
-            }
-            let sent = input.take();
-            assert!(sent.contains(&ToHost::Key(KeyEvent::up(0x04))));
-            assert!(
-                sent.contains(&relative(0, 0, 0)),
-                "REL button up uses the REL callback"
-            );
-            assert!(!sent.iter().any(|e| matches!(e, ToHost::Pointer { .. })));
-            assert!(!input.is_captured());
-            assert!(!input.wants_relative_mouse());
-            assert_eq!(input.relative_mouse_mode(), end != 3);
-        }
-        let mut input = focused();
-        input.button_down(BUTTON_LEFT, 1_000_000_000, &at((10.0, 10.0)));
-        input.take();
-        input.set_relative_mouse_mode(true);
-        assert_eq!(
-            input.take(),
-            [pointer(20, 20, 0)],
-            "old ABS button up precedes REL"
-        );
-    }
-
-    #[cfg(windows)]
-    #[test]
-    fn relative_mouse_both_windows_return_chords_restore_arrow_and_allow_recapture() {
-        for last in [0x4a, 0xe3] {
-            let mut input = captured_relative();
-            for usage in [0xe0, 0xe2, last] {
-                input.key(usage, true, false);
-            }
-            let sent = input.take();
-            assert!(sent.contains(&relative(0, 0, 0)));
-            assert!(sent.contains(&ToHost::Key(KeyEvent::up(0xe0))));
-            assert!(sent.contains(&ToHost::Key(KeyEvent::up(0xe2))));
-            if last == 0xe3 {
-                assert!(sent.contains(&ToHost::Key(KeyEvent::up(0xe3))));
-            }
-            assert!(!input.is_captured());
-            let action = crate::host_cursor_policy::Context {
-                focus: crate::host_cursor_policy::Focus::This,
-                owned: true,
-                closed: false,
-                over_image: true,
-                captured: input.is_captured(),
-                hide_host: true,
-                guest_visible: true,
-                has_glyph: true,
-            }
-            .action();
-            assert_eq!(action, crate::host_cursor_policy::Action::Arrow);
-            input.set_relative_active(false);
-            input.button_down(BUTTON_LEFT, 2_000_000_000, &at((10.0, 10.0)));
-            assert!(input.take().is_empty());
-            input.set_relative_active(true);
-            input.moved_relative((-2.0, 1.0), &at((0.0, 0.0)));
-            assert_eq!(
-                input.take(),
-                [relative(0, 0, BUTTON_LEFT), relative(-2, 1, BUTTON_LEFT)]
-            );
-        }
-    }
-
-    #[test]
-    fn relative_mouse_callback_routes_signed_motion_and_button_ups_without_abs() {
-        use std::sync::Arc;
-
-        use reims_vgpu_core::sync::Mutex;
-        let log = Arc::new(Mutex::new(Vec::new()));
-        let copy = log.clone();
-        let callbacks = WindowCallbacks {
-            pointer: Some(Arc::new(|_, _, _, _, _| panic!("unexpected ABS"))),
-            pointer_relative: Some(Arc::new(move |dx, dy, buttons| {
-                copy.lock().push((dx, dy, buttons))
-            })),
-            ..WindowCallbacks::default()
-        };
-        send(
-            &callbacks,
-            vec![relative(-12, 8, BUTTON_LEFT), relative(0, 0, 0)],
-        );
-        assert_eq!(*log.lock(), [(-12, 8, BUTTON_LEFT), (0, 0, 0)]);
     }
 
     /// The pointer event at guest pixel `(x, y)` with `buttons`.
@@ -800,13 +837,15 @@ mod tests {
         );
     }
 
-    /// Ctrl+Alt+Super while captured lifts every key and releases capture
+    /// Ctrl+Alt+Super (Ctrl+Alt+Win on Windows: SDL's GUI key) while captured lifts every key and
+    /// releases capture, and the title names it in the host's OS's names while captured
     #[test]
     fn ctrl_alt_super_releases_capture() {
         let mut input = focused();
         input.button_down(BUTTON_LEFT, 1_000_000_000, &at((10.0, 10.0)));
         input.button_up(BUTTON_LEFT, &at((10.0, 10.0)));
         assert!(input.is_captured());
+        assert_eq!(input.title_suffix(), captured_suffix(HOST_OS));
         input.take();
         input.key(0xE0, true, false);
         input.key(0xE2, true, false);
@@ -826,78 +865,48 @@ mod tests {
         assert_eq!(input.title_suffix(), UNCAPTURED_SUFFIX);
     }
 
-    #[cfg(windows)]
+    /// With capture off, a click in the image is sent but captures nothing, so nothing holds the
+    /// pointer; the pointer outside the image is sent only in a drag; Ctrl, Alt and the GUI key
+    /// are the guest's keys and release nothing; the title says capture is off
     #[test]
-    fn host_cursor_policy_windows_release_chords_restore_arrow_and_keys() {
-        use crate::host_cursor_policy::{Action, Context, Focus};
-        for trigger in [0xe3, 0x4a] {
-            let mut input = focused();
-            input.button_down(BUTTON_LEFT, 1_000_000_000, &at((10.0, 10.0)));
-            input.button_up(BUTTON_LEFT, &at((10.0, 10.0)));
-            input.take();
-            let cursor = |captured| {
-                Context {
-                    focus: Focus::This,
-                    owned: true,
-                    closed: false,
-                    over_image: true,
-                    captured,
-                    hide_host: true,
-                    guest_visible: true,
-                    has_glyph: true,
-                }
-                .action()
-            };
-            assert_eq!(cursor(input.is_captured()), Action::Hide);
-            input.key(0xe0, true, false);
-            input.key(0xe2, true, false);
-            input.take();
-            let reaction = input.key(trigger, true, false);
-            assert!(reaction.capture_changed && !input.is_captured());
-            let mut expected = Vec::new();
-            if trigger == 0xe3 {
-                expected.extend([
-                    ToHost::Key(KeyEvent::down(trigger)),
-                    ToHost::Key(KeyEvent::up(trigger)),
-                ]);
-            }
-            expected.extend([
-                ToHost::Key(KeyEvent::up(0xe2)),
-                ToHost::Key(KeyEvent::up(0xe0)),
-            ]);
-            assert_eq!(input.take(), expected);
-            assert_eq!(cursor(input.is_captured()), Action::Arrow);
-            for usage in [trigger, 0xe2, 0xe0] {
-                input.key(usage, false, false);
-            }
-            assert!(input.take().is_empty());
-            assert_eq!(cursor(input.is_captured()), Action::Arrow);
-            input.button_down(BUTTON_LEFT, 2_000_000_000, &at((10.0, 10.0)));
-            assert_eq!(cursor(input.is_captured()), Action::Hide);
-        }
-    }
-
-    #[cfg(windows)]
-    #[test]
-    fn host_cursor_policy_home_chord_does_not_steal_unfocused_or_uncaptured_keys() {
-        let mut input = focused();
-        input.key(0xe0, true, false);
-        input.key(0xe2, true, false);
-        assert!(!input.key(0x4a, true, false).capture_changed);
+    fn capture_off_captures_nothing_and_sends_the_pointer_over_the_image_alone() {
+        let mut input = focused().with_capture(Capture::with_setting(false));
+        assert_eq!(input.title_suffix(), OFF_SUFFIX);
+        input.moved(&at((10.0, 10.0)));
+        input.moved(&at((120.0, 10.0)));
+        assert_eq!(
+            input.take(),
+            vec![pointer(20, 20, 0)],
+            "none outside the image"
+        );
+        let r = input.button_down(BUTTON_LEFT, 1_000_000_000, &at((10.0, 10.0)));
+        assert!(!r.capture_changed && !input.is_captured());
+        assert_eq!(input.pointer_confinement(at((0.0, 0.0)).image), None);
+        // A drag goes on outside the image, held at its edge, and ends there.
+        input.moved(&at((120.0, 10.0)));
+        input.button_up(BUTTON_LEFT, &at((120.0, 10.0)));
+        input.moved(&at((130.0, 10.0)));
         assert_eq!(
             input.take(),
             vec![
-                ToHost::Key(KeyEvent::down(0xe0)),
-                ToHost::Key(KeyEvent::down(0xe2)),
-                ToHost::Key(KeyEvent::down(0x4a)),
+                pointer(20, 20, BUTTON_LEFT),
+                pointer(199, 20, BUTTON_LEFT),
+                pointer(199, 20, 0),
             ]
         );
-        input.focus_lost();
-        input.take();
-        for usage in [0xe0, 0xe2, 0x4a] {
-            assert!(!input.key(usage, true, false).capture_changed);
-        }
-        assert!(input.take().is_empty());
+        input.key(0xE0, true, false);
+        input.key(0xE2, true, false);
+        let r = input.key(0xE3, true, false);
+        assert!(!r.capture_changed && !input.is_captured());
+        assert_eq!(
+            input.take(),
+            vec![
+                ToHost::Key(KeyEvent::down(0xE0)),
+                ToHost::Key(KeyEvent::down(0xE2)),
+                ToHost::Key(KeyEvent::down(0xE3)),
+            ]
+        );
+        assert_eq!(input.title_suffix(), OFF_SUFFIX);
     }
 
     /// Losing the keyboard lifts every key and button and releases capture
@@ -933,6 +942,87 @@ mod tests {
         );
     }
 
+    /// A close the person cancels at the question leaves nothing held and capture released, and
+    /// the input goes on: a key reaches the guest, and a click in the image captures again
+    #[test]
+    fn a_cancelled_close_leaves_nothing_held_and_the_input_goes_on() {
+        let mut input = focused();
+        input.button_down(BUTTON_LEFT, 1_000_000_000, &at((10.0, 10.0)));
+        input.key(0x04, true, false);
+        input.take();
+        input.closing();
+        assert!(!input.is_captured());
+        assert_eq!(
+            input.take(),
+            vec![ToHost::Key(KeyEvent::up(0x04)), pointer(20, 20, 0)]
+        );
+        input.key(0x05, true, false);
+        input.key(0x05, false, false);
+        assert_eq!(
+            input.take(),
+            vec![
+                ToHost::Key(KeyEvent::down(0x05)),
+                ToHost::Key(KeyEvent::up(0x05))
+            ]
+        );
+        let r = input.button_down(BUTTON_LEFT, 2_000_000_000, &at((50.0, 25.0)));
+        assert!(r.capture_changed && input.is_captured());
+    }
+
+    /// While a close's question is open nothing reaches the guest, and no key is held there during
+    /// it or after: Alt+F4 as SDL hands it over on Windows (Alt's down, the close, then F4's
+    /// down), the clicks, moves and wheel the question gets, and the ups of Alt and F4 coming
+    /// once it is answered (SDL's message box lifts the keys SDL holds as it shows); after the
+    /// answer the input goes on
+    #[test]
+    fn a_key_down_after_the_close_s_lift_never_reaches_the_guest() {
+        const ALT: u16 = 0xE2;
+        const F4: u16 = 0x3D;
+        let mut input = focused();
+        input.button_down(BUTTON_LEFT, 1_000_000_000, &at((10.0, 10.0)));
+        input.key(ALT, true, false);
+        assert_eq!(
+            input.take(),
+            vec![
+                pointer(20, 20, BUTTON_LEFT),
+                ToHost::Key(KeyEvent::down(ALT))
+            ]
+        );
+        input.question_opened();
+        assert!(!input.is_captured());
+        assert_eq!(
+            input.take(),
+            vec![ToHost::Key(KeyEvent::up(ALT)), pointer(20, 20, 0)]
+        );
+        input.key(F4, true, false);
+        input.key(F4, true, true);
+        input.key(0x28, true, false);
+        input.key(0x28, false, false);
+        input.moved(&at((30.0, 30.0)));
+        input.button_down(BUTTON_LEFT, 2_000_000_000, &at((30.0, 30.0)));
+        input.button_up(BUTTON_LEFT, &at((30.0, 30.0)));
+        input.wheel(
+            Wheel {
+                notches: (0, 1),
+                lines: (0.0, 1.0),
+                flipped: false,
+            },
+            &at((30.0, 30.0)),
+        );
+        assert_eq!(input.take(), vec![], "nothing while the question is open");
+        assert!(!input.is_captured());
+        input.question_answered();
+        input.key(ALT, false, false);
+        input.key(F4, false, false);
+        assert_eq!(input.take(), vec![], "no up for a key the guest never had");
+        input.key(0x05, true, false);
+        input.moved(&at((40.0, 20.0)));
+        assert_eq!(
+            input.take(),
+            vec![ToHost::Key(KeyEvent::down(0x05)), pointer(80, 40, 0)]
+        );
+    }
+
     /// The wheel over the image sends notches up and left in the device's own direction, and
     /// lines as smooth scrolling at 10 points each
     #[test]
@@ -965,6 +1055,551 @@ mod tests {
                 },
             ]
         );
+    }
+
+    /// Where the guest's own devices take scrolling, the wheel goes to them and the host hears
+    /// none of it, after the pointer's position: whole lines as their notches, lines in parts (a
+    /// touchpad's) as their distance, at 10 points a line, up and left in the device's own
+    /// direction; a guest whose devices do not take it leaves it to the host
+    #[test]
+    fn the_guest_s_own_devices_take_the_wheel_where_they_scroll() {
+        let wheel = |notches, lines, flipped| Wheel {
+            notches,
+            lines,
+            flipped,
+        };
+        let mouse = Arc::new(Mouse::scrolling());
+        let mut input = Input::with_links(None, Some(Arc::clone(&mouse) as Arc<dyn PointerMotion>));
+        input.focus_gained(0);
+        input.wheel(wheel((0, 1), (0.0, 1.0), false), &at((10.0, 10.0)));
+        input.wheel(wheel((-2, 0), (-2.0, 0.0), true), &at((10.0, 10.0)));
+        input.wheel(wheel((0, 0), (0.25, -0.5), false), &at((10.0, 10.0)));
+        input.wheel(wheel((0, 1), (0.0, 1.375), true), &at((10.0, 10.0)));
+        assert_eq!(input.take(), vec![pointer(20, 20, 0)]);
+        assert_eq!(
+            mouse.take_scrolled(),
+            vec![
+                ((1, 0), false),
+                ((0, -2), false),
+                ((-1280, -640), true),
+                ((-3520, 0), true),
+            ]
+        );
+        let mouse = Arc::new(Mouse::default());
+        let mut input = Input::with_links(None, Some(Arc::clone(&mouse) as Arc<dyn PointerMotion>));
+        input.focus_gained(0);
+        input.wheel(wheel((0, 0), (0.25, 0.0), false), &at((10.0, 10.0)));
+        assert_eq!(
+            input.take(),
+            vec![
+                pointer(20, 20, 0),
+                ToHost::Wheel {
+                    notches: (0, 0),
+                    smooth: (0, -640)
+                },
+            ]
+        );
+    }
+
+    /// A guest desktop of display 0 (the window's, 200 x 100) and display 1 right of it, in the
+    /// same mode, recording what it is told.
+    #[derive(Default)]
+    struct RightOfIt {
+        /// The pointer's column across both, and its row, while away.
+        at: Mutex<Option<(f64, f64)>>,
+        /// What it was told.
+        told: Mutex<Vec<String>>,
+    }
+
+    impl RightOfIt {
+        fn told(&self) -> Vec<String> {
+            std::mem::take(&mut *self.told.lock())
+        }
+    }
+
+    impl PointerBeyond for RightOfIt {
+        fn adjoins(&self, _at: (u16, u16), _mode: (u16, u16), outward: (i8, i8)) -> bool {
+            outward == (1, 0)
+        }
+
+        fn leave(&self, at: (u16, u16), _mode: (u16, u16)) -> bool {
+            *self.at.lock() = Some((f64::from(at.0) + 0.5, f64::from(at.1) + 0.5));
+            true
+        }
+
+        fn moved(&self, by: (f64, f64), buttons: u32) -> crate::config::Landed {
+            let mut at = self.at.lock();
+            let Some(point) = at.as_mut() else {
+                return crate::config::Landed::Lost;
+            };
+            *point = (point.0 + by.0, point.1 + by.1);
+            let (x, y) = (point.0.floor() as u16, point.1.floor() as u16);
+            if x < 200 {
+                self.told.lock().push(format!("0 {x},{y} {buttons}"));
+                crate::config::Landed::Here {
+                    at: (x, y),
+                    mode: (200, 100),
+                }
+            } else {
+                self.told
+                    .lock()
+                    .push(format!("1 {},{y} {buttons}", x - 200));
+                crate::config::Landed::Elsewhere
+            }
+        }
+
+        fn come_back(&self) {
+            self.told.lock().push("back".into());
+        }
+    }
+
+    /// A captured input with `desktop` beyond its image's edges.
+    fn captured_beside(desktop: &Arc<RightOfIt>) -> Input {
+        let beyond: Arc<dyn PointerBeyond> = desktop.clone();
+        let mut input = Input::with_links(Some(beyond), None);
+        input.focus_gained(0);
+        input.button_down(BUTTON_LEFT, 1_000_000_000, &at((10.0, 10.0)));
+        input.button_up(BUTTON_LEFT, &at((10.0, 10.0)));
+        input.take();
+        input
+    }
+
+    /// Captured, the pointer moving toward the image's edge where the guest's desktop puts another
+    /// display, within reach of it, goes past it, the host's pointer locked: its motion, a drag's
+    /// button and its release go to the desktop, keys and the wheel to the host as ever, and back
+    /// over the window's display, out of reach of the edge, it is the window's again, let go
+    /// where it is
+    #[test]
+    fn the_captured_pointer_at_a_shared_edge_goes_on_past_it() {
+        let desktop = Arc::new(RightOfIt::default());
+        let mut input = captured_beside(&desktop);
+        input.moved(&at((60.0, 25.0)));
+        assert_eq!(input.take_hold(), None, "out of reach of the edge");
+        input.button_down(BUTTON_LEFT, 2_000_000_000, &at((60.0, 25.0)));
+        input.moved(&at((75.0, 25.0)));
+        assert_eq!(input.take_hold(), Some(Hold::Lock));
+        assert!(input.is_away());
+        assert_eq!(
+            input.take(),
+            vec![pointer(120, 50, 0), pointer(120, 50, BUTTON_LEFT)]
+        );
+        assert_eq!(desktop.told(), ["0 150,50 1"]);
+        // SDL's motion, in points: two pixels each. A place SDL reports itself is ignored.
+        input.moved_by((30.0, 1.0), &at((75.0, 25.0)));
+        input.moved(&at((50.0, 25.0)));
+        input.key(0x04, true, false);
+        input.wheel(
+            Wheel {
+                notches: (0, 1),
+                lines: (0.0, 1.0),
+                flipped: false,
+            },
+            &at((99.9, 25.0)),
+        );
+        input.button_up(BUTTON_LEFT, &at((99.9, 25.0)));
+        assert_eq!(desktop.told(), ["1 10,52 1", "1 10,52 0"]);
+        assert_eq!(
+            input.take(),
+            vec![
+                ToHost::Key(KeyEvent::down(0x04)),
+                ToHost::Wheel {
+                    notches: (1, 0),
+                    smooth: (2560, 0)
+                },
+            ]
+        );
+        assert_eq!(input.take_hold(), None);
+        // Back across the edge, then in: the host's pointer goes where the guest's cursor is.
+        input.moved_by((-10.0, 0.0), &at((75.0, 25.0)));
+        assert_eq!(input.take_hold(), None, "within reach of the edge");
+        input.moved_by((-30.0, 0.0), &at((75.0, 25.0)));
+        assert_eq!(desktop.told(), ["0 190,52 0", "0 130,52 0", "back"]);
+        assert_eq!(input.take_hold(), Some(Hold::Unlock((65.25, 26.25))));
+        assert!(!input.is_away());
+        input.moved(&at((65.25, 26.25)));
+        assert_eq!(input.take(), vec![], "the pixel came back sent");
+        input.moved(&at((60.0, 26.25)));
+        assert_eq!(input.take(), vec![pointer(120, 52, 0)]);
+    }
+
+    /// Releasing capture, losing the keyboard or closing while away gives the window the host's
+    /// pointer where it was held, a button held lifted where the pointer is; without a desktop,
+    /// or uncaptured, the pointer holds at the image's edge as ever
+    #[test]
+    fn letting_go_while_away_gives_the_pointer_back_where_it_was_held() {
+        let desktop = Arc::new(RightOfIt::default());
+        let mut input = captured_beside(&desktop);
+        input.moved(&at((99.9, 10.0)));
+        assert_eq!(input.take_hold(), Some(Hold::Lock));
+        input.moved_by((10.0, 0.0), &at((99.9, 10.0)));
+        input.key(0xE0, true, false);
+        input.key(0xE2, true, false);
+        input.key(0xE3, true, false);
+        assert!(!input.is_captured() && !input.is_away());
+        assert_eq!(input.take_hold(), Some(Hold::Unlock((99.9, 10.0))));
+        desktop.told();
+
+        let mut input = captured_beside(&desktop);
+        input.button_down(BUTTON_LEFT, 2_000_000_000, &at((90.0, 10.0)));
+        input.moved(&at((99.9, 10.0)));
+        assert_eq!(input.take_hold(), Some(Hold::Lock));
+        input.moved_by((10.0, 0.0), &at((99.9, 10.0)));
+        desktop.told();
+        input.focus_lost();
+        assert_eq!(desktop.told(), ["1 19,20 0", "back"]);
+        assert_eq!(input.take_hold(), Some(Hold::Unlock((99.9, 10.0))));
+
+        let mut input = captured_beside(&desktop);
+        input.moved(&at((99.9, 10.0)));
+        input.closing();
+        assert_eq!(input.take_hold(), Some(Hold::Unlock((99.9, 10.0))));
+
+        let mut alone = focused();
+        alone.button_down(BUTTON_LEFT, 1_000_000_000, &at((10.0, 10.0)));
+        alone.moved(&at((99.9, 10.0)));
+        assert_eq!(alone.take_hold(), None);
+        let mut uncaptured =
+            Input::with_links(Some(desktop.clone() as Arc<dyn PointerBeyond>), None);
+        uncaptured.moved(&at((99.9, 10.0)));
+        assert_eq!(uncaptured.take_hold(), None);
+        assert_eq!(uncaptured.take(), vec![pointer(199, 20, 0)]);
+    }
+
+    /// An input captured by a click, driving the guest's mouse `motion` where it is given.
+    fn captured_by(motion: Option<Arc<Mouse>>) -> Input {
+        let mut input = Input::with_links(None, motion.map(|m| m as Arc<dyn PointerMotion>));
+        input.focus_gained(0);
+        input.button_down(BUTTON_LEFT, 1_000_000_000, &at((10.0, 10.0)));
+        input.button_up(BUTTON_LEFT, &at((10.0, 10.0)));
+        input.take();
+        input
+    }
+
+    /// Moves, a drag past the image's edge and the wheel, as the tablet hears them.
+    fn desk_work(input: &mut Input) -> Vec<ToHost> {
+        input.moved(&at((20.0, 10.0)));
+        input.moved(&at((40.0, 20.0)));
+        input.button_down(BUTTON_RIGHT, 2_000_000_000, &at((40.0, 20.0)));
+        input.moved(&at((150.0, 10.0)));
+        input.button_up(BUTTON_RIGHT, &at((150.0, 10.0)));
+        input.moved(&at((60.0, 30.0)));
+        input.wheel(
+            Wheel {
+                notches: (0, 1),
+                lines: (0.0, 1.0),
+                flipped: false,
+            },
+            &at((60.0, 30.0)),
+        );
+        input.take()
+    }
+
+    /// Outside a game the tablet hears exactly what it hears with no guest's mouse, and the
+    /// guest's mouse nothing: captured while the guest shows its cursor, or hides it for less
+    /// than the settle past the hide's first move, however long the hide, and uncaptured however
+    /// long it hides it
+    #[test]
+    fn the_tablet_s_events_are_unchanged_outside_a_game() {
+        let plain = desk_work(&mut captured_by(None));
+        assert!(!plain.is_empty());
+        for hidden in [None, Some(SETTLE_NS - 1), Some(20 * SETTLE_NS)] {
+            let mouse = Arc::new(Mouse::default());
+            *mouse.hidden.lock() = hidden;
+            let mut input = captured_by(Some(Arc::clone(&mouse)));
+            assert_eq!(desk_work(&mut input), plain, "hidden for {hidden:?}");
+            assert_eq!(input.take_hold(), None);
+            assert_eq!(mouse.take(), vec![]);
+        }
+        // Uncaptured: moves alone, since a click in the image captures.
+        let roam = |input: &mut Input| {
+            input.moved(&at((20.0, 10.0)));
+            input.moved(&at((150.0, 10.0)));
+            input.moved(&at((60.0, 30.0)));
+            input.take()
+        };
+        let uncaptured = roam(&mut focused());
+        let mouse = Arc::new(Mouse::default());
+        mouse.hide_for(SETTLE_NS);
+        let mut input = Input::with_links(None, Some(Arc::clone(&mouse) as Arc<dyn PointerMotion>));
+        input.focus_gained(0);
+        assert_eq!(roam(&mut input), uncaptured);
+        assert_eq!(input.take_hold(), None);
+        assert_eq!(mouse.take(), vec![]);
+    }
+
+    /// Captured, once the guest's hide of its cursor has outlived the hide's first move, which
+    /// the tablet takes, by the settle, the host's pointer is locked where it is, and its motion,
+    /// by whole counts, and the wheel's notches drive the guest's mouse, however far: the tablet
+    /// hears nothing. Once the guest shows its cursor the pointer is the window's again, let go
+    /// over the guest's cursor on the window's display, else where it was held
+    #[test]
+    fn a_hidden_cursor_s_motion_drives_the_guest_s_mouse_until_it_shows() {
+        let mouse = Arc::new(Mouse::default());
+        let mut input = captured_by(Some(Arc::clone(&mouse)));
+        mouse.hide_for(0);
+        input.moved(&at((98.0, 10.0)));
+        assert_eq!(input.take_hold(), None, "the hide's first move");
+        assert_eq!(input.take(), vec![pointer(196, 20, 0)], "the tablet's");
+        mouse.hide_for(SETTLE_NS);
+        input.moved(&at((99.0, 10.0)));
+        assert_eq!(input.take_hold(), Some(Hold::Raw));
+        assert!(input.is_locked() && input.drives_the_guest_s_mouse());
+        input.moved_by((500.0, 0.0), &at((99.0, 10.0)));
+        input.moved_by((300.5, -2.0), &at((99.0, 10.0)));
+        input.moved_by((0.5, 0.0), &at((99.0, 10.0)));
+        input.moved(&at((10.0, 10.0)));
+        input.wheel(
+            Wheel {
+                notches: (0, 2),
+                lines: (0.0, 2.0),
+                flipped: true,
+            },
+            &at((99.0, 10.0)),
+        );
+        assert_eq!(
+            mouse.take(),
+            vec![
+                ((500, 0), 0, 0),
+                ((300, -2), 0, 0),
+                ((1, 0), 0, 0),
+                ((0, 0), -2, 0)
+            ]
+        );
+        assert_eq!(input.take(), vec![], "the tablet hears nothing");
+        // The guest shows its cursor at pixel (50, 40) of the window's display.
+        mouse.show();
+        input.cursor_changed(&At {
+            cursor: Some((50, 40)),
+            ..at((99.0, 10.0))
+        });
+        assert_eq!(input.take_hold(), Some(Hold::Unlock((25.25, 20.25))));
+        assert!(!input.is_locked());
+        input.moved(&at((25.25, 20.25)));
+        input.moved(&at((30.0, 20.25)));
+        assert_eq!(input.take(), vec![pointer(50, 40, 0), pointer(60, 40, 0)]);
+        // Hidden again, then shown on another display, seen at the next motion.
+        mouse.hide_for(0);
+        input.moved(&at((30.0, 21.0)));
+        assert_eq!(
+            input.take(),
+            vec![pointer(60, 42, 0)],
+            "the hide's first move"
+        );
+        mouse.hide_for(SETTLE_NS);
+        input.moved(&at((30.0, 20.0)));
+        assert_eq!(input.take_hold(), Some(Hold::Raw));
+        mouse.show();
+        input.moved_by((3.0, 0.0), &at((30.0, 20.0)));
+        assert_eq!(mouse.take(), vec![((3, 0), 0, 0)]);
+        assert_eq!(input.take_hold(), Some(Hold::Unlock((30.0, 20.0))));
+        assert!(!input.drives_the_guest_s_mouse());
+    }
+
+    /// A button comes up by the route it went down by, held across either switch: one pressed on
+    /// the tablet before the guest's mouse is driven comes up on the tablet where it last was; one
+    /// pressed through the guest's mouse comes up through it after the guest shows its cursor
+    #[test]
+    fn a_button_held_across_the_switch_comes_up_by_its_own_route() {
+        let mouse = Arc::new(Mouse::default());
+        let mut input = captured_by(Some(Arc::clone(&mouse)));
+        input.button_down(BUTTON_RIGHT, 2_000_000_000, &at((20.0, 10.0)));
+        assert_eq!(input.take(), vec![pointer(40, 20, BUTTON_RIGHT)]);
+        mouse.hide_for(0);
+        input.moved(&at((21.0, 10.0)));
+        assert_eq!(
+            input.take(),
+            vec![pointer(42, 20, BUTTON_RIGHT)],
+            "the hide's first move, the tablet's drag"
+        );
+        mouse.hide_for(SETTLE_NS);
+        input.moved(&at((21.0, 10.0)));
+        assert_eq!(input.take_hold(), Some(Hold::Raw));
+        input.moved_by((4.0, 0.0), &at((21.0, 10.0)));
+        input.button_down(BUTTON_LEFT, 3_000_000_000, &at((21.0, 10.0)));
+        input.moved_by((1.0, 1.0), &at((21.0, 10.0)));
+        input.button_up(BUTTON_RIGHT, &at((21.0, 10.0)));
+        assert_eq!(
+            mouse.take(),
+            vec![
+                ((4, 0), 0, 0),
+                ((0, 0), 0, BUTTON_LEFT),
+                ((1, 1), 0, BUTTON_LEFT)
+            ]
+        );
+        assert_eq!(
+            input.take(),
+            vec![pointer(42, 20, 0)],
+            "the tablet's comes up there"
+        );
+        mouse.show();
+        input.cursor_changed(&at((21.0, 10.0)));
+        assert_eq!(input.take_hold(), Some(Hold::Unlock((21.0, 10.0))));
+        input.button_up(BUTTON_LEFT, &at((21.0, 10.0)));
+        assert_eq!(
+            mouse.take(),
+            vec![((0, 0), 0, 0)],
+            "the mouse's comes up there"
+        );
+        assert_eq!(input.take(), vec![]);
+        input.button_down(BUTTON_LEFT, 4_000_000_000, &at((21.0, 10.0)));
+        assert_eq!(input.take(), vec![pointer(42, 20, BUTTON_LEFT)]);
+        assert_eq!(mouse.take(), vec![]);
+    }
+
+    /// Releasing capture (the chord), losing the keyboard and closing give the window back the
+    /// pointer driving the guest's mouse where it was held, a button held through the mouse lifted
+    /// on the keyboard's loss and the close; a lock the OS refuses gives it back too, and is not
+    /// tried again until capture changes
+    #[test]
+    fn letting_go_of_a_game_gives_the_pointer_back_where_it_was_held() {
+        let mouse = Arc::new(Mouse::default());
+        let in_game = || {
+            let mut input = captured_by(Some(Arc::clone(&mouse)));
+            mouse.hide_for(0);
+            input.moved(&at((25.0, 10.0)));
+            mouse.hide_for(SETTLE_NS);
+            input.moved(&at((30.0, 10.0)));
+            assert_eq!(input.take_hold(), Some(Hold::Raw));
+            assert_eq!(
+                input.take(),
+                vec![pointer(50, 20, 0)],
+                "the hide's first move"
+            );
+            input
+        };
+        let mut input = in_game();
+        for usage in [0xE0, 0xE2, 0xE3] {
+            input.key(usage, true, false);
+        }
+        assert!(!input.is_captured() && !input.is_locked());
+        assert_eq!(input.take_hold(), Some(Hold::Unlock((30.0, 10.0))));
+
+        let mut input = in_game();
+        input.button_down(BUTTON_LEFT, 2_000_000_000, &at((30.0, 10.0)));
+        mouse.take();
+        input.focus_lost();
+        assert_eq!(mouse.take(), vec![((0, 0), 0, 0)]);
+        assert!(!input.is_locked());
+        assert_eq!(input.take_hold(), Some(Hold::Unlock((30.0, 10.0))));
+
+        let mut input = in_game();
+        input.button_down(BUTTON_MIDDLE, 2_000_000_000, &at((30.0, 10.0)));
+        mouse.take();
+        input.closing();
+        assert_eq!(mouse.take(), vec![((0, 0), 0, 0)]);
+        assert_eq!(input.take_hold(), Some(Hold::Unlock((30.0, 10.0))));
+
+        let mut input = in_game();
+        input.lock_refused();
+        assert_eq!(input.take_hold(), Some(Hold::Unlock((30.0, 10.0))));
+        assert!(!input.is_locked());
+        input.moved(&at((31.0, 10.0)));
+        assert_eq!(input.take_hold(), None, "not tried again while captured");
+        assert_eq!(input.take(), vec![pointer(62, 20, 0)]);
+        input.release_capture();
+        input.button_down(BUTTON_LEFT, 5_000_000_000, &at((31.0, 10.0)));
+        input.moved(&at((32.0, 10.0)));
+        assert_eq!(input.take_hold(), None, "the next capture's first move");
+        mouse.hide_for(2 * SETTLE_NS);
+        input.moved(&at((33.0, 10.0)));
+        assert_eq!(
+            input.take_hold(),
+            Some(Hold::Raw),
+            "tried again at the next capture"
+        );
+        assert_eq!(mouse.take(), vec![]);
+    }
+
+    /// A cursor hidden until the mouse moves, as macOS hides it while text is typed, shows at the
+    /// hide's first move, which the tablet takes: the guest's mouse is never driven and the
+    /// tablet hears every move, however long each hide
+    #[test]
+    fn a_cursor_hidden_until_the_mouse_moves_drives_nothing() {
+        let mouse = Arc::new(Mouse::default());
+        let mut input = captured_by(Some(Arc::clone(&mouse)));
+        for (typed, x, pixel) in [(2, 20.0, 40), (9, 40.0, 80)] {
+            mouse.hide_for(typed * 1_000_000_000);
+            input.moved(&at((x, 10.0)));
+            // The guest shows its cursor at that move.
+            mouse.show();
+            input.cursor_changed(&at((x, 10.0)));
+            input.moved(&at((x + 1.0, 10.0)));
+            assert_eq!(input.take_hold(), None, "typed for {typed} s");
+            assert!(!input.is_locked() && !input.drives_the_guest_s_mouse());
+            assert_eq!(
+                input.take(),
+                vec![pointer(pixel, 20, 0), pointer(pixel + 2, 20, 0)],
+                "every move the tablet's"
+            );
+        }
+        assert_eq!(mouse.take(), vec![]);
+    }
+
+    /// The release chord while the pointer drives the guest's mouse leaves the rest of that hide
+    /// to the tablet, as a recorded or shared screen keeps the cursor hidden: captured again by a
+    /// click, every move is the tablet's however long the hide, until the guest shows its cursor,
+    /// and the next hide is a game's again. Losing the keyboard instead leaves the hide a game's:
+    /// captured again, it switches as before
+    #[test]
+    fn the_release_chord_leaves_the_rest_of_that_hide_to_the_tablet() {
+        let mouse = Arc::new(Mouse::default());
+        let in_game = || {
+            let mut input = captured_by(Some(Arc::clone(&mouse)));
+            mouse.hide_for(0);
+            input.moved(&at((25.0, 10.0)));
+            mouse.hide_for(SETTLE_NS);
+            input.moved(&at((30.0, 10.0)));
+            assert_eq!(input.take_hold(), Some(Hold::Raw));
+            input.take();
+            input
+        };
+        let mut input = in_game();
+        for usage in [0xE0, 0xE2, 0xE3] {
+            input.key(usage, true, false);
+        }
+        assert!(!input.is_captured());
+        assert_eq!(input.take_hold(), Some(Hold::Unlock((30.0, 10.0))));
+        input.button_down(BUTTON_LEFT, 5_000_000_000, &at((30.0, 10.0)));
+        input.button_up(BUTTON_LEFT, &at((30.0, 10.0)));
+        assert!(input.is_captured());
+        input.take();
+        for (n, x) in [(3, 37.5), (20, 50.0), (200, 62.5)] {
+            mouse.hide_for(n * SETTLE_NS);
+            input.moved(&at((x, 10.0)));
+        }
+        assert_eq!(input.take_hold(), None, "the same hide, captured again");
+        assert!(!input.drives_the_guest_s_mouse());
+        assert_eq!(
+            input.take(),
+            vec![pointer(75, 20, 0), pointer(100, 20, 0), pointer(125, 20, 0)],
+            "every move the tablet's"
+        );
+        mouse.show();
+        input.cursor_changed(&at((62.5, 10.0)));
+        mouse.hide_for(0);
+        input.moved(&at((75.0, 10.0)));
+        mouse.hide_for(SETTLE_NS);
+        input.moved(&at((80.0, 10.0)));
+        assert_eq!(input.take_hold(), Some(Hold::Raw), "the next hide");
+
+        let mut input = in_game();
+        input.focus_lost();
+        assert_eq!(input.take_hold(), Some(Hold::Unlock((30.0, 10.0))));
+        input.focus_gained(10_000_000_000);
+        input.button_down(BUTTON_LEFT, 12_000_000_000, &at((30.0, 10.0)));
+        input.button_up(BUTTON_LEFT, &at((30.0, 10.0)));
+        assert!(input.is_captured());
+        mouse.hide_for(3 * SETTLE_NS);
+        input.moved(&at((37.5, 10.0)));
+        assert_eq!(input.take_hold(), None, "the next capture's first move");
+        mouse.hide_for(4 * SETTLE_NS);
+        input.moved(&at((50.0, 10.0)));
+        assert_eq!(
+            input.take_hold(),
+            Some(Hold::Raw),
+            "the keyboard lost leaves the hide a game's"
+        );
+        assert_eq!(mouse.take(), vec![]);
     }
 
     /// SDL's buttons to the host's bits

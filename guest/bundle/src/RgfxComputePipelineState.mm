@@ -29,6 +29,7 @@
 #include "RgfxKnownPipelines.hpp"
 #include "RgfxReplyReader.hpp"
 #include "RgfxSerializer.hpp"
+#include "RgfxLog.hpp"
 
 namespace {
 
@@ -76,7 +77,7 @@ NSError *foreignFunctionError(NSString *what, id<MTLFunction> fn)
 	                                           what, fn.name, NSStringFromClass([(id)fn class])];
 	static char site;
 	if (rgfxLogFirst(&site))
-		NSLog(@"RGFX: %@", msg);
+		rgfxLogLine(@"RGFX: %@", msg);
 	return RgfxMakeError(RgfxMetalErrorInvalidDescriptor, msg);
 }
 
@@ -121,7 +122,7 @@ NSError *unresolvedLibraryError(const std::string &name)
 {
 	static char site;
 	if (rgfxLogFirst(&site))
-		NSLog(@"RGFX: compute pipeline: the dynamic library %s loads from no file", name.c_str());
+		rgfxLogLine(@"RGFX: compute pipeline: the dynamic library %s loads from no file", name.c_str());
 	return [NSError errorWithDomain:@"CompilerError"
 	                           code:2
 	                       userInfo:@{NSLocalizedDescriptionKey : @"Error creating compute variant"}];
@@ -569,8 +570,8 @@ NSError *RgfxComputeProgressError(BOOL hasProgress, NSInteger progress, BOOL has
 	if (refusal != nil) {
 		static char site;
 		if (rgfxLogFirst(&site))
-			NSLog(@"RGFX: compute pipeline of %s refused, as Metal refuses it: %@", entryName ?: "",
-			      refusal.localizedDescription);
+			rgfxLogLine(@"RGFX: compute pipeline of %s refused, as Metal refuses it: %@", entryName ?: "",
+			            refusal.localizedDescription);
 		if (error)
 			*error = refusal;
 		return nil;
@@ -688,7 +689,8 @@ NSError *RgfxComputeProgressError(BOOL hasProgress, NSInteger progress, BOOL has
 		_textureWriteRoundingMode = ((NSInteger (*)(id, SEL))objc_msgSend)(descriptor, rounding);
 	if (_textureWriteRoundingMode != 0)
 		RgfxLogUnsupported([self class], rounding,
-		                   "a texture write rounding mode other than the default (none on the wire)");
+		                   "a texture write rounding mode other than the default (the bundle sends "
+		                   "none: the host's pipeline rounds as its default)");
 }
 
 - (instancetype)initWithObjId:(uint64_t)objId
@@ -745,8 +747,8 @@ NSError *RgfxComputeProgressError(BOOL hasProgress, NSInteger progress, BOOL has
 	_answer.take(*r);
 	static char site;
 	if (r->status != RGFX_PIPELINE_OK && rgfxLogFirst(&site, r->status))
-		NSLog(@"RGFX: the device refused compute pipeline %llu, made as an equal one it accepted",
-		      static_cast<unsigned long long>(self.rgfxObjId));
+		rgfxLogLine(@"RGFX: the device refused compute pipeline %llu, made as an equal one it accepted",
+		            static_cast<unsigned long long>(self.rgfxObjId));
 }
 
 - (void)rgfxFillReflection:(const RgfxPipelineReflection *)r
@@ -991,13 +993,14 @@ NSError *RgfxComputeProgressError(BOOL hasProgress, NSInteger progress, BOOL has
 		RGFX_UNSUPPORTED("function pointers");
 		return nil;
 	}
-	return [RgfxVisibleFunctionTable tableOfPipeline:_objId
-	                                           count:descriptor.functionCount
-	                                          device:self.device
-	                                      serializer:_serializer];
+	id<MTLDevice> device = self.device;
+	return RgfxCounted(device, [RgfxVisibleFunctionTable tableOfPipeline:_objId
+	                                                               count:descriptor.functionCount
+	                                                              device:device
+	                                                          serializer:_serializer]);
 }
 
-// --- unsupported: binary functions --------------------------------------------------
+// --- binary functions ----------------------------------------------------------------
 
 - (id<MTLFunctionHandle>)functionHandleWithBinaryFunction:(id<MTL4BinaryFunction>)function
 {
@@ -1005,12 +1008,20 @@ NSError *RgfxComputeProgressError(BOOL hasProgress, NSInteger progress, BOOL has
 	return nil;
 }
 
+// The pipeline itself, with no error, whatever functions it is given, as the AMD 5300M's answers
+// (measured: macOS 26.7.1, tools/oracle/oracle_binfn.m: it then has no handle of an added function).
+// The Intel 630's makes another pipeline, which links them too: the Macs diverge, and the AMD's
+// answer makes nothing. Where the host makes no function pointers, nil and the unsupported error.
 - (id<MTLComputePipelineState>)
     newComputePipelineStateWithAdditionalBinaryFunctions:(NSArray<id<MTLFunction>> *)functions
                                                    error:(__autoreleasing NSError **)error
 {
-	RGFX_UNSUPPORTED_ERROR(error, "binary functions");
-	return nil;
+	if (_serializer == nullptr || !_serializer->carriesFunctionPointers()) {
+		RGFX_UNSUPPORTED_ERROR(error, "binary functions, where the host makes no function pointers");
+		return nil;
+	}
+	(void)functions;
+	return self;
 }
 
 - (id<MTLComputePipelineState>)

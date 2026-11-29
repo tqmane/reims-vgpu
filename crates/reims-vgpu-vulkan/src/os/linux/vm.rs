@@ -4,7 +4,7 @@
 //! a view of guest pages ("virtual memory layouts") maps their files instead: the address space
 //! is reserved first (core's `allocate_anywhere`), then each run of the source's bytes is mapped
 //! over it with `mmap(MAP_SHARED | MAP_FIXED)` from the file and offset the backing table names
-//! for it ([`super::files`]), and the view is recorded there as runs of its own. A view of a view
+//! for it ([`files`]), and the view is recorded there as runs of its own. A view of a view
 //! maps the file too, so it keeps showing the pages after the first view goes, as Mach's aliases
 //! do; runs whose file offsets follow on are one VMA to the kernel.
 //!
@@ -12,7 +12,8 @@
 //!   file, so no view can be made of it: it serves reservations and the address space views are
 //!   mapped over. A range a view must be made of comes from [`allocate_aliasable`], a shared
 //!   mapping of a file of its own (core's `HostVm::allocate_aliasable`), as a dma-buf takes file
-//!   pages alone: the tests' stand-in for guest memory is one.
+//!   pages alone: the tests' stand-in for guest memory is one. A graphics device's region is such
+//!   a mapping too, registered in the table rather than recorded as a run ([`RegionMemory`]).
 //! - **`remap_shared_overwrite`** fails with `KERN_INVALID_ADDRESS` where a byte of the source
 //!   has no file behind it, as Mach fails for an unmapped source, before it maps anything. A
 //!   piece the kernel refuses fails the call with nothing changed, as Mach's remap is all or
@@ -33,10 +34,9 @@
 //!
 //! **Mappings.** A run of a view mapped from its file is a VMA, so such a view of scattered pages
 //! costs one per run. The views share a budget short of `vm.max_map_count` ([`super::budget`]): a
-//! remap, a range a view can be made of or memory of the library's own that would pass it is
-//! refused before anything is mapped, so the rest of the process keeps its mappings: a remap or a
-//! range answers `KERN_NO_SPACE` and the library's own memory none, as Mach's calls answer when
-//! memory runs out, which core answers as Metal does then (`crate::answer::out_of_host_memory`,
+//! remap or a range a view can be made of that would pass it is refused before anything is
+//! mapped, so the rest of the process keeps its mappings: it answers `KERN_NO_SPACE`, as Mach's
+//! calls answer when memory runs out, which core answers as Metal does then (`crate::answer::out_of_host_memory`,
 //! counted; in strict mode a death).
 //!
 //! A view of many runs is resolved in one pass of the backing table and recorded over its fresh
@@ -72,7 +72,7 @@
 //! pages backwards, made in 0.1 ms and mapped in 5 µs, read and written through either), and holds
 //! them while it lives, as an import of them does. The backing table still names each run's file,
 //! which a view of the view and a dma-buf of its pages are made of, and the dma-buf it lies in
-//! ([`super::files`]). The kernel maps a dma-buf as `VM_PFNMAP`, which nothing can pin, so a view
+//! ([`files`]). The kernel maps a dma-buf as `VM_PFNMAP`, which nothing can pin, so a view
 //! is mapped from its files where udmabuf is not the process's to open, where it refuses a
 //! piece's file (one not a memfd sealed against shrinking), and for a run alone.
 //!
@@ -81,37 +81,25 @@
 //! NVIDIA's 615 driver refused a pointer into a udmabuf's mapping, and the dma-buf itself, on every
 //! memory type (measured 2026-10-27, RTX 5080 Laptop, Linux 7.2.8). A device that imports every
 //! page with a file behind it by a dma-buf of the pages (RADV, `super::import`'s module docs)
-//! pins none. So where a device of the process refuses such a view (`super::import`'s
-//! `learn_view_imports`, as the device is made), views are mapped from their files from then on,
+//! pins none. So where the device refuses such a view (at rt's first refusal of a view's one
+//! dma-buf, `super::import`'s `views_need_files`), views are mapped from their files from then on,
 //! a mapping a run, and an import of a view made through dma-bufs before maps what of its pages
-//! lies in them from their files ([`unfold`]), until the import is made where the device keeps
-//! what it pinned (below, "Folding back"), else for as long as the view lives. Where those
+//! lies in them from their files ([`unfold`]), for as long as the view lives. So is
+//! a view more than one dma-buf holds where the rt platform's device imports no several dma-bufs
+//! behind one buffer (rt's `dma_buf_granule`, read as the device is made: `super::import`'s
+//! `several_dma_bufs_refused`, [`past_one_dma_buf`]), whose import takes its pointer. Where those
 //! mappings would come within the headroom of the views' budget (`super::budget`'s `claim`), a
-//! view is mapped through dma-bufs there too, and no view ends the process. A no-copy buffer's or
-//! heap's import of pages left in dma-bufs for want of mappings, which the runtime asks the
-//! views' gate about, maps them from their files only short of that headroom, the views no import
-//! holds folded back first where that may free some ([`fold_short_due`]); past it the gate
-//! refuses them, and the runtime makes the buffer or heap over a copy of them, which takes no
-//! mapping (`super::import`'s `import_gate`); a rebind's alike, which the runtime then makes over
-//! a copy too. Pages one dma-buf holds are let through instead where the device takes such a
-//! dma-buf in place of the pointer it refuses (NVIDIA's driver, as an allocation dedicated to the
-//! buffer: `super::import`'s `ONE_DMA_BUF`): the runtime imports them through it, with no mapping
-//! of their own.
+//! view is mapped through dma-bufs there too, and no view ends the process.
 //!
 //! **Folding back.** At the views' budget, before anything is refused, the views' runs mapped
 //! from their files that no import a device may pin holds (`super::import`'s `Pinned`) are mapped
 //! through dma-bufs of their pages instead, a mapping per 4 MiB ([`fold_idle`]), where udmabuf is
-//! the process's. An import holds its pages so only while it is being made where the device that
-//! makes it keeps what it pinned at the import (`super::import`'s `ImportMade`, learned of each
-//! GPU by a probe, `super::import`'s `probe_fold`): NVIDIA's driver pins the pages as it imports
-//! them and keeps those pages, whatever is mapped over their range later, so a made import's view
-//! of scattered pages, a mapping a run, is folded as an idle one is, and the mappings it held go
-//! to the next import; another import of the same view maps it from its files again until that
-//! one is made too. The same pages are mapped over them, so nothing reading or writing them sees a
+//! the process's. The same pages are mapped over them, so nothing reading or writing them sees a
 //! change; every change the library makes to its views' mappings (a view, an unfold, a protect,
 //! an overwrite, an unmap) holds the views' lock to read ([`views`]), and a fold holds it to
 //! write, so none of them runs while a fold maps, and a fold never maps over a range another
-//! changes.
+//! changes. The rt platform's imports by a pointer hold their pages so for as long as the import
+//! lives (`super::device_lend`'s `MappingsHeld`).
 //!
 //! An import's pages are not mapped back through dma-bufs once the import goes: the guest's
 //! surfaces are imported again and again, the display's 32 MiB at 3840 × 2160 a frame, held about
@@ -133,9 +121,7 @@ use std::os::fd::{AsRawFd as _, FromRawFd as _, OwnedFd};
 use std::sync::Arc;
 
 use crate::core::num::{ToU64, ToUsize};
-use crate::core::platform::os::vm::{
-    GroupHold, GroupLimits, HostAddr, HostVm, KernReturn, ViewGroups, VmProt,
-};
+use crate::core::platform::os::vm::{HostAddr, HostVm, KernReturn, VmProt};
 use crate::core::sync::{ReadGuard, WriterPrefRwLock};
 
 use super::budget;
@@ -227,24 +213,6 @@ fn fold_within(within: std::ops::Range<u64>) -> u64 {
     freed
 }
 
-/// Maps the runs of `range` mapped from their files through dma-bufs of their pages, whatever
-/// import holds them, as [`fold_idle`] maps those no import holds: `super::import`'s probe of
-/// whether a device keeps the pages of its import of a pointer once its view is so folded
-/// (`super::import`'s `probe_fold`). Whether the range then lies in views through dma-bufs;
-/// `false` where udmabuf is not the process's, or the thread holds the views' lock.
-pub(super) fn fold_held(range: std::ops::Range<u64>) -> bool {
-    if IN_VIEWS.with(std::cell::Cell::get) > 0 || !super::dma_buf::opens() {
-        return false;
-    }
-    {
-        let _all = VIEWS.write();
-        let outer = AT_LIMIT.with(|a| a.replace(Some(false)));
-        fold(range.clone());
-        AT_LIMIT.with(|a| a.set(outer));
-    }
-    !files::through_pieces(range.start, range.end).is_empty()
-}
-
 /// The views' mappings and the imports freed (`super::import`'s `unpinned`) as the last fold for
 /// a claim short of the headroom ended ([`fold_short`]); `u64::MAX` before the first.
 static SHORT_FOLDED: [std::sync::atomic::AtomicU64; 2] = [
@@ -266,10 +234,9 @@ fn fold_short_due() -> bool {
         || super::import::unpinned() != unpinned.load(Relaxed)
 }
 
-/// [`fold_idle`], for a claim short of the headroom: the gated import of guest pages (a no-copy
-/// buffer's or heap's, `super::import`'s `import_view`) folds the views no import holds before
-/// the runtime copies it for want of mappings, as a copy costs each command buffer a compare of
-/// its bytes, and a fold only a remap of the pages it folds.
+/// [`fold_idle`], for a claim short of the headroom: an import's unfold of guest pages
+/// ([`unfold`]) folds the views no import holds before it leaves its pages mapped through
+/// dma-bufs for want of mappings, as a fold costs only a remap of the pages it folds.
 fn fold_short() {
     use std::sync::atomic::Ordering::Relaxed;
     let unpinned = super::import::unpinned();
@@ -532,6 +499,7 @@ pub(super) fn file(
 /// A fresh range of `len` bytes, rounded up to whole pages, of zeros, that a view can be made of:
 /// a shared mapping of a file of its own, recorded in the backing table. Freed by `deallocate`,
 /// as any other range. The tests' stand-in for guest memory is such a range.
+#[cfg_attr(not(test), allow(dead_code))]
 pub(crate) fn allocate_aliasable(len: u64) -> Result<HostAddr, KernReturn> {
     let Some((_, length)) = pages(HostAddr::NULL, len) else {
         return Err(NO_SPACE);
@@ -555,30 +523,43 @@ pub(crate) fn allocate_aliasable(len: u64) -> Result<HostAddr, KernReturn> {
     })
 }
 
-/// Memory of the library's own that a view can be made of and that only its holder frees: a
-/// shared mapping of a new file, read and write, registered in the backing table
-/// ([`files::Registration`]), so that `deallocate` refuses it: a graphics device's region
-/// ([`RegionMemory`]).
+/// A graphics device's region (BAR 2, `reims-vgpu-graphics`'s `Region`) in memory of the
+/// library's own: a shared mapping, read and write, of a memfd of its own ([`memfd`], sealed
+/// against growing and shrinking), registered in the backing table ([`files::Registration`]) so
+/// that an import of its pages finds their file, and unmapped only as it drops.
+///
+/// A device that takes no pointer to file pages imports dma-bufs of them instead (the rt
+/// platform's `buffer` module, "Dma-bufs of the pages"), as RADV refuses every page with a file
+/// behind it. RADV imports host memory by pointer as an amdgpu userptr, whose pages amdgpu walks
+/// (`hmm_range_fault`) in each submission of the device's while the import lives, where a dma-buf
+/// import costs a submission the same at any size (**measured** 2026-11-07, Radeon 780M, RADV of
+/// Mesa 26.2.6, Linux 7.3.1, raw Vulkan, the median of 300 empty submissions: 6.9 us with none
+/// held; 256 MiB of pointer imports in 4 pieces 90.7 us, in 128 pieces 171 us; 256 MiB of
+/// dma-buf imports in 4 pieces 12.2 us, in 128 pieces 66.8 us). The region's blocks are the
+/// guest's Shared buffers, upload chunks, heaps and the displays' scanouts, each imported as its
+/// buffer or heap is made. A device that takes the pointer imports it by pointer, as it did the
+/// private anonymous memory the region is where the platform gives none.
+///
+/// As private anonymous memory is, the file is zeros, and a page of it takes host memory only when
+/// something first touches it. A registration, not a run: no fold of the views remaps it, and the
+/// views' budget does not count its one mapping, which the budget's reserve covers, as it covers
+/// the leases of the guest's RAM.
 #[derive(Debug)]
-pub(crate) struct OwnMemory {
+pub struct RegionMemory {
     first: u64,
     length: u64,
     registration: Option<files::Registration>,
 }
 
-impl OwnMemory {
-    /// `len` bytes, rounded up to whole pages, of zeros; `None` for none, or where the host
-    /// gives no file, no address space or no mapping within the views' budget, as when memory runs
-    /// out.
-    pub(crate) fn new(len: u64) -> Option<OwnMemory> {
+impl RegionMemory {
+    /// `len` bytes of zeros, rounded up to whole pages; `None` for none, or where the kernel gives
+    /// no file ([`memfd`], counted as the host's memory running out) or no mapping of it.
+    pub fn new(len: u64) -> Option<RegionMemory> {
         let (_, length) = pages(HostAddr::NULL, len)?;
         if length == 0 {
             return None;
         }
         let (first, backing) = reclaiming(|| {
-            if !budget::admit(1, "memory of the library's own") {
-                return None;
-            }
             let backing = Backing {
                 file: memfd(length).ok()?,
                 offset: 0,
@@ -586,59 +567,28 @@ impl OwnMemory {
             let first = file(None, length, &backing, VmProt::READ | VmProt::WRITE).ok()?;
             Some((first, backing))
         })?;
-        budget::own_hold(1, true);
-        Some(OwnMemory {
+        Some(RegionMemory {
             first,
             length,
             registration: Some(files::Registration::new(first, length, backing)),
         })
     }
 
-    /// The first byte.
-    pub(crate) fn first(&self) -> u64 {
-        self.first
-    }
-}
-
-impl Drop for OwnMemory {
-    /// Drops the registration, then the mapping, through the platform's VM: pages a device's
-    /// import still holds stay mapped until the runtime has freed it, as Vulkan requires of
-    /// imported host memory (`VK_EXT_external_memory_host`), and go as the import's hold does
-    /// ([`crate::remap::UnmapHold`]). A region's last reference may go in a no-copy buffer's
-    /// deallocator (the scanout's, `reims-vgpu`'s `graphics::sink`), which the runtime runs at the
-    /// buffer's release, before it frees the buffer's import of the region's pages.
-    fn drop(&mut self) {
-        drop(self.registration.take());
-        let at = HostAddr::from_addr(self.first.to_usize());
-        let _ = crate::remap::VulkanVm::new().deallocate(at, self.length);
-        budget::own_hold(1, false);
-    }
-}
-
-/// A graphics device's region (BAR 2) in memory of the library's own ([`OwnMemory`]): a shared
-/// mapping of a memfd, so a device that refuses the region's pointer imports dma-bufs of its pages
-/// instead (`super::import`'s dma-buf source), as RADV refuses every page with a file behind it.
-///
-/// RADV imports host memory by pointer as an amdgpu userptr, and amdgpu walks every page of every
-/// userptr import a device holds in each of its submissions, where a dma-buf import costs a
-/// submission the same at any size (**measured** 2026-11-07, Radeon 780M, RADV of Mesa 26.2.6,
-/// Linux 7.3.1, raw Vulkan, the median of 300 empty submissions: 6.9 us with none held; 256 MiB of
-/// pointer imports in 4 pieces 90.7 us, in 128 pieces 171 us; 256 MiB of dma-buf imports in 4
-/// pieces 12.2 us, in 128 pieces 66.8 us). The region's blocks are the guest's Shared buffers,
-/// upload chunks and heaps, each imported as its buffer or heap is made.
-#[derive(Debug)]
-pub struct RegionMemory(OwnMemory);
-
-impl RegionMemory {
-    /// `len` bytes of zeros, rounded up to whole pages; `None` where the host gives no file, no
-    /// address space or no mapping within the views' budget.
-    pub fn new(len: u64) -> Option<RegionMemory> {
-        OwnMemory::new(len).map(RegionMemory)
-    }
-
     /// Its first byte.
     pub fn base(&self) -> *mut u8 {
-        ptr(self.0.first()).cast()
+        ptr(self.first).cast()
+    }
+}
+
+impl Drop for RegionMemory {
+    /// Drops the registration, then the mapping, which `LinuxVm::deallocate` refuses as it does
+    /// every registered byte. It goes with the region's last reference, after every import of its
+    /// pages: a no-copy buffer's deallocator, which holds the region (the scanout's,
+    /// `reims-vgpu`'s `graphics::sink`), runs once the runtime has freed the buffer's import.
+    fn drop(&mut self) {
+        drop(self.registration.take());
+        // SAFETY: the mapping `new` made, which nothing reaches after this.
+        unsafe { libc::munmap(ptr(self.first), self.length.to_usize()) };
     }
 }
 
@@ -719,10 +669,10 @@ fn no_file(call: &'static str, length: u64, error: std::io::Error) -> std::io::E
 /// or a fresh range its caller frees after the failure (core's range mappings, a surface's
 /// view), so the protection of those zeros never shows. No import of the runtime's
 /// lies over them, as the runtime imports no page without read access and nothing imports a
-/// fresh range before its remaps succeed, so putting zeros there is reported to no one
-/// ([`crate::remap`]); the table's files are mapped back as they were, the same pages. A
-/// put-back the kernel refuses too (`vm.max_map_count`) leaves the range forgotten by the table,
-/// logged.
+/// fresh range before its remaps succeed, so putting zeros there is reported to no one, as
+/// nothing tracks the pages under an address; the table's files are mapped back as they were,
+/// the same pages. A put-back the kernel refuses too (`vm.max_map_count`) leaves the range
+/// forgotten by the table, logged.
 fn put_back(at: u64, length: u64) {
     let page = page_size();
     let has_file = |first: u64| files::pieces(first, page).is_some();
@@ -779,17 +729,17 @@ pub(super) fn mappings_added(pieces: &[files::Piece]) -> u64 {
 
 /// Maps `pieces`, which follow on from `target`, each from its file, or, where they are more than
 /// one, through dma-bufs of their pages where the host makes them: where no device of the process
-/// needs imported pages mapped from their files, and where one does, once the pieces from their
-/// files would come within the headroom of the views' budget ([`budget::claim`]; module docs,
-/// "Views through dma-bufs" and "Imports of views"). Records them: all or nothing, the pieces
-/// mapped before a refusal put back.
+/// needs imported pages mapped from their files, nor imports no several dma-bufs while more than
+/// one holds them ([`past_one_dma_buf`]); and otherwise there once the pieces from their files
+/// would come within the headroom of the views' budget ([`budget::claim`]; module docs, "Views
+/// through dma-bufs" and "Imports of views"). Records them: all or nothing, the pieces mapped
+/// before a refusal put back.
 fn map_view(target: u64, pieces: Vec<files::Piece>) -> Result<(), KernReturn> {
     trace_view(target, &pieces);
     let adding = mappings_added(&pieces);
+    let need_files = super::import::imports_need_files() || past_one_dma_buf(&pieces);
     // Held until the pieces are recorded, which counts them.
-    let claim = super::import::imports_need_files()
-        .then(|| budget::claim(adding))
-        .flatten();
+    let claim = need_files.then(|| budget::claim(adding)).flatten();
     if pieces.len() > 1 && claim.is_none() {
         match super::dma_buf::of_view(&pieces) {
             Ok(bufs) => return map_through(target, pieces, bufs),
@@ -886,6 +836,17 @@ fn no_dma_bufs(refusal: &super::dma_buf::Refusal) {
     }
 }
 
+/// Whether `pieces`, a view's, are more than one dma-buf holds ([`super::dma_buf::fits_view`]), on
+/// a device of the process that imports no several dma-bufs behind one buffer
+/// (`super::import`'s `several_dma_bufs_refused`, rt's answer as its device is made): the view's
+/// import would map them from their files ([`unfold`]) whatever they are mapped through first, so
+/// they are mapped from their files at once (module docs, "Imports of views").
+fn past_one_dma_buf(pieces: &[files::Piece]) -> bool {
+    pieces.len() > 1
+        && super::import::several_dma_bufs_refused()
+        && super::dma_buf::fits_view(pieces).is_err()
+}
+
 /// Maps `bufs`, dma-bufs of the pages `pieces` show from `target` ([`super::dma_buf::of_view`]),
 /// one after another, each a mapping of its own, and records the pieces as mapped through them:
 /// all or nothing, those mapped before a refusal put back. The descriptors go once mapped, the
@@ -945,11 +906,9 @@ fn through(
         bufs.truncate(done);
         refusal = Some(kr);
     }
-    // Each piece where it lies in the dma-bufs, cut where one ends.
+    // Each piece where it lies in the dma-bufs, cut where one ends; the descriptors go here.
     let mut through = Vec::with_capacity(pieces.len());
-    let mut bufs = bufs
-        .iter()
-        .map(|b| (b.at, b.at + b.length, Through::new_buf()));
+    let mut bufs = (bufs.into_iter()).map(|b| (b.at, b.at + b.length, Through::new_buf()));
     let mut buf = bufs.next();
     for piece in pieces {
         let mut piece = piece;
@@ -1255,9 +1214,9 @@ impl HostVm for LinuxVm {
     }
 
     /// `munmap` of the range's pages, which show no file from then on; none for no bytes (module
-    /// docs). A range of memory the library registered and does not own (the guest's RAM) is
-    /// refused, unmapped by nothing. It goes a piece at a time ([`DEALLOCATE_PIECE`]), each
-    /// forgotten and then unmapped.
+    /// docs). A range of registered memory, which only its holder unmaps (the guest's RAM, a
+    /// graphics device's region, [`RegionMemory`]), is refused, unmapped by nothing. It goes a
+    /// piece at a time ([`DEALLOCATE_PIECE`]), each forgotten and then unmapped.
     fn deallocate(&self, addr: HostAddr, len: u64) -> KernReturn {
         if len == 0 {
             return KernReturn::SUCCESS;
@@ -1288,11 +1247,12 @@ impl HostVm for LinuxVm {
         KernReturn::SUCCESS
     }
 
-    /// The budget's headroom ([`budget::HEADROOM`]): what the budget keeps short of itself for
-    /// what has no way but mappings of its own. A view kept only to be taken again has another,
-    /// being made again, so the views no object holds take no more of the room below the budget
-    /// than that.
-    fn idle_view_mappings(&self) -> Option<u64> {
+    /// The budget's headroom ([`budget::HEADROOM`]), what the budget keeps short of itself for
+    /// what has no way but mappings of its own, kept again below the room ([`budget::room`]): a
+    /// view kept only to be taken again has another way, being made again, so the views no
+    /// object holds take of the room only what leaves that much of it, whatever number of
+    /// mappings that is.
+    fn idle_views_leave(&self) -> Option<u64> {
         Some(budget::HEADROOM)
     }
 
@@ -1308,40 +1268,6 @@ impl HostVm for LinuxVm {
     fn view_mappings(&self, at: HostAddr, len: u64) -> Option<u64> {
         let first = at.addr().to_u64();
         Some(files::mappings_between(first, first.saturating_add(len)))
-    }
-
-    /// udmabuf's limits as the host has them, a group's bytes at most 64 MiB
-    /// ([`super::dma_buf::group_limits`]), where the process's devices import views through their
-    /// dma-buf sources ([`super::import::groups_views`]).
-    fn view_groups(&self) -> Option<GroupLimits> {
-        super::import::groups_views().then(|| {
-            let limits = super::dma_buf::group_limits();
-            GroupLimits {
-                runs: limits.pieces,
-                bytes: limits.bytes,
-            }
-        })
-    }
-
-    /// Group dma-bufs of the views' pages ([`super::dma_buf::group_views`]), where
-    /// [`Self::view_groups`] answers limits; none otherwise.
-    fn group_views(&self, views: &[(HostAddr, u64)]) -> ViewGroups {
-        if !super::import::groups_views() {
-            return ViewGroups {
-                making: None,
-                members: views.iter().map(|_| None).collect(),
-            };
-        }
-        let views: Vec<(u64, u64)> = (views.iter())
-            .map(|&(at, length)| (at.addr().to_u64(), length))
-            .collect();
-        let (files, members) = super::dma_buf::group_views(&views);
-        ViewGroups {
-            making: (!files.is_empty()).then(|| -> GroupHold { Box::new(files) }),
-            members: (members.into_iter())
-                .map(|m| m.map(|m| -> GroupHold { Box::new(m) }))
-                .collect(),
-        }
     }
 }
 
@@ -1399,26 +1325,6 @@ pub(crate) mod tests {
             }
         }
         false
-    }
-
-    /// Memory of the library's own whose pages a device's import holds stays mapped past its
-    /// drop, until the import's hold goes, as a region's whose last reference goes in a no-copy
-    /// buffer's deallocator, before the runtime frees the buffer's import
-    #[test]
-    fn own_memory_an_import_holds_is_unmapped_once_its_hold_goes() {
-        let memory = OwnMemory::new(2 * page()).unwrap();
-        let at = HostAddr::from_addr(memory.first().to_usize());
-        let held = at.wrapping_add(page());
-        let hold = crate::remap::UnmapHold::new(
-            std::ptr::NonNull::new(held.as_ptr::<u8>()).unwrap(),
-            page(),
-        );
-        write(held, 0, 0x5a);
-        drop(memory);
-        assert!(crate::remap::unmap_waits(at, 2 * page()), "the unmap waits");
-        assert_eq!(read(held, 0), 0x5a, "the held page stays mapped");
-        drop(hold);
-        assert!(!crate::remap::unmap_waits(at, 2 * page()), "unmapped");
     }
 
     /// Whether the page at `at` is mapped at all (`mincore` refuses an unmapped one).
@@ -1697,9 +1603,9 @@ pub(crate) mod tests {
         assert_eq!(crate::answer::out_of_host_memory_count(), before + 1);
     }
 
-    /// Where the kernel gives no file, a range a view can be made of answers `KERN_NO_SPACE` and
-    /// the library's own memory none, as Mach's calls do when memory runs out, counted; in strict
-    /// mode the process ends at the call that made no file
+    /// Where the kernel gives no file, a range a view can be made of answers `KERN_NO_SPACE`, as
+    /// Mach's calls do when memory runs out, counted; in strict mode the process ends at the call
+    /// that made no file
     #[test]
     fn no_file_answers_as_memory_runs_out() {
         use crate::core::testkit::capture::catch_death;
@@ -1711,31 +1617,12 @@ pub(crate) mod tests {
             Err((DeathKind::Abort, "memfd_create"))
         );
         let before = crate::answer::out_of_host_memory_count();
-        let (range, own) = crate::answer::relaxed(|| (allocate_aliasable(p), OwnMemory::new(p)));
+        let range = crate::answer::relaxed(|| allocate_aliasable(p));
         TEST_NO_FILE.with(|t| t.set(false));
         assert_eq!(range, Err(NO_SPACE));
-        assert!(own.is_none());
-        assert_eq!(crate::answer::out_of_host_memory_count(), before + 2);
+        assert_eq!(crate::answer::out_of_host_memory_count(), before + 1);
         let at = allocate_aliasable(p).unwrap();
         assert!(vm().deallocate(at, p).is_success());
-    }
-
-    /// A graphics region's memory is zeros of one file of its own, mapped read and write, so a
-    /// device that refuses its pointer imports a dma-buf of its pages (`super::import`); none is
-    /// made of 0 bytes
-    #[test]
-    fn a_region_s_memory_is_one_file_s_pages() {
-        let len = 4 * page();
-        let memory = RegionMemory::new(len).unwrap();
-        let at = HostAddr::from_addr(memory.base().addr());
-        assert_eq!(at.addr().to_u64() % page(), 0);
-        assert_eq!((read(at, 0), read(at, len - 1)), (0, 0));
-        write(at, 5, 0x5a);
-        assert_eq!(read(at, 5), 0x5a);
-        let first = at.addr().to_u64();
-        assert_eq!(files::pieces(first, len).map(|p| p.len()), Some(1));
-        assert_eq!(files::writable(first, len), Some(true));
-        assert!(RegionMemory::new(0).is_none());
     }
 
     /// The host page is 4 KiB on x86-64 Linux, its shift 12
@@ -2069,5 +1956,89 @@ pub(crate) mod tests {
         assert!(!at_the_limit("65527", "65530"));
         assert!(!at_the_limit("?", "65530"));
         assert!(!at_the_limit("65530", "?"));
+    }
+
+    /// The permissions `/proc/self/maps` lists for the mapping that holds `at`, as `rw-s`.
+    fn perms_at(at: u64) -> Option<String> {
+        let maps = std::fs::read_to_string("/proc/self/maps").unwrap();
+        maps.lines().find_map(|line| {
+            let mut fields = line.split_whitespace();
+            let (low, high) = fields.next()?.split_once('-')?;
+            let low = u64::from_str_radix(low, 16).ok()?;
+            let high = u64::from_str_radix(high, 16).ok()?;
+            (low..high)
+                .contains(&at)
+                .then(|| fields.next().unwrap_or("").to_owned())
+        })
+    }
+
+    /// A graphics device's region's memory is one shared mapping, read and write, of a memfd of
+    /// its own sealed against growing and shrinking, from the file's first byte: zeros, which a
+    /// write through the mapping changes in the file, registered in the table while it lives, so
+    /// that its pages resolve to the file, refused by `deallocate`, and forgotten and unmapped as it
+    /// drops; none for no bytes
+    #[test]
+    fn a_region_s_memory_is_a_sealed_memfd_mapped_shared() {
+        let len = 16 * page();
+        let memory = RegionMemory::new(len - 100).expect("a region's memory");
+        let first = memory.base().addr().to_u64();
+        assert!(first.is_multiple_of(page()));
+        let at = HostAddr::from_addr(first.to_usize());
+        assert!((0..len).all(|off| read(at, off) == 0));
+        assert_eq!(perms_at(first).as_deref(), Some("rw-s"));
+        assert_eq!(perms_at(first + len - 1).as_deref(), Some("rw-s"));
+
+        let pieces = files::pieces(first, len).expect("the region's pages registered");
+        assert_eq!(pieces.len(), 1);
+        let piece = &pieces[0];
+        assert_eq!((piece.at, piece.length, piece.backing.offset), (0, len, 0));
+        assert_eq!(files::writable(first, len), Some(true));
+        let fd = piece.backing.file.as_raw_fd();
+        // SAFETY: a query of an open descriptor.
+        let seals = unsafe { libc::fcntl(fd, libc::F_GET_SEALS) };
+        let sealed = libc::F_SEAL_GROW | libc::F_SEAL_SHRINK;
+        assert_eq!(seals & sealed, sealed, "seals {seals:#x}");
+        // SAFETY: an empty stat buffer for the kernel to fill.
+        let mut stat: libc::stat = unsafe { std::mem::zeroed() };
+        // SAFETY: an open descriptor and a stat buffer to fill.
+        assert_eq!(unsafe { libc::fstat(fd, &mut stat) }, 0);
+        assert_eq!(stat.st_size, libc::off_t::try_from(len).unwrap());
+
+        write(at, 3 * page() + 5, 0xa5);
+        let mut byte = 0u8;
+        let offset = libc::off_t::try_from(3 * page() + 5).unwrap();
+        // SAFETY: a one-byte read of an open descriptor into a byte of the test's.
+        let n = unsafe { libc::pread(fd, (&raw mut byte).cast(), 1, offset) };
+        assert_eq!((n, byte), (1, 0xa5), "the write is the file's");
+
+        assert_eq!(vm().deallocate(at, page()), INVALID_ARGUMENT);
+        assert_eq!(read(at, 3 * page() + 5), 0xa5, "still mapped");
+        drop(memory);
+        assert!(files::pieces(first, len).is_none());
+        assert!(!mapped(at), "unmapped");
+        assert!(RegionMemory::new(0).is_none());
+    }
+
+    /// A graphics device's region's memory, 1 GiB as the device's is, takes host memory only for
+    /// the pages that are touched: its file holds a few pages after four of them are written
+    #[test]
+    fn a_region_s_memory_takes_only_the_pages_that_are_touched() {
+        const LEN: u64 = 1 << 30;
+        let memory = RegionMemory::new(LEN).expect("a region's memory");
+        let first = memory.base().addr().to_u64();
+        let at = HostAddr::from_addr(first.to_usize());
+        for i in 0..4 {
+            write(at, i * (LEN / 4) + 7, 0x5a);
+        }
+        let pieces = files::pieces(first, LEN).expect("the region's pages registered");
+        let fd = pieces[0].backing.file.as_raw_fd();
+        // SAFETY: an empty stat buffer for the kernel to fill.
+        let mut stat: libc::stat = unsafe { std::mem::zeroed() };
+        // SAFETY: an open descriptor and a stat buffer to fill.
+        assert_eq!(unsafe { libc::fstat(fd, &mut stat) }, 0);
+        let held = u64::try_from(stat.st_blocks).unwrap() * 512;
+        assert!(held >= 4 * page(), "{held:#x} bytes held");
+        assert!(held < LEN / 4, "{held:#x} bytes held of {LEN:#x}");
+        assert!((0..4).all(|i| read(at, i * (LEN / 4) + 7) == 0x5a));
     }
 }

@@ -1,16 +1,18 @@
 // The native test of RgfxSurfaceBlocks.hpp: a plane's block is found by its pages and its mode
 // alone, each client holds it once however often it asks, the hold ends with the client's last
 // let-go, the block with its last holder's, and only a holder's span is named. A dormant block is
-// held again only by its own device cache, live, and the dormant blocks past their caps go
-// oldest first. A deferred block is found by its surface alone, never by pages, counts against
-// the device's budget while it lives and against half of it while dormant, and keeps room for
-// one run a page of its whole allocation, every plane's. A cached block in place is found by its
-// surface too, laid out as the ask, by an ask that maps the surface where it asks, and by no
-// other; a surface's memory is its block's runs only page for page. Pages a SURFACE_PAGES named
-// and the host never answered for stay wired. A client's new hold makes its other asks wait until
-// its share is posted. A let-go's unshare, posted out of the lock, holds back every ask of the
-// block and the block's release until it is posted, so the device never ends a hold the kext
-// gave after it. Each reason a copy block is refused has its own name, logged once.
+// held again only by its own device cache, live, and the dormant blocks past their caps go oldest
+// first, and each once it has slept the age, timed from its sleep, a pending one not until it is no
+// longer pending. A deferred block is found by its surface alone, never by pages, counts against
+// the device's budget while it lives and while dormant against the smaller of half of it and the
+// dormant bytes' cap, an eighth of the guest's memory, and keeps room for one run a page of its
+// whole allocation, every plane's. A cached block in place is found by its surface too, laid out as
+// the ask, by an ask that maps the surface where it asks, and by no other; a surface's memory is
+// its block's runs only page for page. Pages a SURFACE_PAGES named and the host never answered for
+// stay wired. A client's new hold makes its other asks wait until its share is posted. A let-go's
+// unshare, posted out of the lock, holds back every ask of the block and the block's release until
+// it is posted, so the device never ends a hold the kext gave after it. Each reason a copy block is
+// refused has its own name, logged once.
 #include "RgfxSurfaceBlocks.hpp"
 
 #include <cstdio>
@@ -66,9 +68,9 @@ void dormancy()
 	check(rgfxSurfaceOldestDormant(t) == -1, "no dormant block yet");
 
 	// The last let-go keeps each dormant, in order, counted with its pages' bytes.
-	rgfxSurfaceSleep(t, e);
-	rgfxSurfaceSleep(t, f);
-	rgfxSurfaceSleep(t, e);
+	rgfxSurfaceSleep(t, e, 1);
+	rgfxSurfaceSleep(t, f, 1);
+	rgfxSurfaceSleep(t, e, 1);
 	check(t.dormantCount == 2 && t.dormantBytes == 0xc000, "two dormant, counted once each");
 	check(rgfxSurfaceOldestDormant(t) == 0, "the first slept is the oldest");
 	bool differs = false;
@@ -86,7 +88,7 @@ void dormancy()
 	check(!rgfxSurfaceRevives(e, &cacheA, true), "nor one of a block held");
 	check(t.dormantCount == 1 && t.dormantBytes == 0x8000 && rgfxSurfaceOldestDormant(t) == 1,
 	      "held again: the other is the oldest");
-	rgfxSurfaceSleep(t, e);
+	rgfxSurfaceSleep(t, e, 1);
 	check(rgfxSurfaceOldestDormant(t) == 1 && e.dormantSeq > f.dormantSeq,
 	      "dormant again, it is the newest");
 
@@ -113,7 +115,8 @@ void dormancy()
 	RgfxSurfaceTable m = {many, kRgfxDormantMaxBlocks + 2};
 	RgfxDormantCause why = kRgfxDormantCauses;
 	for (uint32_t i = 0; i < 3; i++)
-		rgfxSurfaceSleep(m, cachedEntry(m, i, &manyRuns[i], 0x100000 * (i + 1), 0x1000, &cacheA));
+		rgfxSurfaceSleep(m, cachedEntry(m, i, &manyRuns[i], 0x100000 * (i + 1), 0x1000, &cacheA),
+		                 1);
 	check(rgfxSurfaceOverCaps(m, 0x3000, &why) == -1, "within the caps");
 	check(rgfxSurfaceOverCaps(m, 0x2fff, &why) == 0 && why == kRgfxDormantBytes,
 	      "past the bytes: the oldest");
@@ -121,7 +124,8 @@ void dormancy()
 	check(rgfxSurfaceOverCaps(m, 0x1fff, &why) == 1 && why == kRgfxDormantBytes,
 	      "then the next oldest");
 	for (uint32_t i = 3; i < kRgfxDormantMaxBlocks + 2; i++)
-		rgfxSurfaceSleep(m, cachedEntry(m, i, &manyRuns[i], 0x100000 * (i + 1), 0x1000, &cacheA));
+		rgfxSurfaceSleep(m, cachedEntry(m, i, &manyRuns[i], 0x100000 * (i + 1), 0x1000, &cacheA),
+		                 1);
 	check(m.dormantCount == kRgfxDormantMaxBlocks + 1, "one past the count");
 	check(rgfxSurfaceOverCaps(m, ~0ull, &why) == 1 && why == kRgfxDormantCount,
 	      "past the count: the oldest");
@@ -196,7 +200,7 @@ void deferred()
 
 	// Dormant: counted against the deferred cap, not the wired pages' bytes.
 	d.pending = false;
-	rgfxSurfaceSleep(t, d);
+	rgfxSurfaceSleep(t, d, 1);
 	check(t.dormantCount == 1 && t.dormantBytes == 0 && t.dormantDeferredBytes == kTwoPlanes,
 	      "a dormant deferred block's bytes are not wired");
 	RgfxDormantCause why = kRgfxDormantCauses;
@@ -206,7 +210,7 @@ void deferred()
 	// An older dormant block not deferred, and a newer deferred one: past the deferred cap the
 	// oldest deferred goes, never the other.
 	RgfxSurfaceEntry &old = cachedEntry(t, 1, &runs[0], 0x10000, 0x4000, &cacheA);
-	rgfxSurfaceSleep(t, old);
+	rgfxSurfaceSleep(t, old, 1);
 	old.dormantSeq = 0;
 	RgfxSurfaceEntry &e = entries[2];
 	e = d;
@@ -215,7 +219,7 @@ void deferred()
 	e.surface = &surfaceB;
 	e.deferred = e.dormant = false;
 	rgfxSurfaceDefer(t, e);
-	rgfxSurfaceSleep(t, e);
+	rgfxSurfaceSleep(t, e, 1);
 	check(t.deferredBytes == kTwoPlanes + kBgra4k &&
 	          t.dormantDeferredBytes == kTwoPlanes + kBgra4k && t.dormantBytes == 0x4000,
 	      "each counted where it belongs");
@@ -266,8 +270,95 @@ void deferred()
 	check(t.deferredBytes == kBgra4k, "and its let-go counts nothing twice");
 }
 
+// The dormant deferred blocks' cap is the smaller of half the device's budget for deferred
+// blocks' caches and the dormant bytes' cap, an eighth of the guest's memory, and past it the
+// oldest dormant deferred block goes, though half the budget holds them all.
+void dormantDeferredCap()
+{
+	// A host GPU's budget of 10 GiB, half of it 5 GiB, and an 8 GiB guest's cap of 1 GiB.
+	constexpr uint64_t kBudget = 10ull << 30, kGuestCap = (8ull << 30) / 8;
+	check(rgfxSurfaceDormantDeferredCap(kBudget, kGuestCap) == kGuestCap,
+	      "the guest's cap, where it is the smaller");
+	check(rgfxSurfaceDormantDeferredCap(kBudget, kBudget) == kBudget / 2,
+	      "half the budget, where it is the smaller");
+	check(rgfxSurfaceDormantDeferredCap(0, kGuestCap) == 0, "a budget of 0 keeps none");
+
+	// Three dormant deferred blocks of 400 MiB, 1200 MiB in all: within half the budget, past
+	// the guest's cap.
+	RgfxSurfaceEntry entries[3] = {};
+	RgfxSurfaceTable t = {entries, 3};
+	char surfaces[3] = {};
+	constexpr uint64_t kLength = 400ull << 20;
+	for (uint32_t i = 0; i < 3; i++) {
+		RgfxSurfaceEntry &e = entries[i];
+		e.used = e.inPlace = e.cached = true;
+		e.offset = 0x200000 * (i + 1);
+		e.size = 0x1000;
+		e.length = kLength;
+		e.surface = &surfaces[i];
+		rgfxSurfaceDefer(t, e);
+		rgfxSurfaceSleep(t, e, 1);
+	}
+	check(t.dormantDeferredBytes == 3 * kLength && t.dormantBytes == 0,
+	      "three dormant deferred blocks");
+	RgfxDormantCause why = kRgfxDormantCauses;
+	check(rgfxSurfaceOverDeferredCap(t, kBudget / 2, &why) == -1, "within half the budget");
+	const uint64_t cap = rgfxSurfaceDormantDeferredCap(kBudget, kGuestCap);
+	check(rgfxSurfaceOverDeferredCap(t, cap, &why) == 0 && why == kRgfxDormantDeferredBytes,
+	      "past the guest's cap, the oldest goes");
+	rgfxSurfaceClear(t, entries[0]);
+	check(rgfxSurfaceOverDeferredCap(t, cap, &why) == -1 && t.dormantDeferredBytes == 2 * kLength,
+	      "then the cap holds the other two");
+}
+
 // A SURFACE_PAGES naming a block's pages: named, refused, or never answered, where the host may
 // yet take them and they stay wired.
+// A dormant block ages from its sleep: it goes once it has slept the age, and the next to age is
+// the earliest of those not yet aged and not pending; a block held again ages from its next sleep.
+void aging()
+{
+	RgfxSurfaceEntry entries[3] = {};
+	RgfxSurfaceTable t = {entries, 3};
+	RgfxPageRun runs[3];
+	const uint64_t age = 1000;
+	RgfxSurfaceEntry &e = cachedEntry(t, 0, &runs[0], 0x10000, 0x4000, &cacheA);
+	RgfxSurfaceEntry &f = cachedEntry(t, 1, &runs[1], 0x20000, 0x8000, &cacheB);
+	RgfxSurfaceEntry &g = cachedEntry(t, 2, &runs[2], 0x30000, 0x1000, &cacheB);
+	uint64_t at = 0;
+	check(!rgfxSurfaceNextAge(t, 0, age, &at), "nothing dormant, nothing ages");
+	check(!rgfxSurfaceAged(e, 5000, age), "a held block never ages");
+	rgfxSurfaceSleep(t, e, 100);
+	rgfxSurfaceSleep(t, f, 300);
+	check(e.sleptAt == 100 && f.sleptAt == 300, "each timed from its sleep");
+	check(!rgfxSurfaceAged(e, 1099, age) && rgfxSurfaceAged(e, 1100, age),
+	      "a block goes once it has slept the age");
+	check(rgfxSurfaceNextAge(t, 1050, age, &at) && at == 1100, "the first to age is the oldest");
+	check(rgfxSurfaceNextAge(t, 1100, age, &at) && at == 1300,
+	      "past it, the next not yet aged: an aged one waits on no timer");
+	check(!rgfxSurfaceNextAge(t, 1300, age, &at), "both aged: none is next");
+	// One pending (its last holder's BLOCK_UNSHARE not yet posted) neither ages nor is next.
+	rgfxSurfaceSleep(t, g, 200);
+	g.pending = true;
+	check(!rgfxSurfaceAged(g, 5000, age), "a pending block does not age");
+	check(rgfxSurfaceNextAge(t, 1050, age, &at) && at == 1100, "nor is it next");
+	g.pending = false;
+	check(rgfxSurfaceNextAge(t, 1150, age, &at) && at == 1200, "it is once posted");
+	// Held again, and asleep again later: timed from the new sleep.
+	rgfxSurfaceWake(t, e);
+	check(e.sleptAt == 0 && !rgfxSurfaceAged(e, 5000, age), "held again, it does not age");
+	rgfxSurfaceSleep(t, e, 2000);
+	check(!rgfxSurfaceAged(e, 2999, age) && rgfxSurfaceAged(e, 3000, age),
+	      "asleep again, it ages from its new sleep");
+	// Before the clock reaches the age, nothing has slept that long, a sleep at 0 included.
+	rgfxSurfaceClear(t, f);
+	check(t.dormantCount == 2, "a let-go entry is dormant no more");
+	RgfxSurfaceEntry &h = cachedEntry(t, 1, &runs[1], 0x20000, 0x8000, &cacheB);
+	rgfxSurfaceSleep(t, h, 0);
+	check(!rgfxSurfaceAged(h, 999, age) && rgfxSurfaceAged(h, 1000, age),
+	      "a sleep at the clock's 0 ages at the age");
+	check(kRgfxDormantAged < kRgfxDormantCauses, "the age is a cause of its own");
+}
+
 void naming()
 {
 	check(rgfxPagesNaming(true, true) == kRgfxPagesNamed && rgfxPagesNamingWired(kRgfxPagesNamed),
@@ -490,7 +581,7 @@ void cachedBySurface()
 	check(rgfxSurfaceFindCached(t, &surfaceA, kLength, e.size, true) == 0,
 	      "pending too: the ask waits for it");
 	e.pending = false;
-	rgfxSurfaceSleep(t, e);
+	rgfxSurfaceSleep(t, e, 1);
 	check(rgfxSurfaceFindCached(t, &surfaceA, kLength, e.size, true) == 0, "and dormant");
 	check(rgfxSurfaceFindCached(t, &surfaceB, kLength, e.size, true) == -1 &&
 	          rgfxSurfaceFindCached(t, nullptr, kLength, e.size, true) == -1,
@@ -541,7 +632,7 @@ void askNotMapping()
 	e.surfaceStart = true;
 	check(rgfxSurfaceFindCached(t, &surface, kLength, e.size, false) == -1,
 	      "a cached one: an ask not mapping the surface where it asks finds it not");
-	rgfxSurfaceSleep(t, e);
+	rgfxSurfaceSleep(t, e, 1);
 	check(rgfxSurfaceFindCached(t, &surface, kLength, e.size, false) == -1,
 	      "nor dormant: no revive by a surface the ask does not show it maps");
 	check(rgfxSurfaceFindCached(t, &surface, kLength, e.size, true) == 0,
@@ -576,7 +667,9 @@ void runsWalk()
 int main()
 {
 	naming();
+	aging();
 	deferred();
+	dormantDeferredCap();
 	cachedBySurface();
 	askNotMapping();
 	runsWalk();
@@ -700,6 +793,105 @@ int main()
 	check(rgfxSurfaceHold(full, &clients[kRgfxSurfaceHolders], 99, nullptr) ==
 	          kRgfxSurfaceHoldFull,
 	      "past the most holders");
+
+	// Where the kext grows a block's holds (RGFX_FEATURE_SURFACE_CACHE_EVERY), the holders past
+	// the entry's own lie in the caller's memory, kept as they grow again, and stay with the
+	// entry's slot once it is cleared.
+	{
+		RgfxSurfaceTable gt = {&full, 1};
+		full.used = true;
+		static_assert(sizeof(full.holds.first) / sizeof(full.holds.first[0]) ==
+		                  kRgfxSurfaceHolders,
+		              "the entry holds kRgfxSurfaceHolders itself");
+		static RgfxSurfaceHold more1[kRgfxSurfaceHolders], more2[2 * kRgfxSurfaceHolders];
+		static char extra[3 * kRgfxSurfaceHolders];
+		uint32_t oldCapacity = 99;
+		check(rgfxSurfaceGrowHolds(full, more1, kRgfxSurfaceHolders, &oldCapacity) == nullptr &&
+		          oldCapacity == 0 && full.holds.capacity() == 2 * kRgfxSurfaceHolders,
+		      "the first growth holds twice as many, with nothing to free");
+		check(rgfxSurfaceHold(full, &clients[kRgfxSurfaceHolders], 99, nullptr) ==
+		          kRgfxSurfaceHoldNew,
+		      "a holder past the entry's own");
+		for (uint32_t i = kRgfxSurfaceHolders + 1; i < 2 * kRgfxSurfaceHolders; i++)
+			check(rgfxSurfaceHold(full, &extra[i], i, nullptr) == kRgfxSurfaceHoldNew,
+			      "holders up to the grown room");
+		check(rgfxSurfaceHold(full, &extra[0], 1, nullptr) == kRgfxSurfaceHoldFull,
+		      "past the grown room: full again");
+		check(rgfxSurfaceGrowHolds(full, more1, kRgfxSurfaceHolders, &oldCapacity) == more1 &&
+		          oldCapacity == kRgfxSurfaceHolders,
+		      "no smaller growth: the offered array goes back");
+		check(rgfxSurfaceGrowHolds(full, more2, 2 * kRgfxSurfaceHolders, &oldCapacity) == more1 &&
+		          oldCapacity == kRgfxSurfaceHolders && full.holds.capacity() == 3 * kRgfxSurfaceHolders,
+		      "a second growth answers the old array to free");
+		check(full.holds[kRgfxSurfaceHolders].client == &clients[kRgfxSurfaceHolders] &&
+		          full.holds[kRgfxSurfaceHolders].context == 99,
+		      "the grown holders kept");
+		check(rgfxSurfaceHold(full, &extra[0], 1, nullptr) == kRgfxSurfaceHoldNew,
+		      "a holder in the new room");
+		check(rgfxSurfaceHold(full, &clients[kRgfxSurfaceHolders], 99, nullptr) ==
+		          kRgfxSurfaceHoldAgain,
+		      "a grown holder found again");
+		void *p = nullptr;
+		uint32_t ctx = 0;
+		check(rgfxSurfaceLetGo(full, &clients[0], true, &p, &ctx) == kRgfxSurfaceLetGoHold &&
+		          ctx == 0,
+		      "a let-go of one of the entry's own");
+		full.offset = 0x40000;
+		full.size = 0x2000;
+		check(rgfxSurfaceHeldBy(gt, &extra[0], 0x40000, 0x1000) &&
+		          !rgfxSurfaceHeldBy(gt, &extra[1], 0x40000, 0x1000),
+		      "held by a grown holder, and by no one else");
+		for (uint32_t n = full.holdCount; n > 1; n--)
+			check(rgfxSurfaceLetGo(full, full.holds[n - 1].client, true, &p, &ctx) ==
+			          kRgfxSurfaceLetGoHold,
+			      "holders let go, from the grown ones");
+		check(rgfxSurfaceLetGo(full, full.holds[0].client, true, &p, &ctx) ==
+		          kRgfxSurfaceLetGoLast,
+		      "the last holder");
+		rgfxSurfaceClear(gt, full);
+		check(!full.used && full.holdCount == 0 && full.holds.more == more2 &&
+		          full.holds.capacity() == 3 * kRgfxSurfaceHolders,
+		      "a cleared entry keeps its grown holds for its slot's next block");
+	}
+
+	// Where the kext grows the table, it grows in chunks that never move its entries, past
+	// as many as the region's block table holds.
+	{
+		static RgfxSurfaceEntry first[2];
+		static RgfxSurfaceEntry chunks[kRgfxSurfaceChunks][kRgfxSurfaceChunkEntries];
+		RgfxSurfaceTable gt = {first, 2};
+		first[0].used = first[1].used = true;
+		first[0].offset = 0x10000;
+		first[1].offset = 0x20000;
+		check(rgfxSurfaceFreeEntry(gt) == -1 && rgfxSurfaceMayGrow(gt), "full, and may grow");
+		check(!rgfxSurfaceGrow(gt, nullptr), "no chunk, no growth");
+		RgfxSurfaceEntry *const at1 = &gt.entries[1];
+		check(rgfxSurfaceGrow(gt, chunks[0]) && gt.capacity == 2 + kRgfxSurfaceChunkEntries &&
+		          gt.entries.moreFrom == 2,
+		      "grown by a chunk past the first array");
+		check(&gt.entries[1] == at1 && &gt.entries[2] == &chunks[0][0] &&
+		          &gt.entries[1 + kRgfxSurfaceChunkEntries] ==
+		              &chunks[0][kRgfxSurfaceChunkEntries - 1],
+		      "the first array's entries stay where they were, the chunk's follow");
+		check(rgfxSurfaceFreeEntry(gt) == 2, "the chunk's first entry is free");
+		gt.entries[2].used = true;
+		gt.entries[2].offset = 0x30000;
+		check(rgfxSurfaceAt(gt, 0x30000) == 2 && rgfxSurfaceAt(gt, 0x20000) == 1,
+		      "found by offset across the arrays");
+		for (uint32_t i = 1; i < kRgfxSurfaceChunks; i++)
+			check(rgfxSurfaceGrow(gt, chunks[i]), "a chunk more");
+		check(&gt.entries[2 + kRgfxSurfaceChunkEntries] == &chunks[1][0] &&
+		          &gt.entries[gt.capacity - 1] ==
+		              &chunks[kRgfxSurfaceChunks - 1][kRgfxSurfaceChunkEntries - 1],
+		      "each chunk follows the last");
+		check(!rgfxSurfaceMayGrow(gt) && !rgfxSurfaceGrow(gt, chunks[0]),
+		      "no more than kRgfxSurfaceChunks chunks");
+		check(kRgfxSurfaceMaxBlocks + kRgfxSurfaceChunks * kRgfxSurfaceChunkEntries >=
+		          kRgfxMaxBlocks,
+		      "a grown table holds as many blocks as the block table");
+		RgfxSurfaceTable none = {};
+		check(!rgfxSurfaceMayGrow(none), "a table not yet made does not grow");
+	}
 
 	// Runs: adjacent segments merge, gaps start a run, and too many runs do not fit.
 	RgfxPageRun runs[2];

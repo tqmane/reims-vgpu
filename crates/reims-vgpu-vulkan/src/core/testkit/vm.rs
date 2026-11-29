@@ -29,9 +29,7 @@ use super::script::Script;
 use crate::core::host::HostPtr;
 use crate::core::num::{self, ToU64, ToUsize};
 use crate::core::platform::ObjId;
-use crate::core::platform::os::vm::{
-    GroupHold, GroupLimits, HostAddr, HostVm, KernReturn, ViewGroups, VmProt,
-};
+use crate::core::platform::os::vm::{HostAddr, HostVm, KernReturn, VmProt};
 use crate::core::raise::death::DeathKind;
 use crate::core::raise::death::DeathSite;
 use crate::core::raise::death::fatal;
@@ -143,21 +141,16 @@ impl Alias {
 struct VmState {
     areas: Vec<Area>,
     aliases: Vec<Alias>,
-    /// What [`HostVm::idle_view_mappings`] answers ([`FakeVm::set_idle_view_mappings`]).
-    idle_view_mappings: Option<u64>,
+    /// What [`HostVm::idle_views_leave`] answers ([`FakeVm::set_idle_views_leave`]).
+    idle_views_leave: Option<u64>,
     /// What [`HostVm::view_room`] answers ([`FakeVm::set_view_room`]).
     view_room: Option<u64>,
+    /// The budget [`HostVm::view_room`] answers the room under, less the remaps live, where no
+    /// room is set ([`FakeVm::set_view_budget`]).
+    view_budget: Option<u64>,
     /// What [`HostVm::view_mappings`] answers for the view at each first byte, in place of its
     /// remaps ([`FakeVm::set_view_mappings`]).
     view_mappings: std::collections::BTreeMap<u64, u64>,
-    /// What [`HostVm::view_groups`] answers ([`FakeVm::set_view_groups`]).
-    view_groups: Option<GroupLimits>,
-    /// [`HostVm::group_views`] leaves every view alone ([`FakeVm::refuse_view_groups`]).
-    groups_refused: bool,
-    /// The groups made so far.
-    groups_made: u64,
-    /// Each grouped view whose membership lives, by first byte: its group and its offset there.
-    grouped: std::collections::BTreeMap<u64, (u64, u64)>,
 }
 
 impl VmState {
@@ -197,15 +190,22 @@ impl FakeVm {
         }
     }
 
-    /// Has [`HostVm::idle_view_mappings`] answer `mappings` from now on (`None` at first, as
+    /// Has [`HostVm::idle_views_leave`] answer `mappings` from now on (`None` at first, as
     /// Mach's).
-    pub fn set_idle_view_mappings(&self, mappings: Option<u64>) {
-        self.state.lock().idle_view_mappings = mappings;
+    pub fn set_idle_views_leave(&self, mappings: Option<u64>) {
+        self.state.lock().idle_views_leave = mappings;
     }
 
     /// Has [`HostVm::view_room`] answer `mappings` from now on (`None` at first, as Mach's).
     pub fn set_view_room(&self, mappings: Option<u64>) {
         self.state.lock().view_room = mappings;
+    }
+
+    /// Has [`HostVm::view_room`] answer, where no room is set ([`FakeVm::set_view_room`]), the
+    /// room under a budget of `mappings`: the budget less the remaps live, a mapping each, as
+    /// Linux's budget counts views' runs (`None` at first, as Mach's).
+    pub fn set_view_budget(&self, mappings: Option<u64>) {
+        self.state.lock().view_budget = mappings;
     }
 
     /// Has [`HostVm::view_mappings`] answer `mappings` for the view whose first byte is `at`, as
@@ -218,29 +218,6 @@ impl FakeVm {
             Some(n) => g.view_mappings.insert(key, n),
             None => g.view_mappings.remove(&key),
         };
-    }
-
-    /// Has [`HostVm::view_groups`] answer `limits` from now on (`None` at first, as Mach's), and
-    /// [`HostVm::group_views`] group views within them.
-    pub fn set_view_groups(&self, limits: Option<GroupLimits>) {
-        self.state.lock().view_groups = limits;
-    }
-
-    /// Has [`HostVm::group_views`] leave every view alone from now on, as a host that makes no
-    /// shared file of their pages does (`refused`), or group them again.
-    pub fn refuse_view_groups(&self, refused: bool) {
-        self.state.lock().groups_refused = refused;
-    }
-
-    /// The group of the view whose first byte is `at`, and its offset there, while its
-    /// membership lives ([`HostVm::group_views`]).
-    pub fn view_group(&self, at: HostPtr) -> Option<(u64, u64)> {
-        self.state.lock().grouped.get(&at.addr().to_u64()).copied()
-    }
-
-    /// How many groups [`HostVm::group_views`] made.
-    pub fn groups_made(&self) -> u64 {
-        self.state.lock().groups_made
     }
 
     /// The same address space with its own, discarded log and an empty script: the host's (QEMU's)
@@ -511,22 +488,27 @@ impl HostVm for FakeVm {
         KernReturn::SUCCESS
     }
 
-    /// As set ([`FakeVm::set_idle_view_mappings`]); unlogged, as no Mach call answers it.
-    fn idle_view_mappings(&self) -> Option<u64> {
-        self.state.lock().idle_view_mappings
+    /// As set ([`FakeVm::set_idle_views_leave`]); unlogged, as no Mach call answers it.
+    fn idle_views_leave(&self) -> Option<u64> {
+        self.state.lock().idle_views_leave
     }
 
-    /// As set ([`FakeVm::set_view_room`]); unlogged, as no Mach call answers it.
+    /// As set ([`FakeVm::set_view_room`]), else the room under the budget set
+    /// ([`FakeVm::set_view_budget`]); unlogged, as no Mach call answers it.
     fn view_room(&self) -> Option<u64> {
-        self.state.lock().view_room
+        let g = self.state.lock();
+        let live = || g.aliases.len().to_u64();
+        g.view_room
+            .or_else(|| g.view_budget.map(|budget| budget.saturating_sub(live())))
     }
 
-    /// Where a view room is set ([`FakeVm::set_view_room`]), as views' mappings are counted
-    /// there: what [`FakeVm::set_view_mappings`] set for a view at `at`, else the remaps whose
-    /// destination meets its `len` bytes, a mapping each; unlogged, as no Mach call answers it.
+    /// Where a view room or a budget is set ([`FakeVm::set_view_room`],
+    /// [`FakeVm::set_view_budget`]), as views' mappings are counted there: what
+    /// [`FakeVm::set_view_mappings`] set for a view at `at`, else the remaps whose destination
+    /// meets its `len` bytes, a mapping each; unlogged, as no Mach call answers it.
     fn view_mappings(&self, at: HostAddr, len: u64) -> Option<u64> {
         let g = self.state.lock();
-        g.view_room?;
+        g.view_room.or(g.view_budget)?;
         if let Some(&n) = g.view_mappings.get(&at.addr().to_u64()) {
             return Some(n);
         }
@@ -541,82 +523,6 @@ impl HostVm for FakeVm {
                 && off < a.dst_off.saturating_add(a.len())
         };
         Some(g.aliases.iter().filter(meets).count().to_u64())
-    }
-
-    /// As set ([`FakeVm::set_view_groups`]); unlogged, as no Mach call answers it.
-    fn view_groups(&self) -> Option<GroupLimits> {
-        self.state.lock().view_groups
-    }
-
-    /// Where views are grouped ([`FakeVm::set_view_groups`]) and not refused
-    /// ([`FakeVm::refuse_view_groups`]): the views in order, each group as many as fit its limits,
-    /// a view one run of its bytes, each member at the page after the one before ends; a group
-    /// that would hold one view leaves it alone, as Linux's does. Unlogged, as no Mach call
-    /// answers it.
-    fn group_views(&self, views: &[(HostAddr, u64)]) -> ViewGroups {
-        let mut members: Vec<Option<GroupHold>> = views.iter().map(|_| None).collect();
-        let mut g = self.state.lock();
-        let Some(limits) = g.view_groups.filter(|_| !g.groups_refused) else {
-            return ViewGroups {
-                making: None,
-                members,
-            };
-        };
-        // Each group's views, by index, and their offsets.
-        let mut groups: Vec<Vec<(usize, u64)>> = Vec::new();
-        let mut open: Vec<(usize, u64)> = Vec::new();
-        let mut bytes = 0;
-        for (i, &(_, length)) in views.iter().enumerate() {
-            let length = num::align_up_wrapping(length, PAGE_SIZE);
-            if !open.is_empty()
-                && (open.len().to_u64() + 1 > limits.runs || bytes + length > limits.bytes)
-            {
-                groups.push(std::mem::take(&mut open));
-                bytes = 0;
-            }
-            open.push((i, bytes));
-            bytes += length;
-        }
-        groups.push(open);
-        for group in groups.into_iter().filter(|g| g.len() > 1) {
-            g.groups_made += 1;
-            let id = g.groups_made;
-            for (i, offset) in group {
-                let (Some(&(at, _)), Some(member)) = (views.get(i), members.get_mut(i)) else {
-                    continue;
-                };
-                let first = at.addr().to_u64();
-                g.grouped.insert(first, (id, offset));
-                *member = Some(Box::new(FakeMembership {
-                    state: Arc::clone(&self.state),
-                    first,
-                    group: id,
-                }));
-            }
-        }
-        ViewGroups {
-            making: Some(Box::new(())),
-            members,
-        }
-    }
-}
-
-/// A view's membership of a group of [`FakeVm`]'s: forgotten as it drops.
-struct FakeMembership {
-    state: Arc<Mutex<VmState>>,
-    first: u64,
-    group: u64,
-}
-
-impl Drop for FakeMembership {
-    fn drop(&mut self) {
-        let mut g = self.state.lock();
-        if g.grouped
-            .get(&self.first)
-            .is_some_and(|&(id, _)| id == self.group)
-        {
-            g.grouped.remove(&self.first);
-        }
     }
 }
 

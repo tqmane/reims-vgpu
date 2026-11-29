@@ -10,6 +10,7 @@ mod metallibs;
 mod tools;
 mod util;
 
+use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 use util::{Res, read, repo_root};
 
@@ -25,6 +26,11 @@ type Runner = fn(&[String]) -> Res<bool>;
 
 const COMMANDS: &[Command] = &[
     Command {
+        name: "paths",
+        about: "every path git tracks checks out on Windows: no device name Windows keeps (aux.rs), no character it refuses, no name ending in a dot or a space, no two paths that differ only by case",
+        run: cmd_paths,
+    },
+    Command {
         name: "testkit",
         about: "core's testkit module is gated, and only dev-dependencies turn its feature on (D50)",
         run: cmd_testkit,
@@ -39,6 +45,12 @@ const COMMANDS: &[Command] = &[
         about: "the library as a plain library in target/dist-vulkan: libreims_vgpu.a and the shared library, reims_vgpu.h and reims-vgpu.pc; --profile <p>, --out DIR, --platform vulkan (the only platform, kept for the builds that name it)",
         run: dist::cmd_dist,
     },
+    #[cfg(target_os = "linux")]
+    Command {
+        name: "link-order",
+        about: "rewrite crates/reims-vgpu-c/link-order.txt, the order Linux's archive lays the library's functions out in: BINARY CALL_GRAPH, a QEMU lld linked with --call-graph-ordering-file=CALL_GRAPH, after this tree's dist (docs/development.md, \"The link order\")",
+        run: dist::order::cmd_link_order,
+    },
     Command {
         name: "metallibs",
         about: "the Vulkan platform's metallibs and their record, metallibs.toml, compiled on a Mac into crates/reims-vgpu-vulkan/metallibs, which a build elsewhere takes them from, or into <dir> (RVG_METALLIB_DIR=<dir>)",
@@ -46,7 +58,7 @@ const COMMANDS: &[Command] = &[
     },
     Command {
         name: "check",
-        about: "testkit, header --check, the records of the prebuilt option ROM and guest kexts (make -C firmware prebuilt-check, make -C guest prebuilt-check), rustfmt, clippy, cargo nextest and the doc-tests; on a Mac, also clippy for x86-64 Linux and, where Rosetta runs x86-64 code, core's tests as x86-64",
+        about: "paths, testkit, header --check, the records of the prebuilt option ROM and guest kexts (make -C firmware prebuilt-check, make -C guest prebuilt-check), rustfmt, clippy, cargo nextest and the doc-tests; on a Mac, also clippy for x86-64 Linux, links to Homebrew's Vulkan loader and KosmicKrisp in ../lib of each test binary's directory (cargo nextest list), and, where Rosetta runs x86-64 code, core's tests as x86-64; off Windows, clippy for x86-64 Windows",
         run: cmd_check,
     },
 ];
@@ -99,6 +111,28 @@ fn show(name: &str, rep: &lint::Report) -> bool {
 }
 
 // ---------------------------------------------------------------------------------------------
+
+/// The paths git tracks in the whole tree, reims-ctl's and reims-restore's workspaces among them,
+/// checked for what a Windows checkout refuses ([`lint::windows_paths`]).
+fn cmd_paths(_args: &[String]) -> Res<bool> {
+    let out = std::process::Command::new("git")
+        .args(["ls-files", "-z"])
+        .current_dir(repo_root())
+        .output()
+        .map_err(|e| format!("git ls-files: {e}"))?;
+    if !out.status.success() {
+        return Err(format!(
+            "git ls-files: {}",
+            String::from_utf8_lossy(&out.stderr).trim()
+        ));
+    }
+    let paths: Vec<String> = String::from_utf8_lossy(&out.stdout)
+        .split('\0')
+        .filter(|p| !p.is_empty())
+        .map(str::to_owned)
+        .collect();
+    Ok(show("paths", &lint::windows_paths(&paths)))
+}
 
 fn cmd_testkit(_args: &[String]) -> Res<bool> {
     let root = repo_root();
@@ -154,9 +188,14 @@ const TESTED_FEATURES: &str =
 /// The Linux the library ships for, which a Mac type-checks.
 const LINUX_TARGET: &str = "x86_64-unknown-linux-gnu";
 
-/// The features a Mac type-checks Linux with: [`TESTED_FEATURES`], and SDL's sources left
-/// unbuilt, as a Mac has no Linux C toolchain for them and nothing links.
-const LINUX_CHECK_FEATURES: &str = "reims-vgpu-vulkan/testkit,reims-vgpu/testkit,\
+/// The Windows the library is being brought up on (AGENTS.md), which every other OS
+/// type-checks.
+const WINDOWS_TARGET: &str = "x86_64-pc-windows-gnullvm";
+
+/// The features another OS's target is type-checked with ([`LINUX_TARGET`] on a Mac,
+/// [`WINDOWS_TARGET`] off Windows): [`TESTED_FEATURES`], and SDL's sources left unbuilt, as the
+/// host has no C toolchain for that target and nothing links.
+const CROSS_CHECK_FEATURES: &str = "reims-vgpu-vulkan/testkit,reims-vgpu/testkit,\
     reims-vgpu/vulkan,reims-vgpu-c/vulkan,reims-vgpu-window/sdl-no-link";
 
 /// The variable jemalloc's build script (`tikv-jemalloc-sys`, the C API's allocator on
@@ -173,6 +212,110 @@ fn empty_archive() -> Res<std::path::PathBuf> {
     let path = dir.join("libjemalloc.a");
     std::fs::write(&path, b"!<arch>\n").map_err(|e| format!("{}: {e}", path.display()))?;
     Ok(path)
+}
+
+/// The Vulkan libraries a Mac's tests load, under Homebrew's prefix: its loader, and Mesa's
+/// KosmicKrisp, each through its formula's `opt` directory, which `brew upgrade` moves to the new
+/// version, as the Makefile's `vulkan-links` links them for QEMU.
+const MAC_TEST_LIBS: [&str; 2] = [
+    "opt/vulkan-loader/lib/libvulkan.1.dylib",
+    "opt/mesa/lib/libvulkan_kosmickrisp.dylib",
+];
+
+/// Where each of `binaries` finds the Vulkan libraries: `../lib` from its directory, where the rt
+/// platform looks (`crates/reims-vgpu-vulkan/src/os/macos/rt_driver.rs`), each once, sorted.
+fn test_lib_dirs(binaries: &[PathBuf]) -> Vec<PathBuf> {
+    let mut dirs: Vec<_> = (binaries.iter())
+        .filter_map(|b| Some(b.parent()?.parent()?.join("lib")))
+        .collect();
+    dirs.sort();
+    dirs.dedup();
+    dirs
+}
+
+/// A symbolic link at `at` to `to`.
+#[cfg(unix)]
+fn symlink(to: &Path, at: &Path) -> std::io::Result<()> {
+    std::os::unix::fs::symlink(to, at)
+}
+
+/// A symbolic link at `at` to `to`: refused, as only a Mac's check links.
+#[cfg(not(unix))]
+fn symlink(_to: &Path, _at: &Path) -> std::io::Result<()> {
+    Err(std::io::Error::other("the check links only on a Mac"))
+}
+
+/// On a Mac, links [`MAC_TEST_LIBS`] where each test binary of the run loads them
+/// ([`test_lib_dirs`]): the rt platform loads both only from beside the process's executable or
+/// from `../lib`, and without them every test that opens a device finds none. Where Cargo puts a
+/// test binary is its own: `<target>/debug/deps` before its build-dir layout,
+/// `build/<crate>/<hash>/out` under it. So the paths are nextest's, from `cargo nextest list`
+/// with the run's arguments, which builds the binaries the run then takes. A file Homebrew lacks
+/// is named and not linked, as `vulkan-links` does. False where the list fails or names no binary.
+fn link_mac_test_libs(features: &str) -> Res<bool> {
+    let args = [
+        "nextest",
+        "list",
+        "--workspace",
+        "--features",
+        features,
+        "--list-type",
+        "binaries-only",
+        "--message-format",
+        "json",
+    ];
+    println!("$ cargo {}", args.join(" "));
+    let cargo = std::env::var("CARGO").unwrap_or_else(|_| "cargo".into());
+    let out = std::process::Command::new(cargo)
+        .args(args)
+        .current_dir(repo_root())
+        .stderr(std::process::Stdio::inherit())
+        .output()
+        .map_err(|e| format!("cargo: {e}"))?;
+    if !out.status.success() {
+        println!("check: cargo nextest list failed ({})", out.status);
+        return Ok(false);
+    }
+    let listed = tools::json_strings(&String::from_utf8_lossy(&out.stdout), "binary-path");
+    let binaries: Vec<PathBuf> = listed.into_iter().map(PathBuf::from).collect();
+    if binaries.is_empty() {
+        println!("check: cargo nextest list named no test binary");
+        return Ok(false);
+    }
+    let dirs = test_lib_dirs(&binaries);
+    let prefix = match tools::Tools::output(&mut tools::System, "brew", &["--prefix".to_owned()]) {
+        Ok(p) => PathBuf::from(p),
+        Err(e) => {
+            println!("check: no Homebrew ({e}): no Vulkan library linked for the tests");
+            return Ok(true);
+        }
+    };
+    for lib in MAC_TEST_LIBS {
+        let from = prefix.join(lib);
+        let name = from.file_name().unwrap_or_default();
+        if !from.is_file() {
+            println!(
+                "check: Homebrew has no {}: {} not linked for the tests",
+                from.display(),
+                name.to_string_lossy()
+            );
+            continue;
+        }
+        for dir in &dirs {
+            std::fs::create_dir_all(dir).map_err(|e| format!("{}: {e}", dir.display()))?;
+            let at = dir.join(name);
+            // A link left by an earlier check, which may name another prefix.
+            let _ = std::fs::remove_file(&at);
+            symlink(&from, &at).map_err(|e| format!("{}: {e}", at.display()))?;
+        }
+        println!(
+            "check: {} linked in {} directories, ../lib of the {} test binaries",
+            name.to_string_lossy(),
+            dirs.len(),
+            binaries.len()
+        );
+    }
+    Ok(true)
 }
 
 /// The macOS core's tests run as under Rosetta, with the x86-64 guest's pages.
@@ -195,6 +338,8 @@ fn runs_x86_64() -> bool {
 
 fn cmd_check(args: &[String]) -> Res<bool> {
     let mut ok = true;
+    // First, as the cheapest: a path Windows refuses stops every checkout there.
+    ok &= cmd_paths(&[])?;
     ok &= cmd_testkit(&[])?;
     ok &= header::cmd_header(&["--check".to_owned()])?;
     // The option ROM and the guest's kexts reims-ctl carries are built from the tree's sources:
@@ -222,9 +367,25 @@ fn cmd_check(args: &[String]) -> Res<bool> {
             // and nothing links.
             let jemalloc = empty_archive()?;
             ok &= clippy(
-                &["--target", LINUX_TARGET, "--features", LINUX_CHECK_FEATURES],
+                &["--target", LINUX_TARGET, "--features", CROSS_CHECK_FEATURES],
                 &[(LINUX_JEMALLOC_OVERRIDE, &jemalloc)],
             )?;
+        }
+        if !cfg!(target_os = "windows") {
+            // Every Windows file, type-checked from the Mac or Linux as Linux's are from the
+            // Mac: nothing else here builds for Windows, which links no jemalloc.
+            ok &= clippy(
+                &[
+                    "--target",
+                    WINDOWS_TARGET,
+                    "--features",
+                    CROSS_CHECK_FEATURES,
+                ],
+                &[],
+            )?;
+        }
+        if cfg!(target_os = "macos") {
+            ok &= link_mac_test_libs(features)?;
         }
         ok &= cargo(&[
             "nextest",
@@ -260,4 +421,74 @@ fn cmd_check(args: &[String]) -> Res<bool> {
     }
     println!("check: {}", if ok { "ok" } else { "FAILED" });
     Ok(ok)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A target the check type-checks that the toolchain file does not install fails the check
+    /// on a host that never added it by hand.
+    #[test]
+    fn the_cross_checked_targets_are_in_the_toolchain_file() {
+        let toolchain = read(&repo_root().join("rust-toolchain.toml")).unwrap();
+        let targets = toolchain
+            .split_once("targets = [")
+            .and_then(|(_, rest)| rest.split_once(']'))
+            .map(|(list, _)| list)
+            .expect("rust-toolchain.toml lists its targets");
+        for target in [LINUX_TARGET, WINDOWS_TARGET, X86_64_MACOS_TARGET] {
+            assert!(
+                targets.contains(&format!("\"{target}\"")),
+                "{target} in {targets}"
+            );
+        }
+    }
+
+    /// Text is checked out with LF line ends whatever core.autocrlf says (5fdd3c05f): Git for
+    /// Windows' installer sets it true, and a user's install then stopped in `cargo xtask dist`,
+    /// where reims-vgpu-vulkan's build script hashed CRLF .metal sources against the committed
+    /// metallibs. Asked of git for files the build and its checks read byte for byte.
+    #[test]
+    fn text_is_checked_out_with_lf_whatever_autocrlf_says() {
+        let files = [
+            "crates/reims-vgpu-vulkan/src/gpu/shaders.metal",
+            "crates/reims-vgpu-c/include/reims_vgpu.h",
+            "guest/prebuilt/ReimsGraphics.kext/Contents/Info.plist",
+        ];
+        let out = std::process::Command::new("git")
+            .args(["check-attr", "text", "eol", "--"])
+            .args(files)
+            .current_dir(repo_root())
+            .output()
+            .expect("git check-attr");
+        assert!(out.status.success(), "{out:?}");
+        let said: String = files
+            .iter()
+            .map(|f| format!("{f}: text: auto\n{f}: eol: lf\n"))
+            .collect();
+        assert_eq!(String::from_utf8_lossy(&out.stdout), said);
+    }
+
+    /// Each test binary's `../lib`, once a directory: under Cargo's build-dir layout each binary
+    /// has a directory of its own, and before it they share `deps`.
+    #[test]
+    fn the_test_libs_go_in_lib_beside_each_binarys_directory() {
+        let binaries = [
+            "/t/debug/build/a/1f/out/a-1f",
+            "/t/debug/build/a/2e/out/a-2e",
+            "/t/debug/deps/b-3d",
+            "/t/debug/deps/c-4c",
+        ]
+        .map(PathBuf::from);
+        assert_eq!(
+            test_lib_dirs(&binaries),
+            [
+                "/t/debug/build/a/1f/lib",
+                "/t/debug/build/a/2e/lib",
+                "/t/debug/lib",
+            ]
+            .map(PathBuf::from)
+        );
+    }
 }

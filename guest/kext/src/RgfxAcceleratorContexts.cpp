@@ -39,10 +39,13 @@
  *     the surface's device cache first, then marks the block cached in its SURFACE_PAGES, and a
  *     cached block's release copies the host's cache into the pages (its locks waiting for it).
  *   - The completion rings of the clients' queues, watched: the device raises its one vector
- *     for a queue's completion as for the control ring's, and the framebuffer's work loop then
- *     calls queueInterrupt, which wakes the client of each ring whose producer moved and
- *     holds records the client has not taken. Each ring's header is mapped into the kernel
- *     at its queue's create; the scan takes only the watch table's lock.
+ *     for a queue's completion as for the control ring's. The vector's filter calls
+ *     queueFilter as the interrupt arrives, and the framebuffer's work loop then calls
+ *     queueInterrupt; each wakes the client of each ring whose producer moved and holds
+ *     records the client has not taken, the second skipping what the first woke for
+ *     (RgfxQueueWakes.hpp). Each ring's header is mapped into the kernel at its queue's
+ *     create; the work loop's scan takes only the watch table's lock, and the filter's only
+ *     the table's spin lock.
  *   - The object lifecycle, on the framebuffer's control ring: creates and destroys, a
  *     QUEUE_CREATE answered once the host has the queue's ring pair (so the process writes it at
  *     once), and a CONTEXT_CLOSE answered once the host has dropped the context's objects.
@@ -59,12 +62,16 @@
 #include "RgfxSurfaceBlocks.hpp"
 #include "RgfxSurfaceCaches.hpp"
 #include "RgfxLatency.hpp"
+#include "RgfxBlockZero.hpp"
 #include "RgfxPagesBlock.hpp"
+#include "RgfxTopDown.hpp"
 #include "RgfxIdChunks.hpp"
 #include "RgfxTrace.hpp"
 #include "RgfxReleaseTable.hpp"
+#include "RgfxQueueWakes.hpp"
 
 #include <IOKit/IOBufferMemoryDescriptor.h>
+#include <IOKit/IOKitKeys.h>
 #include <IOKit/IOLib.h>
 #include <IOKit/IOMemoryDescriptor.h>
 #include <IOKit/IOMultiMemoryDescriptor.h>
@@ -73,6 +80,9 @@
 #include <libkern/libkern.h>
 #include <sys/proc.h>
 #include <sys/sysctl.h>
+#if defined(__x86_64__)
+#include <sys/systm.h>
+#endif
 
 namespace {
 // The most blocks handed out at once, and WindowServer's reserve of them (RgfxBlockTable.hpp).
@@ -85,9 +95,12 @@ constexpr UInt32 kMaxWatched = kRgfxMaxWatchedQueues;
 constexpr UInt32 kRingProducer = 0x00;
 constexpr UInt32 kRingCompletedSeqno = 0x08;
 constexpr UInt32 kRingConsumer = 0x40;
-// How long a QUEUE_CREATE and a CONTEXT_CLOSE wait for their answers: the host takes the
-// control ring in order, behind whatever pipeline compiles were posted before them.
-constexpr UInt32 kQueueAnswerMs = 30000;
+// How long a CONTEXT_CLOSE waits for its answer before it is late. It keeps a deadline, as no
+// answer of it is read wrong: a close not answered in time is parked (kCloseLate, parkClose),
+// what the context held staying the device's until the answer, so the process's exit, or its
+// client's close, goes on. A QUEUE_CREATE and a surface's SURFACE_PAGES wait for their answers
+// with no deadline (kLifecycleUntilAnswered): the host answers each on the context's lane,
+// behind whatever pipeline compiles were posted before them.
 constexpr UInt32 kCloseAnswerMs = 10000;
 // The most closes in flight, late ones included (RgfxCloseTable.hpp).
 constexpr UInt32 kMaxCloses = 32;
@@ -101,13 +114,16 @@ constexpr UInt64 kPage = 0x1000;
 constexpr UInt64 kDormantMemoryUnknown = 2ull << 30;
 // How often the dormant blocks' line is logged at most, a summary, once a minute
 // (docs/conventions.md), and how long a new block waits for dormant blocks' releases to give the
-// region room for it.
+// region room for it. That wait keeps its deadline: it is for room, not for an answer read, and a
+// block that finds none is refused (kRgfxCopyRefusedRoom), its process making a copy instead.
 constexpr UInt32 kDormantLogMs = 60000;
 constexpr UInt32 kDormantRoomMs = 100;
 // How many dormant blocks a new block that finds no room in the region lets go.
 constexpr UInt32 kDormantRoomBlocks = 16;
 // How often the releases' line is logged at most: a summary, once a minute.
 constexpr UInt32 kReleaseLogMs = 60000;
+// How often the zeroed blocks' line is logged at most (noteZeroing).
+constexpr UInt32 kZeroLogMs = 30000;
 // The most BLOCK_RELEASEs in flight at once (RgfxReleaseTable.hpp): 40 bytes each on ring 0,
 // under a third of its 32 KiB.
 constexpr UInt32 kMaxReleases = 256;
@@ -118,6 +134,57 @@ UInt64 alignUp(UInt64 value, UInt64 align)
 {
 	return (value + (align - 1)) & ~(align - 1);
 }
+
+#if defined(__x86_64__)
+// The `length` bytes at `address` in `task`, the current task, faulted in from the last page down
+// before a wire takes them, so that the pages the kernel gives them run in the guest's RAM's order
+// (RgfxTopDown.hpp): one byte of each page read through the task's own mapping, until one is not
+// readable. Nothing where `task` is not the current task.
+//
+// It faults in only pages the wire faults in anyway: a wire (prepare) takes every page of the
+// range, faulting in each that is not resident, allocated and zero-filled or paged in; the read's
+// fault does that for the page first, and the wire then finds it resident. A resident page is only
+// read. No byte the process reads changes: nothing is written. Two cases do more than the wire
+// alone, both rare and bounded:
+// (i) a writable private range that is copy-on-write (a fork's), a page of which is in no object
+//     yet: the read zero-fills the page in the object the range shares, and the wire, which writes,
+//     copies it into the range's own: a page and a copy of its zeros more than the wire alone,
+//     which zero-fills one page in the range's own;
+// (ii) a range the wire refuses for a page it cannot take: the readable pages above that page are
+//     faulted in, which the wire, from the first page up, does not reach before it refuses.
+void faultTopDown(task_t task, UInt64 address, UInt64 length)
+{
+	if (task != current_task())
+		return;
+	rgfxTopDown(address, length, kPage, [](uint64_t at) {
+		UInt8 byte = 0;
+		return copyin(static_cast<user_addr_t>(at), &byte, 1) == 0;
+	});
+}
+
+// The first `length` bytes of `memory`, faulted in from the last page down before a wire takes
+// them, as faultTopDown faults a task's: through a read-only mapping of them in the kernel's map,
+// made and let go of here, so that no process's map shows them. Nothing where every page of the
+// memory is resident already, which a new mapping would fault in one by one for nothing, or where
+// the memory is not mapped. Its pages are the memory's own, shared by every mapping of it, so the
+// read's faults are the wire's, with no copy-on-write.
+void faultTopDown(IOMemoryDescriptor *memory, UInt64 length)
+{
+	IOByteCount resident = 0, dirty = 0;
+	if (length == 0 || (memory->getPageCounts(&resident, &dirty) == kIOReturnSuccess &&
+	                    resident >= alignUp(memory->getLength(), kPage) / kPage))
+		return;
+	IOMemoryMap *map =
+	    memory->createMappingInTask(kernel_task, 0, kIOMapAnywhere | kIOMapReadOnly, 0, length);
+	if (!map)
+		return;
+	rgfxTopDown(map->getAddress(), length, kPage, [](uint64_t at) {
+		(void)*reinterpret_cast<const volatile UInt8 *>(at);
+		return true;
+	});
+	map->release();
+}
+#endif
 } // namespace
 
 // The device's contexts and blocks: one accelerator per device, one device per guest. Made at
@@ -153,8 +220,12 @@ struct ContextState {
 	// resource ids, null where none does (RgfxIdChunks.hpp).
 	const void *idChunkOwners[RGFX_RESOURCE_ID_SMALL_CHUNKS];
 	// Under watchLock: the watched completion rings, and whether the framebuffer calls
-	// queueInterrupt yet.
+	// queueInterrupt yet. Each change to the table (an entry added or taken out, its count) also
+	// holds filterLock, a spin lock taken with interrupts disabled, which the vector's filter
+	// takes at primary interrupt context (queueFilter) and which guards each entry's
+	// filterProducer; the filter reads the table under it alone.
 	IOLock *watchLock;
+	IOSimpleLock *filterLock;
 	RgfxWatchedRing *watched;
 	UInt32 watchedCount;
 	bool hooked;
@@ -172,6 +243,15 @@ struct ContextState {
 	IOMemoryMap *doorbellMap;
 	volatile UInt8 *doorbellBase;
 	RgfxDoorbellPages doorbellPages;
+	// The kernel's own mappings of the blocks' range, one a cache mode (kZeroMapWriteBack,
+	// kZeroMapWriteCombined), which zeroSpan writes a new block's zeros through: set at the
+	// state's start and kept for the kernel's life, null where the kernel would not make one.
+	IOMemoryMap *zeroMaps[2];
+	// The Shared pool's range (poolMemory), a descriptor of its own that each block is mapped
+	// into its process from, and its length: set once, at the first call that finds the pool,
+	// and kept for the kernel's life; null and 0 until then, or where there is none.
+	IODeviceMemory *pool;
+	UInt64 poolLength;
 };
 ContextState state = {nullptr,
                       kRgfxContextSlotsEmpty,
@@ -181,6 +261,7 @@ ContextState state = {nullptr,
                       {},
                       nullptr,
                       nullptr,
+                      nullptr,
                       0,
                       false,
                       nullptr,
@@ -188,7 +269,10 @@ ContextState state = {nullptr,
                       nullptr,
                       nullptr,
                       nullptr,
-                      {}};
+                      {},
+                      {nullptr, nullptr},
+                      nullptr,
+                      0};
 IOLock *&contextLock = state.contextLock;
 RgfxContextSlots &slots = state.slots;
 UInt32 &contextUnits = state.contextUnits;
@@ -200,6 +284,7 @@ UInt64 &blocksEnd = state.blockTable.end;
 thread_call_t &releaseCall = state.releaseCall;
 const void *(&idChunkOwners)[RGFX_RESOURCE_ID_SMALL_CHUNKS] = state.idChunkOwners;
 IOLock *&watchLock = state.watchLock;
+IOSimpleLock *&filterLock = state.filterLock;
 RgfxWatchedRing *&watched = state.watched;
 UInt32 &watchedCount = state.watchedCount;
 bool &hooked = state.hooked;
@@ -220,6 +305,13 @@ bool surfaceCache = false;
 // cacheable block in place asks it (RGFX_SURFACE_PAGES_ASK_CACHE), and is cached only where it
 // answers RGFX_STATUS_CACHE. Read with surfaceCache.
 bool askCache = false;
+// Whether the device's GPU form of every IOSurface is its device cache
+// (RGFX_FEATURE_SURFACE_CACHE_EVERY, taken), read with surfaceCache, which it needs: every block in
+// place is cached, and an ask in place that cannot be is refused before anything is posted
+// (refuseInPlace); the tables of the surfaces' blocks, of a block's holders and of the cached
+// surfaces grow rather than refuse; and each copy block made or held again, a surface's second
+// copy beside its device cache, is counted (noteFallbackCopy).
+bool cacheEvery = false;
 // The bytes of the host GPU's memory deferred blocks' device caches may hold
 // (RGFX_FEATURE_SURFACE_DEFERRED, or RGFX_FEATURE_SURFACE_DEFERRED_ASK where the device answers
 // which surfaces need a cache, and their DEFERRED_BUDGET registers), read at the first context's
@@ -237,8 +329,13 @@ bool deferCarries = false;
 const char *const kSurfaceMapperService = "IOSurfaceParavirtMapperService";
 // Under contextLock: the shared blocks of surface planes, made at the first ask.
 RgfxSurfaceTable surfaceTable = {nullptr, 0};
-// The bytes of surface pages the dormant blocks hold at most (RgfxSurfaceBlocks.hpp): an eighth
-// of the guest's memory, read at the first context's open.
+// Under contextLock: the pages blocks of writable memory being made (pagesBlock), each counted
+// from before its pages are wired to its block's place in the table, or its failure
+// (pagesBlockOver). A sole holder's block is refused while any is (soleHolderAlone).
+UInt32 writableMakes = 0;
+// The bytes of surface pages the dormant blocks hold at most, and of the dormant deferred blocks'
+// caches where half deferredBudget is more (RgfxSurfaceBlocks.hpp): an eighth of the guest's
+// memory, read at the first context's open.
 UInt64 dormantMaxBytes = 0;
 // What the dormant blocks did, under contextLock, logged once something changed and
 // kDormantLogMs passed since the last line (noteDormant).
@@ -252,6 +349,9 @@ struct DormantStats {
 	UInt64 purgedWritten;
 	// Let go past a cap, a table entry or the region's room, of a surface made volatile.
 	UInt64 volatileFirst;
+	// Let go for their age (kRgfxDormantAged) with a cache the GPU wrote since its last copy, whose
+	// releases copied it into the pages one at a time (agePace).
+	UInt64 agedWritten;
 	// Blocks of cached surfaces released with no client of the surface left
 	// (RGFX_BLOCK_RELEASE_NO_CLIENT), and of them those with GPU writes named that no lock's
 	// download copied: the host copies the cache into the pages all the same where it holds a
@@ -278,6 +378,12 @@ struct DormantStats {
 	// The surfaces left uncached for want of room (rgfxSurfaceCacheNoRoom) at the last line.
 	UInt64 loggedNoRoom;
 	UInt64 loggedAt;
+	// Where the device caches every surface: the chunks the surface table grew by and the
+	// blocks whose holds grew, under contextLock, and the sum of the fallback counts
+	// (fallbackSum) at the last line.
+	UInt64 tableChunks;
+	UInt64 holdsGrown;
+	UInt64 loggedFallback;
 };
 DormantStats dormantStats = {};
 
@@ -307,6 +413,10 @@ struct ReleaseStats {
 	UInt64 loggedAt;
 };
 ReleaseStats releaseStats = {};
+
+// What zeroing new blocks took (RgfxBlockZero.hpp), under contextLock, logged once more were zeroed
+// and kZeroLogMs passed since the last line (noteZeroing).
+RgfxZeroStats zeroStats = {};
 
 // Under contextLock: the references of device caches and surfaces let go of under it (letGo),
 // which the release worker releases out of every lock of the kext's (releaseLetGo), in the order
@@ -369,6 +479,86 @@ UInt64 nanosSince(UInt64 then, UInt64 now)
 	return ns;
 }
 
+// The kept mappings' cache modes (ContextState::zeroMaps).
+enum : UInt32 { kZeroMapWriteBack, kZeroMapWriteCombined, kZeroMapModes };
+
+// The blocks' range mapped into the kernel once a cache mode, write-back from `region` and
+// write-combined from its write-combined descriptor, for zeroSpan, at the state's start. A
+// mapping made once costs a new block no mapping of its own: made and taken down for each span,
+// the mappings took 93% of the zeroing's time over a boot, and its longest waits, 114 ms for a
+// staging chunk and 19 ms for a surface header (rzboot2, a macOS 26.7.2 guest on a 780M host).
+// It holds the kernel's address space and page tables, and no memory of the host's: no page of
+// the region is touched until it is zeroed or used. Where the kernel will not make one, each
+// span is mapped alone for its zeros, as before.
+void keepZeroMaps(IODeviceMemory *region)
+{
+	const UInt64 length = blocksEnd > blocksStart ? blocksEnd - blocksStart : 0;
+	for (UInt32 mode = 0; mode < kZeroMapModes; mode++) {
+		const bool combined = mode == kZeroMapWriteCombined;
+		IODeviceMemory *from = combined ? state.combinedRegion : region;
+		if (!from || !length)
+			continue;
+		const IOOptionBits cache = combined ? kIOMapWriteCombineCache : kIOMapCopybackCache;
+		const UInt64 made = mach_absolute_time();
+		state.zeroMaps[mode] =
+		    from->createMappingInTask(kernel_task, 0, kIOMapAnywhere | cache, blocksStart, length);
+		const UInt64 ns = nanosSince(made, mach_absolute_time());
+		if (state.zeroMaps[mode])
+			IOLog("RgfxAccelerator: the blocks' range is kept mapped %s for their zeros: %llu MiB, "
+			      "made in %llu us\n",
+			      combined ? "write-combined" : "write-back", length >> 20, ns / 1000);
+		else
+			IOLog("RgfxAccelerator: the blocks' range was not kept mapped %s: each span is mapped "
+			      "alone for its zeros\n",
+			      combined ? "write-combined" : "write-back");
+	}
+}
+
+// Zeros the span `s` of `region` (RgfxBlockZero.hpp) through a kernel mapping of the cache mode a
+// window maps it with, as RgfxAcceleratorUserClient::mapSpan maps it: a write-combined span from
+// the region's write-combined descriptor where there is one, else write-back from the region's
+// own; through the mode's kept mapping (keepZeroMaps), else one made for the span. The
+// write-combined stores are fenced (SFENCE), so they are in the region before any window maps the
+// span. Adds the time a mapping of its own took, made and taken down, to `*mapNs`, and its
+// stores' to `*storeNs`. False where the kernel would not map the span.
+bool zeroSpan(IODeviceMemory *region, const RgfxZeroSpan &s, UInt64 *mapNs, UInt64 *storeNs)
+{
+	IODeviceMemory *combined = s.writeCombined ? state.combinedRegion : nullptr;
+	IODeviceMemory *from = combined ? combined : region;
+	if (!from)
+		return false;
+	IOMemoryMap *kept = state.zeroMaps[combined ? kZeroMapWriteCombined : kZeroMapWriteBack];
+	if (kept && s.offset >= blocksStart && s.offset - blocksStart <= kept->getLength() &&
+	    s.length <= kept->getLength() - (s.offset - blocksStart)) {
+		const UInt64 start = mach_absolute_time();
+		bzero(reinterpret_cast<void *>(kept->getVirtualAddress() + (s.offset - blocksStart)),
+		      static_cast<size_t>(s.length));
+#if defined(__x86_64__)
+		if (combined)
+			__builtin_ia32_sfence();
+#endif
+		*storeNs += nanosSince(start, mach_absolute_time());
+		return true;
+	}
+	const IOOptionBits cache = combined ? kIOMapWriteCombineCache : kIOMapCopybackCache;
+	const UInt64 made = mach_absolute_time();
+	IOMemoryMap *map =
+	    from->createMappingInTask(kernel_task, 0, kIOMapAnywhere | cache, s.offset, s.length);
+	if (!map)
+		return false;
+	const UInt64 mapped = mach_absolute_time();
+	bzero(reinterpret_cast<void *>(map->getVirtualAddress()), static_cast<size_t>(s.length));
+#if defined(__x86_64__)
+	if (combined)
+		__builtin_ia32_sfence();
+#endif
+	const UInt64 stored = mach_absolute_time();
+	map->release();
+	*mapNs += nanosSince(made, mapped) + nanosSince(stored, mach_absolute_time());
+	*storeNs += nanosSince(mapped, stored);
+	return true;
+}
+
 UInt64 loadHeader64(const volatile UInt8 *header, UInt32 field)
 {
 	return __atomic_load_n(reinterpret_cast<const volatile UInt64 *>(header + field),
@@ -381,11 +571,20 @@ void queueInterruptHook(OSObject *target)
 		accel->queueInterrupt();
 }
 
-bool reapDormant();
+// At primary interrupt context: the target is the accelerator whose watchQueue set the hook.
+void queueFilterHook(OSObject *target)
+{
+	static_cast<RgfxAccelerator *>(target)->queueFilter();
+}
+
+bool reapDormant(bool aging = false);
+void nameAgedClients(RgfxAccelerator *accel);
 void noteDormant();
 void noteReserve();
 void noteReleases();
+void noteZeroing();
 void unwire(void *pages);
+bool soleHolderAlone(IOMemoryDescriptor *md, UInt64 length);
 bool releaseAnswered(OSObject *, UInt64 seqno, UInt32 status);
 
 // The releases in flight (RgfxReleaseTable.hpp), made at the first context's open, under
@@ -396,6 +595,32 @@ RgfxReleaseTable releaseTable = {nullptr, 0, 0};
 thread_call_t releaseTimer = nullptr;
 // The thread call that names deferred blocks' pages before their releases (nameReleases).
 thread_call_t namingCall = nullptr;
+// The dormant blocks' age (kRgfxDormantAgeMs) in mach_absolute_time's units, set at the first
+// context's open. Under contextLock: the timer that runs the release worker at the next dormant
+// block's age, armed for `ageArmedAt` (0 where it waits for none, or its time passed: armAge), and
+// the block let go for its age whose release copies its cache into its pages, by its offset, while
+// its release is in flight (`agePace`, 0 while none is): the next such let-go waits for its answer
+// (finishRelease), so the copies a close's dormant blocks owe come one after another, not as one
+// burst beside the frames.
+UInt64 dormantAge = 0;
+thread_call_t ageTimer = nullptr;
+UInt64 ageArmedAt = 0;
+UInt64 agePace = 0;
+// A diagnostic, under contextLock: the dormant blocks let go for their age with clients of their
+// surfaces left, kAgedNamed a kDormantLogMs at most, each surface retained (the release worker's
+// sample of them, ageDormant), whose processes the worker names (nameAgedClients).
+struct AgedClient {
+	OSObject *surface;
+	uint32_t surfaceId;
+	UInt64 bytes;
+	bool deferred;
+	bool written;
+};
+constexpr UInt32 kAgedNamed = 8;
+AgedClient agedClients[kAgedNamed] = {};
+UInt32 agedClientCount = 0;
+UInt32 agedNamedCount = 0;
+UInt64 agedNamedAt = 0;
 bool releaseHooked = false;
 
 // The closes in flight (RgfxCloseTable.hpp), under releaseLock: their answers come through the
@@ -441,6 +666,16 @@ void releaseTimerFired(thread_call_param_t, thread_call_param_t)
 	thread_call_enter(releaseCall);
 }
 
+// The age timer's call: the time it was armed for came, so the worker's run lets go of the
+// blocks aged and arms it again (armAge), for the next.
+void ageTimerFired(thread_call_param_t, thread_call_param_t)
+{
+	IOLockLock(contextLock);
+	ageArmedAt = 0;
+	IOLockUnlock(contextLock);
+	thread_call_enter(releaseCall);
+}
+
 // A release done with: answered OK, the block goes out again; refused, or never posted, it is
 // kept until a context close posts it again (rgfxBlockReleased). A release not answered in time
 // never comes here before its answer (retireReleases).
@@ -472,9 +707,16 @@ void finishRelease(const RgfxReleaseEntry &e, bool answered)
 	rgfxBlockReleased(blockTable, e.offset, e.serial, ok, &wired);
 	rgfxLatencyAdd(releaseStats.latency, nanosSince(e.freedAt, mach_absolute_time()));
 	releaseStats.kept += !ok;
+	// The release of a block let go for its age that copies is done with, answered or not: the
+	// next such let-go may go, on the worker's next run.
+	const bool paced = agePace && agePace == e.offset;
+	if (paced)
+		agePace = 0;
 	// A new block waiting for the region's room looks again.
 	IOLockWakeup(contextLock, &surfaceTable, false);
 	IOLockUnlock(contextLock);
+	if (paced)
+		thread_call_enter(releaseCall);
 	// The device no longer maps an in-place block's pages once it has answered OK: unwire them,
 	// and let go of its surface, out of the lock.
 	rgfxSurfaceCacheLetGo(gone);
@@ -584,23 +826,26 @@ void nameReleases(thread_call_param_t accelerator, thread_call_param_t)
 }
 
 // The release thread call, the guest's one (THREAD_CALL_OPTIONS_ONCE): lets go of the dormant
-// blocks their surfaces asked to go (reapDormant); retires the releases answered; then posts
-// each freed block's BLOCK_RELEASE on ring 0, kReleaseBatch at a time with one doorbell at most,
-// as many as the release table holds, and returns without waiting for any answer. The work loop
-// hands each answer to its entry, in whatever order the contexts' command buffers finish, and
-// runs the worker again to retire it; so releases posted together wait for their contexts'
-// drains at once, and a slow context holds back only its own blocks. A deferred block whose
-// pages are named first goes to the naming worker (nameReleases), which waits for the host's
-// answers, and is posted once named. Never on the freeing thread.
+// blocks their surfaces asked to go, and of those aged (reapDormant), for which the age timer runs
+// it; retires the releases answered; then posts each freed block's BLOCK_RELEASE on ring 0,
+// kReleaseBatch at a time with one doorbell at most, as many as the release table holds, and
+// returns without waiting for any answer. The work loop hands each answer to its entry, in whatever
+// order the contexts' command buffers finish, and runs the worker again to retire it; so releases
+// posted together wait for their contexts' drains at once, and a slow context holds back only its
+// own blocks. A deferred block whose pages are named first goes to the naming worker
+// (nameReleases), which waits for the host's answers, and is posted once named. Never on the
+// freeing thread.
 void releaseFreedBlocks(thread_call_param_t accelerator, thread_call_param_t)
 {
 	RgfxAccelerator *accel = static_cast<RgfxAccelerator *>(accelerator);
 	IOLockLock(contextLock);
 	if (const UInt64 asked = __atomic_exchange_n(&releaseStats.reapAskedAt, 0, __ATOMIC_RELAXED))
 		rgfxLatencyAdd(releaseStats.reapWait, nanosSince(asked, mach_absolute_time()));
-	reapDormant();
+	reapDormant(true);
 	IOLockUnlock(contextLock);
 	releaseLetGo();
+	// Before any release is posted, so the sample's own retains of surfaces are gone by then.
+	nameAgedClients(accel);
 	noteDormant();
 	// The answers come through the framebuffer's work loop: name this worker's hook there
 	// before the first release is posted.
@@ -759,6 +1004,7 @@ void releaseFreedBlocks(thread_call_param_t accelerator, thread_call_param_t)
 		thread_call_enter_delayed(releaseTimer, oldest + timeout);
 	}
 	noteReleases();
+	noteZeroing();
 }
 } // namespace
 
@@ -773,6 +1019,7 @@ bool RgfxAccelerator::startContexts()
 	// The first opener makes the state; one that loses the race frees what it made.
 	IOLock *lock = IOLockAlloc();
 	IOLock *wlock = IOLockAlloc();
+	IOSimpleLock *flock = IOSimpleLockAlloc();
 	RgfxBlock *table = static_cast<RgfxBlock *>(IOMalloc(sizeof(RgfxBlock) * kMaxBlocks));
 	RgfxWatchedRing *rings =
 	    static_cast<RgfxWatchedRing *>(IOMalloc(sizeof(RgfxWatchedRing) * kMaxWatched));
@@ -792,6 +1039,8 @@ bool RgfxAccelerator::startContexts()
 	RgfxReleaseEntry *releases =
 	    static_cast<RgfxReleaseEntry *>(IOMalloc(sizeof(RgfxReleaseEntry) * kMaxReleases));
 	thread_call_t timer = thread_call_allocate(releaseTimerFired, nullptr);
+	// The timer for the next dormant block's age, which runs the worker.
+	thread_call_t aging = thread_call_allocate(ageTimerFired, nullptr);
 	// The region's bytes again for the write-combined spans (copyWriteCombinedRegion), with no
 	// effect on the region's own descriptor; a context goes on without it. None where the region's
 	// write-combined mappings are not ordinary memory (RgfxRegionMapping.hpp): every span is then
@@ -802,18 +1051,21 @@ bool RgfxAccelerator::startContexts()
 	                                    region->getLength())
 	        : nullptr;
 	RgfxBlock *expected = nullptr;
-	if (lock && wlock && table && rings && call && naming && rlock && releases && timer &&
+	if (lock && wlock && flock && table && rings && call && naming && rlock && releases && timer &&
+	    aging &&
 	    __atomic_compare_exchange_n(&blocks, &expected, table, false, __ATOMIC_ACQ_REL,
 	                                __ATOMIC_ACQUIRE)) {
 		bzero(table, sizeof(RgfxBlock) * kMaxBlocks);
 		bzero(rings, sizeof(RgfxWatchedRing) * kMaxWatched);
 		bzero(releases, sizeof(RgfxReleaseEntry) * kMaxReleases);
 		watched = rings;
+		filterLock = flock;
 		watchLock = wlock;
 		releaseCall = call;
 		namingCall = naming;
 		releaseTable = {releases, kMaxReleases, 0};
 		releaseTimer = timer;
+		ageTimer = aging;
 		state.combinedRegion = combined;
 		__atomic_store_n(&releaseLock, rlock, __ATOMIC_RELEASE);
 		const UInt32 features = readRegister(RGFX_REG_FEATURES_LO);
@@ -826,6 +1078,8 @@ bool RgfxAccelerator::startContexts()
 		askCache = surfacePages && (features & RGFX_FEATURE_SURFACE_CACHE) == 0 &&
 		           (featureWord() & RGFX_FEATURE_SURFACE_CACHE_REFUSED) != 0;
 		surfaceCache = surfacePages && ((features & RGFX_FEATURE_SURFACE_CACHE) != 0 || askCache);
+		cacheEvery = surfaceCache && (featureWord() & RGFX_FEATURE_SURFACE_CACHE_EVERY) != 0;
+		rgfxSurfaceCacheSetGrows(cacheEvery);
 		// Deferred blocks where the kext took the feature, its asking form where the device
 		// answers which surfaces need a cache, and no mapper device maps the surfaces' pages.
 		const uint64_t defers =
@@ -858,6 +1112,8 @@ bool RgfxAccelerator::startContexts()
 		if (sysctlbyname("hw.memsize", &memory, &length, nullptr, 0) != 0 || !memory)
 			memory = kDormantMemoryUnknown;
 		dormantMaxBytes = memory / 8;
+		nanoseconds_to_absolutetime(static_cast<uint64_t>(kRgfxDormantAgeMs) * 1000000ull,
+		                            &dormantAge);
 		// A context's units hold twice the device's largest buffer (RgfxContextSlots.hpp).
 		UInt64 maxBufferLength = 0;
 		const void *info = nullptr;
@@ -887,6 +1143,7 @@ bool RgfxAccelerator::startContexts()
 				      !bar ? "not there" : bar->getLength() < RGFX_DOORBELLS_SIZE ? "too small"
 				                                                                 : "not mapped");
 		}
+		keepZeroMaps(region);
 		__atomic_store_n(&contextLock, lock, __ATOMIC_RELEASE);
 		IOLog("RgfxAccelerator: blocks 0x%llx-0x%llx, %u contexts of %u GiB of GPU addresses "
 		      "(maxBufferLength %llu MiB), surfaces %s, deferred blocks' budget %llu MiB; "
@@ -901,6 +1158,8 @@ bool RgfxAccelerator::startContexts()
 		IOLockFree(lock);
 	if (wlock)
 		IOLockFree(wlock);
+	if (flock)
+		IOSimpleLockFree(flock);
 	if (table)
 		IOFree(table, sizeof(RgfxBlock) * kMaxBlocks);
 	if (rings)
@@ -915,6 +1174,8 @@ bool RgfxAccelerator::startContexts()
 		IOFree(releases, sizeof(RgfxReleaseEntry) * kMaxReleases);
 	if (timer)
 		thread_call_free(timer);
+	if (aging)
+		thread_call_free(aging);
 	OSSafeReleaseNULL(combined);
 	// Another opener is making it: wait for it to publish.
 	while (expected && !__atomic_load_n(&contextLock, __ATOMIC_ACQUIRE))
@@ -930,6 +1191,178 @@ IODeviceMemory *RgfxAccelerator::copyWriteCombinedRegion() const
 	if (combined)
 		combined->retain();
 	return combined;
+}
+
+// MARK: - The Shared pool
+
+IODeviceMemory *RgfxAccelerator::poolMemory()
+{
+	IODeviceMemory *pool = __atomic_load_n(&state.pool, __ATOMIC_ACQUIRE);
+	if (pool || !(featureWord() & RGFX_FEATURE_POOL))
+		return pool;
+	// The range reads the same for the device's life (POOL_BASE_LO).
+	const UInt64 base = (static_cast<UInt64>(readRegister(RGFX_REG_POOL_BASE_HI)) << 32) |
+	                    readRegister(RGFX_REG_POOL_BASE_LO);
+	const UInt64 length = (static_cast<UInt64>(readRegister(RGFX_REG_POOL_LENGTH_HI)) << 32) |
+	                      readRegister(RGFX_REG_POOL_LENGTH_LO);
+	if (!base || !length || length % RGFX_POOL_BLOCK_ALIGN || base > UINT64_MAX - length)
+		return nullptr;
+	IODeviceMemory *made = IODeviceMemory::withRange(base, length);
+	if (!made)
+		return nullptr;
+	// One descriptor for the kernel's life: another caller's, where it made one first.
+	IODeviceMemory *expected = nullptr;
+	if (!__atomic_compare_exchange_n(&state.pool, &expected, made, false, __ATOMIC_ACQ_REL,
+	                                 __ATOMIC_ACQUIRE)) {
+		made->release();
+		return expected;
+	}
+	__atomic_store_n(&state.poolLength, length, __ATOMIC_RELEASE);
+	IOLog("RgfxAccelerator: the Shared pool: 0x%llx bytes at 0x%llx\n", length, base);
+	return made;
+}
+
+IOReturn RgfxAccelerator::takePoolBlock(UInt32 context, task_t task, UInt64 length,
+                                        RgfxHeldPoolBlock *block, UInt64 *gpuAddress)
+{
+	*block = {};
+	*gpuAddress = 0;
+	IODeviceMemory *pool = poolMemory();
+	if (!pool)
+		return kIOReturnUnsupported;
+	if (!rgfxPoolTakeLength(length))
+		return kIOReturnBadArgument;
+	RgfxPoolTake take = {};
+	take.context = context;
+	take.length = length;
+	RgfxPoolBlock answer = {};
+	UInt32 answered = 0;
+	// The host answers each take of an open context, and the context's close waits for this ask
+	// (RgfxAskGate.hpp): a take that waits for the host to add memory to the pool waits as long.
+	IOReturn r = postLifecycle(RGFX_CMD_POOL_TAKE, &take, sizeof(take), RGFX_EVT_POOL_BLOCK,
+	                           &answer, sizeof(answer), &answered, nullptr,
+	                           ReimsGraphics::kLifecycleNoDeadline);
+	if (r != kIOReturnSuccess)
+		return r;
+	if (!rgfxPoolAnswerWhole(answered)) {
+		IOLog("RgfxAccelerator: context %u's pool take of 0x%llx bytes: an answer of %u bytes\n",
+		      context, length, answered);
+		return kIOReturnInternalError;
+	}
+	switch (answer.status) {
+	case RGFX_STATUS_OK:
+		break;
+	case RGFX_STATUS_REFUSED:
+		return kIOReturnNoMemory;
+	case RGFX_STATUS_INVALID_ARGUMENT:
+		return kIOReturnBadArgument;
+	default:
+		IOLog("RgfxAccelerator: context %u's pool take of 0x%llx bytes: status %u\n", context,
+		      length, answer.status);
+		return kIOReturnError;
+	}
+	const UInt64 poolLength = __atomic_load_n(&state.poolLength, __ATOMIC_ACQUIRE);
+	if (!rgfxPoolAnswerFits(poolLength, length, answer.pool_offset, answer.length)) {
+		IOLog("RgfxAccelerator: context %u's pool take of 0x%llx bytes: answered 0x%llx bytes at "
+		      "0x%llx of a pool of 0x%llx bytes, which it does not map\n",
+		      context, length, answer.length, answer.pool_offset, poolLength);
+		return kIOReturnInternalError;
+	}
+	// The block's own range in the process, write-back as the device reads the pool. The kernel
+	// maps no byte of it: the host zeroed it at the take.
+	IOMemoryMap *map = pool->createMappingInTask(task, 0, kIOMapAnywhere | kIOMapCopybackCache,
+	                                             answer.pool_offset, answer.length);
+	if (!map) {
+		IOLog("RgfxAccelerator: context %u's pool block of 0x%llx bytes at 0x%llx: the process "
+		      "got no mapping of it, and it is given back\n",
+		      context, answer.length, answer.pool_offset);
+		givePoolBlock(context, answer.pool_offset, answer.length);
+		return kIOReturnNoMemory;
+	}
+	*block = {answer.pool_offset, answer.length, map};
+	// The host's GPU address for it, where the kext took RGFX_FEATURE_POOL_ADDRESSES: 0 otherwise,
+	// as the host answers then.
+	if (featureWord() & RGFX_FEATURE_POOL_ADDRESSES)
+		*gpuAddress = answer.gpu_address;
+	return kIOReturnSuccess;
+}
+
+IOReturn RgfxAccelerator::givePoolBlock(UInt32 context, UInt64 offset, UInt64 length)
+{
+	RgfxPoolGive give = {};
+	give.context = context;
+	give.pool_offset = offset;
+	give.length = length;
+	// Its COMPLETE no thread waits for: the host takes the block back once the context's command
+	// buffers committed before it have finished.
+	return postLifecycle(RGFX_CMD_POOL_GIVE, &give, sizeof(give), 0, nullptr, 0, nullptr, nullptr,
+	                     0);
+}
+
+IOReturn RgfxAccelerator::takePrivateBlock(UInt32 context, UInt64 length, UInt64 *gpuAddress,
+                                           UInt64 *blockLength)
+{
+	*gpuAddress = 0;
+	*blockLength = 0;
+	if (!(featureWord() & RGFX_FEATURE_PRIVATE_BLOCKS))
+		return kIOReturnUnsupported;
+	if (!rgfxPrivateTakeLength(length))
+		return kIOReturnBadArgument;
+	RgfxPrivateTake take = {};
+	take.context = context;
+	take.length = length;
+	RgfxPrivateBlock answer = {};
+	UInt32 answered = 0;
+	// The host answers each take of an open context, and the context's close waits for this ask
+	// (RgfxAskGate.hpp), as a pool take's: one whose block waits for device memory waits as long.
+	IOReturn r = postLifecycle(RGFX_CMD_PRIVATE_TAKE, &take, sizeof(take),
+	                           RGFX_EVT_PRIVATE_BLOCK, &answer, sizeof(answer), &answered,
+	                           nullptr, ReimsGraphics::kLifecycleNoDeadline);
+	if (r != kIOReturnSuccess)
+		return r;
+	if (answered < sizeof(answer)) {
+		IOLog("RgfxAccelerator: context %u's Private take of 0x%llx bytes: an answer of %u "
+		      "bytes\n",
+		      context, length, answered);
+		return kIOReturnInternalError;
+	}
+	switch (answer.status) {
+	case RGFX_STATUS_OK:
+		break;
+	case RGFX_STATUS_REFUSED:
+		return kIOReturnNoMemory;
+	case RGFX_STATUS_INVALID_ARGUMENT:
+		return kIOReturnBadArgument;
+	default:
+		IOLog("RgfxAccelerator: context %u's Private take of 0x%llx bytes: status %u\n", context,
+		      length, answer.status);
+		return kIOReturnError;
+	}
+	if (!rgfxPrivateAnswerFits(length, answer.gpu_address, answer.length)) {
+		IOLog("RgfxAccelerator: context %u's Private take of 0x%llx bytes: answered 0x%llx bytes "
+		      "at 0x%llx, which is no block for it: it is given back\n",
+		      context, length, answer.length, answer.gpu_address);
+		givePrivateBlock(context, answer.gpu_address, answer.length);
+		return kIOReturnInternalError;
+	}
+	*gpuAddress = answer.gpu_address;
+	*blockLength = answer.length;
+	return kIOReturnSuccess;
+}
+
+IOReturn RgfxAccelerator::givePrivateBlock(UInt32 context, UInt64 gpuAddress, UInt64 length)
+{
+	if (!(featureWord() & RGFX_FEATURE_PRIVATE_BLOCKS))
+		return kIOReturnUnsupported;
+	RgfxPrivateGive give = {};
+	give.context = context;
+	give.gpu_address = gpuAddress;
+	give.length = length;
+	// Its COMPLETE no thread waits for: the host takes the block back once the context's command
+	// buffers committed before it have finished, or refuses it, and the context's close gives
+	// back any block it kept.
+	return postLifecycle(RGFX_CMD_PRIVATE_GIVE, &give, sizeof(give), 0, nullptr, 0, nullptr,
+	                     nullptr, 0);
 }
 
 // MARK: - Doorbell pages
@@ -1224,14 +1657,25 @@ IOReturn RgfxAccelerator::allocBlock(RgfxAcceleratorUserClient *owner, UInt32 co
 		// ring or a queue's. The block is pinned until then, so no free overtakes either. Its
 		// bytes from `writeCombinedFrom` are the ones the process only writes (a submission
 		// ring's data, command buffers' bodies, a library's staging chunks), mapped
-		// write-combined: an AMD host applies the guest's memory type, and the region's pages,
-		// which are no RAM of the guest's, are mapped uncached for any other ask (xnu's pmap
-		// sets PCD on every page it does not manage). The process fences its stores before it
+		// write-combined, the rest write-back: on x86-64 through the guest PAT's entry 2, which
+		// xnu's pmap gives every page it does not manage (PCD) for any other ask, and which the
+		// kext sets to write-back (RgfxPat.hpp). The process fences its stores before it
 		// publishes them.
-		const UInt64 combined = rgfxWindowWriteBackPart(size, bytes, writeCombinedFrom);
-		IOReturn posted = combined ? owner->mapSpan(pin.offset, combined) : kIOReturnSuccess;
-		if (posted == kIOReturnSuccess && combined < bytes)
-			posted = owner->mapSpan(pin.offset + combined, bytes - combined, true);
+		// Each span is zeroed before the window maps it, in the mode the window maps it with:
+		// the block's bytes are whatever its last holder, of any context, left in them
+		// (RgfxBlockZero.hpp). A span the kernel would not map for the zeros fails the grant.
+		RgfxZeroSpan spans[2];
+		const uint32_t n = rgfxBlockZeroSpans(pin.offset, size, bytes, writeCombinedFrom,
+		                                      state.combinedRegion != nullptr, spans);
+		UInt64 mapNs = 0, storeNs = 0;
+		const UInt64 zeroFrom = mach_absolute_time();
+		bool zeroed = true;
+		for (uint32_t i = 0; i < n && zeroed; i++)
+			zeroed = zeroSpan(region, spans[i], &mapNs, &storeNs);
+		const UInt64 zeroNs = nanosSince(zeroFrom, mach_absolute_time());
+		IOReturn posted = zeroed ? kIOReturnSuccess : kIOReturnNoMemory;
+		for (uint32_t i = 0; i < n && posted == kIOReturnSuccess; i++)
+			posted = owner->mapSpan(spans[i].offset, spans[i].length, spans[i].writeCombined);
 		if (posted == kIOReturnSuccess) {
 			RgfxBlockGrant grant = {};
 			grant.context = context;
@@ -1241,6 +1685,8 @@ IOReturn RgfxAccelerator::allocBlock(RgfxAcceleratorUserClient *owner, UInt32 co
 			                       nullptr, nullptr, 0);
 		}
 		IOLockLock(contextLock);
+		rgfxZeroNote(zeroStats, rgfxBlockZeroKind(size, writeCombinedFrom), bytes, zeroNs, mapNs,
+		             storeNs, zeroed);
 		if (posted == kIOReturnSuccess) {
 			rgfxBlockUnpin(blockTable, pin);
 		} else {
@@ -1249,6 +1695,7 @@ IOReturn RgfxAccelerator::allocBlock(RgfxAcceleratorUserClient *owner, UInt32 co
 			rgfxBlockDrop(blockTable, pin);
 		}
 		IOLockUnlock(contextLock);
+		noteZeroing();
 		return posted;
 	}
 	case kRgfxBlockNoSpace:
@@ -1421,6 +1868,9 @@ IOMemoryDescriptor *wirePlane(task_t task, UInt64 address, UInt64 length, RgfxPa
 	    IOMemoryDescriptor::withAddressRange(address, length, kIODirectionOutIn, task);
 	if (!md)
 		return nullptr;
+#if defined(__x86_64__)
+	faultTopDown(task, address, length);
+#endif
 	if (md->prepare(kIODirectionOutIn) != kIOReturnSuccess) {
 		md->release();
 		return nullptr;
@@ -1459,6 +1909,61 @@ IOReturn refuseCopy(RgfxCopyRefusal why, UInt64 length, UInt64 size, IOReturn r)
 	return r;
 }
 
+// Where the device caches every surface (cacheEvery): the asks in place refused, by why, and the
+// copy blocks made and held again, each a surface's second copy beside its device cache, which
+// its other holders' GPU work does not see but through the surface's pages. Atomic; the first of
+// each reason, and the first copy block made, logged, and all on the dormancy line.
+UInt64 inPlaceRefused[kRgfxCopyRefusals];
+uint32_t inPlaceRefusalsLogged;
+UInt64 fallbackCopiesMade;
+UInt64 fallbackCopiesHeld;
+uint32_t fallbackCopyLogged;
+
+// The sum of the fallback counts, which moves wherever one does.
+UInt64 fallbackSum()
+{
+	UInt64 sum = __atomic_load_n(&fallbackCopiesMade, __ATOMIC_RELAXED) +
+	             __atomic_load_n(&fallbackCopiesHeld, __ATOMIC_RELAXED);
+	for (UInt32 i = 0; i < kRgfxCopyRefusals; i++)
+		sum += __atomic_load_n(&inPlaceRefused[i], __ATOMIC_RELAXED);
+	return sum;
+}
+
+// The asking process gets no block in place of a surface of `length` bytes, block `size`, for
+// `why`, where the device caches every surface: counted, logged the first time a reason refuses
+// one, out of the contexts' lock. Its process then copies the surface. Answers `r`.
+IOReturn refuseInPlace(RgfxCopyRefusal why, UInt64 length, UInt64 size, IOReturn r)
+{
+	__atomic_fetch_add(&inPlaceRefused[why], 1, __ATOMIC_RELAXED);
+	if (rgfxCopyRefusalFirst(&inPlaceRefusalsLogged, why)) {
+		char name[32] = {};
+		proc_name(proc_selfpid(), name, sizeof(name));
+		IOLog("RgfxAccelerator: %s[%d] gets no block in place of a surface of %llu bytes (block "
+		      "%llu bytes, 0x%x): %s; the device caches every surface, and the process copies "
+		      "this one in a copy block (the first refusal of this kind)\n",
+		      name, proc_selfpid(), length, size, r, rgfxCopyRefusalName(why));
+	}
+	noteDormant();
+	return r;
+}
+
+// A copy block of a plane of `length` bytes, block `size`, was made for the asking process, or
+// held again (`made` false), where the device caches every surface: counted, the first made
+// logged, out of the contexts' lock.
+void noteFallbackCopy(bool made, UInt64 length, UInt64 size)
+{
+	__atomic_fetch_add(made ? &fallbackCopiesMade : &fallbackCopiesHeld, 1, __ATOMIC_RELAXED);
+	if (made && rgfxCopyRefusalFirst(&fallbackCopyLogged, 0)) {
+		char name[32] = {};
+		proc_name(proc_selfpid(), name, sizeof(name));
+		IOLog("RgfxAccelerator: fallback copy: %s[%d] takes a copy block of a plane of %llu "
+		      "bytes (block %llu bytes), a second copy beside the surface's device cache, as "
+		      "the device caches every surface (the first; the dormancy line counts them)\n",
+		      name, proc_selfpid(), length, size);
+	}
+	noteDormant();
+}
+
 // A chunked pages block refused for `why`, with `made` of `count` chunks taken: logged the first
 // time, the process then taking plain pages. Answers kIOReturnNoMemory.
 IOReturn refuseChunks(const char *why, UInt32 made, UInt32 count)
@@ -1495,6 +2000,86 @@ void unwire(void *pages)
 		md->complete(md->getDirection());
 		md->release();
 	}
+}
+
+// Whether a block of the kext's holding a wire for writing covers a byte of the `count` runs at
+// `runs`, sorted and apart (rgfxRunsSorted): a pages block's of writable memory or a chunked one's,
+// the pages of a surface block kept for the host, or an in-place surface block's runs. A wire of
+// no kind known here, or one with a byte of no segment, counts as covering them. Under
+// contextLock, which keeps every wire in the table from going (each is unwired once out of it).
+bool writableBlockMeets(const RgfxPageRun *runs, uint32_t count)
+{
+	for (uint32_t i = 0; i < blockTable.count; i++) {
+		OSObject *held = static_cast<OSObject *>(blockTable.blocks[i].wired);
+		if (!held)
+			continue;
+		IOMemoryMap *map = OSDynamicCast(IOMemoryMap, held);
+		IOMemoryDescriptor *md =
+		    map ? map->getMemoryDescriptor() : OSDynamicCast(IOMemoryDescriptor, held);
+		if (!md)
+			return true;
+		// Wired for the device's reads alone (kIODirectionOut): read-only memory's.
+		if (!(md->getDirection() & kIODirectionIn))
+			continue;
+		const IOByteCount length = md->getLength();
+		for (IOByteCount at = 0; at < length;) {
+			IOByteCount n = 0;
+			const addr64_t phys = md->getPhysicalSegment(at, &n, kIOMemoryMapperNone);
+			if (!phys || !n || rgfxRunsMeet(runs, count, phys, n))
+				return true;
+			at += n;
+		}
+	}
+	if (!surfaceTable.entries)
+		return false;
+	for (uint32_t i = 0; i < surfaceTable.capacity; i++) {
+		const RgfxSurfaceEntry &e = surfaceTable.entries[i];
+		if (!e.used || !e.inPlace || !e.runs)
+			continue;
+		for (uint32_t r = 0; r < e.runCount; r++)
+			if (rgfxRunsMeet(runs, count, e.runs[r].address, e.runs[r].length))
+				return true;
+	}
+	return false;
+}
+
+// Whether the `length` bytes `md` holds, a sole holder's memory wired for reading (pagesBlock),
+// may take a block marked unchanging: no pages block of writable memory is being made
+// (writableMakes), and no block of the kext's holding a wire for writing covers a page of them
+// (writableBlockMeets). A wire holds no reference to the memory it wires, so the bundle's count
+// leaves these out; a writable wire made from here on is refused the pages, whose mapping's
+// maximum protection holds no write (RgfxPagesBlock.hpp). Their runs are sorted and made apart in
+// memory of their own first; false where it could not be had. The first refusal is logged.
+bool soleHolderAlone(IOMemoryDescriptor *md, UInt64 length)
+{
+	auto segment = [md](uint64_t at, uint64_t *bytes) -> uint64_t {
+		IOByteCount n = 0;
+		const addr64_t phys = md->getPhysicalSegment(at, &n, kIOMemoryMapperNone);
+		*bytes = n;
+		return phys;
+	};
+	const uint32_t count = rgfxPagesRuns(length, segment, nullptr, 0);
+	const vm_size_t listBytes = static_cast<vm_size_t>(count) * sizeof(RgfxPageRun);
+	RgfxPageRun *runs = count ? static_cast<RgfxPageRun *>(IOMalloc(listBytes)) : nullptr;
+	bool alone = runs && rgfxPagesRuns(length, segment, runs, count) == count;
+	if (alone) {
+		const uint32_t apart = rgfxRunsSorted(runs, count);
+		IOLockLock(contextLock);
+		alone = writableMakes == 0 && !writableBlockMeets(runs, apart);
+		IOLockUnlock(contextLock);
+	}
+	if (runs)
+		IOFree(runs, listBytes);
+	static char refused;
+	if (!alone && rgfxFirstCalls(&refused, 0, 1)) {
+		char name[32] = {};
+		proc_name(proc_selfpid(), name, sizeof(name));
+		IOLog("RgfxAccelerator: %s[%d]'s sole holder's pages block of 0x%llx bytes is refused: a "
+		      "writable block of the kext's covers its pages, or one is being made; it takes a "
+		      "read-only block (the first refusal)\n",
+		      name, proc_selfpid(), length);
+	}
+	return alone;
 }
 
 // Writes the `count` runs of `runs` at region offset `at` (page aligned) for the device, through a
@@ -1603,18 +2188,70 @@ bool trimDormant()
 	RgfxDormantCause why = kRgfxDormantCauses;
 	for (int32_t i; (i = rgfxSurfaceOverCaps(surfaceTable, dormantMaxBytes, &why)) >= 0;)
 		release |= letGoDormant(static_cast<UInt32>(i), why);
-	// The deferred ones past half the device's budget for them.
-	for (int32_t i; (i = rgfxSurfaceOverDeferredCap(surfaceTable, deferredBudget / 2, &why)) >= 0;)
+	// The deferred ones past the smaller of half the device's budget for them and the dormant
+	// bytes' cap.
+	const uint64_t deferredCap = rgfxSurfaceDormantDeferredCap(deferredBudget, dormantMaxBytes);
+	for (int32_t i; (i = rgfxSurfaceOverDeferredCap(surfaceTable, deferredCap, &why)) >= 0;)
 		release |= letGoDormant(static_cast<UInt32>(i), why);
 	return release;
 }
 
+// Arms the age timer for the next dormant block to age (rgfxSurfaceNextAge), where it is not
+// armed for a later time: a block that sleeps later ages later, and a block held again or let go
+// before its age leaves the timer as it was, whose run finds none aged and arms it for the next
+// (ageTimerFired). Where none waits to age, nothing is armed. Under contextLock.
+void armAge(UInt64 now)
+{
+	if (ageArmedAt > now)
+		return;
+	UInt64 at = 0;
+	ageArmedAt = rgfxSurfaceNextAge(surfaceTable, now, dormantAge, &at) ? at : 0;
+	if (ageArmedAt)
+		thread_call_enter_delayed(ageTimer, ageArmedAt);
+}
+
+// The dormant entry `i` goes for its age. One whose release copies its cache into its pages
+// (`written`: the GPU wrote it since its last copy, a deferred one's pages named first for it) is
+// the one such in flight (agePace) until its answer. Where clients of its surface are left, the
+// release worker's sample of them takes it. Under contextLock, on the release worker; whether a
+// release is to be posted.
+bool ageDormant(UInt32 i, bool written, UInt64 now)
+{
+	RgfxSurfaceEntry &e = surfaceTable.entries[i];
+	const UInt64 offset = e.offset;
+	uint64_t window = 0;
+	nanoseconds_to_absolutetime(static_cast<uint64_t>(kDormantLogMs) * 1000000ull, &window);
+	if (now - agedNamedAt >= window) {
+		agedNamedAt = now;
+		agedNamedCount = 0;
+	}
+	// IOSurface's client count loads a field and takes no lock (rgfxSurfaceLocksFresh); the
+	// surface is retained, the sample's own, only where clients are left, so the retain changes
+	// no release's flags (rgfxSurfaceCacheReleaseFlags), and it is released before any release
+	// is posted.
+	OSObject *surface = static_cast<OSObject *>(e.surface);
+	if (surface && e.surfaceId && agedNamedCount < kAgedNamed && agedClientCount < kAgedNamed &&
+	    rgfxIOSurfaceClientCount(surface) > 0) {
+		surface->retain();
+		agedClients[agedClientCount++] = {surface, e.surfaceId, e.length, e.deferred, written};
+		agedNamedCount++;
+	}
+	const bool release = letGoDormant(i, kRgfxDormantAged, written);
+	if (release && written) {
+		agePace = offset;
+		dormantStats.agedWritten++;
+	}
+	return release;
+}
+
 // The dormant blocks their surfaces asked to go (rgfxSurfaceCacheLetGoOf) go, and the others
-// take whether their surfaces are volatile. Under contextLock; whether a release is to be
-// posted.
-bool reapDormant()
+// take whether their surfaces are volatile; on the release worker (`aging`), those that slept
+// kRgfxDormantAgeMs go too (ageDormant), those whose releases copy one at a time. Then the age
+// timer is armed for the next to age. Under contextLock; whether a release is to be posted.
+bool reapDormant(bool aging)
 {
 	bool release = false;
+	const UInt64 now = mach_absolute_time();
 	for (UInt32 i = 0; surfaceTable.dormantCount && i < surfaceTable.capacity; i++) {
 		RgfxSurfaceEntry &e = surfaceTable.entries[i];
 		if (!e.used || !e.dormant || e.pending)
@@ -1624,8 +2261,70 @@ bool reapDormant()
 		e.purgeable = purgeable;
 		if (why < kRgfxDormantCauses)
 			release |= letGoDormant(i, static_cast<RgfxDormantCause>(why), written);
+		else if (aging && rgfxSurfaceAged(e, now, dormantAge) && !(written && agePace))
+			release |= ageDormant(i, written, now);
 	}
+	armAge(now);
 	return release;
+}
+
+// A diagnostic: logs, for each dormant block let go for its age with clients of its surface left
+// that the release worker sampled (ageDormant), which processes with a context of the accelerator
+// open find its surface by its ID, and releases the sample's retain of it. A process with no
+// context open is not looked in, so it may name fewer processes than the surface has clients. Out
+// of every lock, on the release worker.
+void nameAgedClients(RgfxAccelerator *accel)
+{
+	AgedClient aged[kAgedNamed];
+	IOLockLock(contextLock);
+	const UInt32 n = agedClientCount;
+	for (UInt32 i = 0; i < n; i++)
+		aged[i] = agedClients[i];
+	agedClientCount = 0;
+	IOLockUnlock(contextLock);
+	if (!n)
+		return;
+	// The accelerator's clients, gathered (retained) first, so none goes while they are walked.
+	OSArray *clients = OSArray::withCapacity(16);
+	OSIterator *it = clients ? accel->getClientIterator() : nullptr;
+	if (it) {
+		do {
+			it->reset();
+			clients->flushCollection();
+			while (OSObject *o = it->getNextObject())
+				if (OSDynamicCast(RgfxAcceleratorUserClient, o))
+					clients->setObject(o);
+		} while (!it->isValid());
+		it->release();
+	}
+	const unsigned count = clients ? clients->getCount() : 0;
+	for (UInt32 i = 0; i < n; i++) {
+		char names[384] = "";
+		UInt32 looked = 0, found = 0;
+		for (unsigned c = 0; c < count; c++) {
+			auto *client = static_cast<RgfxAcceleratorUserClient *>(clients->getObject(c));
+			bool asked = false;
+			OSObject *surface = client->lookupSurfaceOfProcess(aged[i].surfaceId, &asked);
+			looked += asked;
+			if (surface == aged[i].surface) {
+				const OSString *who =
+				    OSDynamicCast(OSString, client->getProperty(kIOUserClientCreatorKey));
+				if (found++)
+					strlcat(names, "; ", sizeof(names));
+				strlcat(names, who ? who->getCStringNoCopy() : "?", sizeof(names));
+			}
+			OSSafeReleaseNULL(surface);
+		}
+		IOLog("RgfxAccelerator: a dormant block let go for its age: IOSurface %u, %llu KiB, %s%s, "
+		      "%d clients, %d retains (this line's own among them); its ID finds it in %u of the "
+		      "%u contexts open: %s\n",
+		      aged[i].surfaceId, aged[i].bytes >> 10, aged[i].deferred ? "deferred" : "wired",
+		      aged[i].written ? ", the GPU's writes copied" : "",
+		      rgfxIOSurfaceClientCount(aged[i].surface), aged[i].surface->getRetainCount(), found,
+		      looked, found ? names : "none");
+		aged[i].surface->release();
+	}
+	OSSafeReleaseNULL(clients);
 }
 
 // Logs what the releases took (ReleaseStats), where more were answered and kReleaseLogMs passed
@@ -1664,13 +2363,67 @@ void noteReleases()
 		releaseStats.loggedAt = now;
 	}
 	IOLockUnlock(contextLock);
-	if (log)
-		IOLog("RgfxAccelerator: releases: %llu answered (%llu kept, %llu late), %u in flight at "
-		      "most; freed to answered p50 %llu us, p99 %llu us, max %llu us; dormant reaps %llu, "
-		      "waited p50 %llu us, p99 %llu us, max %llu us; room waits %llu (%llu found none); "
-		      "write-back waits %llu (%llu late)\n",
-		      count, kept, late, inFlight, p50 / 1000, p99 / 1000, most / 1000, reaps,
-		      r50 / 1000, r99 / 1000, rmost / 1000, waits, failed, writeBacks, writeBacksLate);
+	if (!log)
+		return;
+	// The CPU locks that slept for a release's answer (RgfxReleaseLockWaits), out of contextLock.
+	uint64_t lockWaits = 0, lockMostUs = 0;
+	rgfxSurfaceLocksReleaseWaits(&lockWaits, &lockMostUs);
+	IOLog("RgfxAccelerator: releases: %llu answered (%llu kept, %llu late), %u in flight at most; "
+	      "freed to answered p50 %llu us, p99 %llu us, max %llu us; dormant reaps %llu, waited "
+	      "p50 %llu us, p99 %llu us, max %llu us; room waits %llu (%llu found none); write-back "
+	      "waits %llu (%llu late); lock waits on a release %llu (longest %llu.%03llu ms)\n",
+	      count, kept, late, inFlight, p50 / 1000, p99 / 1000, most / 1000, reaps, r50 / 1000,
+	      r99 / 1000, rmost / 1000, waits, failed, writeBacks, writeBacksLate, lockWaits,
+	      lockMostUs / 1000, lockMostUs % 1000);
+}
+
+// Logs what zeroing new blocks took (zeroStats), by kind: how many, their KiB, and the time each
+// took, mean, p50, p99 and the most; then of every kind the time in the kernel mappings and in the
+// stores, and the grants that failed for a span not mapped. Where more were zeroed and kZeroLogMs
+// passed since the last line. Not under contextLock.
+void noteZeroing()
+{
+	if (!contextLock)
+		return;
+	const uint64_t now = mach_absolute_time();
+	uint64_t interval = 0;
+	nanoseconds_to_absolutetime(static_cast<uint64_t>(kZeroLogMs) * 1000000ull, &interval);
+	struct Kind {
+		UInt64 count, kib, mean, p50, p99, most;
+	} k[kRgfxZeroKinds] = {};
+	UInt64 mapUs = 0, storeUs = 0, failed = 0;
+	IOLockLock(contextLock);
+	const UInt64 count = rgfxZeroCount(zeroStats);
+	const bool log = count != zeroStats.loggedCount && now - zeroStats.loggedAt >= interval;
+	if (log) {
+		for (UInt32 i = 0; i < kRgfxZeroKinds; i++) {
+			const RgfxLatency &l = zeroStats.took[i];
+			k[i] = {l.count,
+			        zeroStats.bytes[i] >> 10,
+			        l.count ? zeroStats.ns[i] / l.count : 0,
+			        rgfxLatencyPercentile(l, 500),
+			        rgfxLatencyPercentile(l, 990),
+			        l.maxNs};
+		}
+		mapUs = zeroStats.mapNs / 1000;
+		storeUs = zeroStats.storeNs / 1000;
+		failed = zeroStats.failed;
+		zeroStats.loggedCount = count;
+		zeroStats.loggedAt = now;
+	}
+	IOLockUnlock(contextLock);
+	if (!log)
+		return;
+	static const char *const names[kRgfxZeroKinds] = {"bodies", "split", "write-back",
+	                                                  "surface copies", "surface headers"};
+	for (UInt32 i = 0; i < kRgfxZeroKinds; i++)
+		if (k[i].count)
+			IOLog("RgfxAccelerator: zeroed blocks, %s: %llu (%llu KiB), each mean %llu ns, p50 "
+			      "%llu ns, p99 %llu ns, max %llu ns\n",
+			      names[i], k[i].count, k[i].kib, k[i].mean, k[i].p50, k[i].p99, k[i].most);
+	IOLog("RgfxAccelerator: zeroed blocks: %llu in all, %llu us in mappings, %llu us in stores, %llu "
+	      "not mapped\n",
+	      count, mapUs, storeUs, failed);
 }
 
 // The most WindowServer's blocks came to at the last line of noteReserve. Under contextLock.
@@ -1726,25 +2479,51 @@ void noteDormant()
 	UInt64 carries[kRgfxCarryOutcomes] = {};
 	if (deferCarries)
 		rgfxSurfaceCacheCarries(carries);
+	const UInt64 fallback = cacheEvery ? fallbackSum() : 0;
+	const UInt64 cacheTables = cacheEvery ? rgfxSurfaceCacheGrown() : 0;
 	IOLockLock(contextLock);
 	const bool log = (dormantStats.changes != dormantStats.loggedChanges ||
-	                  noRoom != dormantStats.loggedNoRoom) &&
+	                  noRoom != dormantStats.loggedNoRoom ||
+	                  fallback != dormantStats.loggedFallback) &&
 	                 now - dormantStats.loggedAt >= interval;
 	const DormantStats d = dormantStats;
 	const UInt32 count = surfaceTable.dormantCount;
 	const UInt64 bytes = surfaceTable.dormantBytes;
+	const UInt32 entries = surfaceTable.capacity;
 	if (log) {
 		dormantStats.loggedChanges = dormantStats.changes;
 		dormantStats.loggedNoRoom = noRoom;
+		dormantStats.loggedFallback = fallback;
 		dormantStats.loggedAt = now;
 	}
 	IOLockUnlock(contextLock);
+	// Where the device caches every surface: the copy blocks beside the surfaces' device caches,
+	// the asks in place refused by why, and how far the tables grew.
+	if (log && cacheEvery) {
+		UInt64 r[kRgfxCopyRefusals] = {};
+		for (UInt32 i = 0; i < kRgfxCopyRefusals; i++)
+			r[i] = __atomic_load_n(&inPlaceRefused[i], __ATOMIC_RELAXED);
+		IOLog("RgfxAccelerator: every surface cached: fallback copy blocks %llu made, %llu held "
+		      "again; asks in place refused: %llu uncacheable, %llu no device cache, %llu by the "
+		      "device, %llu no room, %llu table full, %llu not mapped, %llu share not posted, "
+		      "%llu pages not wired, %llu of another shape or mode, %llu holders; grown: %llu "
+		      "chunks of the surface table (%u entries), %llu blocks' holds, %llu cached-surface "
+		      "tables\n",
+		      __atomic_load_n(&fallbackCopiesMade, __ATOMIC_RELAXED),
+		      __atomic_load_n(&fallbackCopiesHeld, __ATOMIC_RELAXED),
+		      r[kRgfxCopyRefusedUncacheable], r[kRgfxCopyRefusedNoCache], r[kRgfxCopyRefusedHost],
+		      r[kRgfxCopyRefusedRoom], r[kRgfxCopyRefusedTable], r[kRgfxCopyRefusedMap],
+		      r[kRgfxCopyRefusedShare], r[kRgfxCopyRefusedPages],
+		      r[kRgfxCopyRefusedShape] + r[kRgfxCopyRefusedDiffers], r[kRgfxCopyRefusedHolders],
+		      d.tableChunks, entries, d.holdsGrown, cacheTables);
+	}
 	if (log)
 		IOLog("RgfxAccelerator: dormant surface blocks: %u held (%llu of %llu MiB); %llu slept, "
 		      "%llu revived; let go: %llu purged (%llu with a cache written), %llu made "
 		      "empty, %llu with no client at sleep, %llu past the count, %llu past the "
 		      "bytes, %llu for a table entry, %llu for the region's room (%llu of these "
-		      "volatile), %llu asked otherwise, %llu past the deferred bytes; %llu released with "
+		      "volatile), %llu asked otherwise, %llu past the deferred bytes, %llu for their age "
+		      "(%llu with GPU writes no download copied, one at a time); %llu released with "
 		      "no client left (%llu with GPU writes no download copied), %llu of them held by "
 		      "the kext alone, as the host counts them (%llu with GPU writes no download copied; "
 		      "%llu taken again before the answer); %llu not cached: no room; %llu deferred "
@@ -1755,7 +2534,8 @@ void noteDormant()
 		      d.letGo[kRgfxDormantNoClients],
 		      d.letGo[kRgfxDormantCount], d.letGo[kRgfxDormantBytes],
 		      d.letGo[kRgfxDormantTableFull], d.letGo[kRgfxDormantNoSpace], d.volatileFirst,
-		      d.letGo[kRgfxDormantStale], d.letGo[kRgfxDormantDeferredBytes], d.unread,
+		      d.letGo[kRgfxDormantStale], d.letGo[kRgfxDormantDeferredBytes],
+		      d.letGo[kRgfxDormantAged], d.agedWritten, d.unread,
 		      d.unreadWritten, d.unheld, d.unheldWritten, retaken, noRoom, d.deferred,
 		      d.deferredRefused, d.deferredUnattached, d.foundBySurface);
 	// How the deferrals of surfaces whose asks listed resident pages ended (RgfxDeferCarry.hpp).
@@ -1782,7 +2562,7 @@ bool sleepBlock(RgfxSurfaceEntry &e, UInt32 context, OSObject **surface)
 	    !rgfxSurfaceCacheSleep(e.cache, &purgeable))
 		return false;
 	rgfxBlockSetContext(blockTable, e.offset, context);
-	rgfxSurfaceSleep(surfaceTable, e);
+	rgfxSurfaceSleep(surfaceTable, e, mach_absolute_time());
 	e.purgeable = purgeable;
 	e.pending = true;
 	*surface = static_cast<OSObject *>(e.surface);
@@ -1792,12 +2572,12 @@ bool sleepBlock(RgfxSurfaceEntry &e, UInt32 context, OSObject **surface)
 	return true;
 }
 
-// The BLOCK_UNSHARE of the block at `offset` (serial `serial`) that slept is posted: the entry
-// is no longer pending, and the dormant blocks past their caps, or asked to go meanwhile, go.
-// Its surface, `surface` (sleepBlock), is read for its clients once, out of the contexts' lock,
-// then released: one with none left, its last gone while the block was held, its op 5 then
-// letting nothing go, asks the block to go. Takes contextLock; whether a release is to be
-// posted.
+// The BLOCK_UNSHARE of the block at `offset` (serial `serial`) that slept is posted: the entry is
+// no longer pending, so it ages (armAge), and the dormant blocks past their caps, or asked to go
+// meanwhile, go. Its surface, `surface` (sleepBlock), is read for its clients once, out of the
+// contexts' lock, then released: one with none left, its last gone while the block was held, its
+// op 5 then letting nothing go, asks the block to go. Takes contextLock; whether a release is to
+// be posted.
 bool wakeSlept(UInt64 offset, UInt64 serial, OSObject *surface)
 {
 	if (surface && rgfxIOSurfaceClientCount(surface) == 0)
@@ -1827,9 +2607,12 @@ IOReturn RgfxAccelerator::acquireSurfaceBlock(RgfxAcceleratorUserClient *client,
 	if (inPlace && (!surfacePages || !region))
 		return kIOReturnUnsupported;
 	// A refused copy block says why, once a reason (refuseCopy); the bundle counts the refusals
-	// of blocks in place.
+	// of blocks in place, and so does the kext, by why, where the device caches every surface
+	// (refuseInPlace).
 	auto refused = [&](RgfxCopyRefusal why, IOReturn r) {
-		return inPlace ? r : refuseCopy(why, length, size, r);
+		if (inPlace)
+			return cacheEvery ? refuseInPlace(why, length, size, r) : r;
+		return refuseCopy(why, length, size, r);
 	};
 	if (!length || length > kMaxPlaneBytes || !size || size % kPage || size > 2 * kMaxPlaneBytes)
 		return refused(kRgfxCopyRefusedShape, kIOReturnBadArgument);
@@ -1837,6 +2620,11 @@ IOReturn RgfxAccelerator::acquireSurfaceBlock(RgfxAcceleratorUserClient *client,
 	// pages, which the device maps as they are.
 	if (inPlace ? address % kPage || length % kPage : size < length)
 		return refused(kRgfxCopyRefusedShape, kIOReturnBadArgument);
+	// Where the device caches every surface, a block in place is cached or not made: an ask that
+	// names no surface, or asks no cache (the bundle's video decoder's outputs where the host
+	// lands no picture in a cache), is refused before anything is posted.
+	if (inPlace && cacheEvery && (!surfaceId || !cacheable))
+		return refused(kRgfxCopyRefusedUncacheable, kIOReturnUnsupported);
 	RgfxSurfaceTable &table = surfaceTable;
 	// The asker's IOSurface, where the device caches surfaces: a new block of it waits for its
 	// pages' write-back (rgfxSurfaceCacheWritingBack), and a cached block in place of it, held or
@@ -1926,6 +2714,9 @@ IOReturn RgfxAccelerator::acquireSurfaceBlock(RgfxAcceleratorUserClient *client,
 	// When a new block began to wait for its surface's write-back, and whether it went on past
 	// its wait (rgfxCacheNewBlockStep).
 	uint64_t writeBackFrom = 0;
+	// Whether the wait for the previous block's write-back ended unanswered, and then whether the
+	// block goes on without it (rgfxCacheNewBlockStep).
+	bool writeBackGaveUp = false;
 	bool writeBackLate = false;
 	int32_t at = -1, slot = -1;
 	RgfxBlockPin pin = {};
@@ -2036,7 +2827,7 @@ IOReturn RgfxAccelerator::acquireSurfaceBlock(RgfxAcceleratorUserClient *client,
 			// not, found by its pages or not.
 			const RgfxNewBlockStep writeBack = rgfxCacheNewBlockStep(
 			    inPlace && !writeBackLate && rgfxSurfaceCacheWritingBack(asker.object),
-			    nanosSince(writeBackFrom, mach_absolute_time()) / 1000000);
+			    writeBackGaveUp);
 			if (writeBack == kRgfxNewBlockWait) {
 				if (!writeBackFrom) {
 					writeBackFrom = mach_absolute_time();
@@ -2046,10 +2837,8 @@ IOReturn RgfxAccelerator::acquireSurfaceBlock(RgfxAcceleratorUserClient *client,
 				if (release)
 					thread_call_enter(releaseCall);
 				release = false;
-				uint64_t until = 0;
-				nanoseconds_to_absolutetime(kRgfxWriteBackWaitMs * 1000000ull, &until);
 				IOLockUnlock(contextLock);
-				rgfxSurfaceCacheAwaitWriteBack(asker.object, writeBackFrom + until);
+				writeBackGaveUp = !rgfxSurfaceCacheAwaitWriteBack(this, asker.object);
 				IOLockLock(contextLock);
 				continue;
 			}
@@ -2067,6 +2856,21 @@ IOReturn RgfxAccelerator::acquireSurfaceBlock(RgfxAcceleratorUserClient *client,
 			// A new block: a dormant one gives its entry where the table is full, and the
 			// region's room where it has none, its release waited for a while, once.
 			slot = rgfxSurfaceFreeEntry(table);
+			// Where the device caches every surface, a full table grows by a chunk, its
+			// entries never moving, before a dormant block gives its entry.
+			if (slot < 0 && cacheEvery && rgfxSurfaceMayGrow(table)) {
+				const size_t bytes = sizeof(RgfxSurfaceEntry) * kRgfxSurfaceChunkEntries;
+				auto *chunk = static_cast<RgfxSurfaceEntry *>(IOMalloc(bytes));
+				if (chunk)
+					bzero(chunk, bytes);
+				if (rgfxSurfaceGrow(table, chunk)) {
+					dormantStats.tableChunks++;
+					dormantStats.changes++;
+					slot = rgfxSurfaceFreeEntry(table);
+				} else if (chunk) {
+					IOFree(chunk, bytes);
+				}
+			}
 			if (slot < 0) {
 				const int32_t oldest = rgfxSurfaceOldestDormant(table);
 				if (oldest >= 0) {
@@ -2122,6 +2926,22 @@ IOReturn RgfxAccelerator::acquireSurfaceBlock(RgfxAcceleratorUserClient *client,
 		if (own)
 			pages = nullptr;
 		RgfxSurfaceHoldResult held = rgfxSurfaceHold(e, client, context, pages);
+		// Where the device caches every surface, a block whose holds are full takes more, twice
+		// as many past the entry's own each time, rather than refuse the holder.
+		if (held == kRgfxSurfaceHoldFull && cacheEvery) {
+			const uint32_t more =
+			    e.holds.moreCapacity ? 2 * e.holds.moreCapacity : kRgfxSurfaceHolders;
+			auto *grown = static_cast<RgfxSurfaceHold *>(IOMalloc(sizeof(RgfxSurfaceHold) * more));
+			uint32_t oldCapacity = 0;
+			RgfxSurfaceHold *old = rgfxSurfaceGrowHolds(e, grown, more, &oldCapacity);
+			if (grown && old != grown) {
+				dormantStats.holdsGrown++;
+				dormantStats.changes++;
+				held = rgfxSurfaceHold(e, client, context, pages);
+			}
+			if (old)
+				IOFree(old, sizeof(RgfxSurfaceHold) * oldCapacity);
+		}
 		*block = {e.offset, e.size, e.serial, revived, e.cached};
 		IOReturn mapped = kIOReturnSuccess;
 		bool keptWire = false;
@@ -2149,6 +2969,7 @@ IOReturn RgfxAccelerator::acquireSurfaceBlock(RgfxAcceleratorUserClient *client,
 				return refused(kRgfxCopyRefusedMap, mapped);
 			if (held != kRgfxSurfaceHoldAgain)
 				return refused(kRgfxCopyRefusedHolders, kIOReturnNoResources);
+			// Another ask of the client's: its copy block is counted at its first.
 			return kIOReturnSuccess;
 		}
 		RgfxBlockGrant share = {};
@@ -2189,6 +3010,8 @@ IOReturn RgfxAccelerator::acquireSurfaceBlock(RgfxAcceleratorUserClient *client,
 		// The asker holds the surface: the processes see its clients counted anew.
 		if (posted == kIOReturnSuccess && block->cached)
 			rgfxSurfaceCacheNoteClients(block->offset);
+		if (posted == kIOReturnSuccess && !inPlace && cacheEvery)
+			noteFallbackCopy(false, length, size);
 		return posted == kIOReturnSuccess ? posted : refused(kRgfxCopyRefusedShare, posted);
 	}
 	if (made != kRgfxBlockOk) {
@@ -2222,8 +3045,16 @@ IOReturn RgfxAccelerator::acquireSurfaceBlock(RgfxAcceleratorUserClient *client,
 	*block = {offset, size, pin.serial, true, false};
 	// In the client's window, under the lock, so no let-go of the hold comes between: the part
 	// the processes map, never the runs. A block that is not goes back as if never made: the
-	// device was not told of it.
-	IOReturn mapped = client->mapSpan(offset, rgfxWindowSpanLength(size));
+	// device was not told of it. That part is zeroed first, as allocBlock's spans are: whatever
+	// the region's last holder of it left there, the surface's bytes reach it only from its
+	// holders' copies and from the device (RgfxBlockZero.hpp).
+	const RgfxZeroSpan span = rgfxSurfaceZeroSpan(offset, size);
+	UInt64 mapNs = 0, storeNs = 0;
+	const UInt64 zeroFrom = mach_absolute_time();
+	const bool zeroed = zeroSpan(region, span, &mapNs, &storeNs);
+	rgfxZeroNote(zeroStats, inPlace ? kRgfxZeroSurfaceHeader : kRgfxZeroSurfaceCopy,
+	             span.length, nanosSince(zeroFrom, mach_absolute_time()), mapNs, storeNs, zeroed);
+	IOReturn mapped = zeroed ? client->mapSpan(span.offset, span.length) : kIOReturnNoMemory;
 	if (mapped != kIOReturnSuccess) {
 		OSObject *deferredSurface = deferring ? static_cast<OSObject *>(e.surface) : nullptr;
 		client->unmapSpan(offset, rgfxWindowSpanLength(size));
@@ -2240,9 +3071,10 @@ IOReturn RgfxAccelerator::acquireSurfaceBlock(RgfxAcceleratorUserClient *client,
 	IOLockUnlock(contextLock);
 	if (writeBackLate)
 		IOLog("RGFX: WARN: IOSurface %u's new block 0x%llx goes on after %llu ms with its previous "
-		      "block's release unanswered: the host's copy of that block's cache into the pages "
-		      "may land over this block's\n",
-		      surfaceId, offset, kRgfxWriteBackWaitMs);
+		      "block's release unanswered, %s: the host's copy of that block's cache into the "
+		      "pages may land over this block's\n",
+		      surfaceId, offset, nanosSince(writeBackFrom, mach_absolute_time()) / 1000000,
+		      deviceAnswers() ? "its thread aborted" : "the device stopped");
 	// The device learns of the block before any process does; it is pinned until then, so no
 	// release overtakes the share. A block in place first hands the device its surface's pages,
 	// and goes as a share not posted goes where the device maps none of them: the process makes
@@ -2256,18 +3088,41 @@ IOReturn RgfxAccelerator::acquireSurfaceBlock(RgfxAcceleratorUserClient *client,
 	// older bundle's) stays in place, as every block of such a device did. Where the device asks
 	// nothing, a cached block's message carries the layout, which places its cache on the host
 	// (rgfxPagesCarryLayout).
+	// Where the device caches every surface, a block in place asks nothing: it is cached, or
+	// goes back as if never made, as one not mapped does, with nothing posted, and its asker
+	// copies the surface (unmade).
+	const bool asks = askCache && !cacheEvery;
+	auto unmade = [&] {
+		IOLockLock(contextLock);
+		client->unmapSpan(offset, rgfxWindowSpanLength(size));
+		rgfxBlockDrop(blockTable, pin);
+		rgfxSurfaceClear(table, e);
+		IOLockWakeup(contextLock, &surfaceTable, false);
+		IOLockUnlock(contextLock);
+		freeRuns(runs, count);
+		unwire(pages);
+		return refused(kRgfxCopyRefusedNoCache, kIOReturnNotReady);
+	};
+	// Why a block in place the device refused was not made, where it caches every surface.
+	RgfxCopyRefusal why = kRgfxCopyRefusedShare;
 	bool cached = false;
 	IOReturn posted = kIOReturnSuccess;
 	if (deferring) {
 		if (!deferSurfaceBlock(e, context, surfaceId, total, layout, task, address, resident,
-		                       &cached))
+		                       &cached)) {
+			if (cacheEvery && !cached)
+				return unmade();
 			posted = kIOReturnUnsupported;
+			why = kRgfxCopyRefusedHost;
+		}
 	} else {
-		const bool ask = inPlace && askCache && cacheable && surfaceId && layout;
-		cached = inPlace && !askCache && surfaceCache && cacheable && surfaceId &&
+		const bool ask = inPlace && asks && cacheable && surfaceId && layout;
+		cached = inPlace && !asks && surfaceCache && cacheable && surfaceId &&
 		         cacheSurface(e, task, surfaceId, offset);
+		if (inPlace && cacheEvery && !cached)
+			return unmade();
 		UInt32 status = RGFX_STATUS_OK;
-		const bool carried = rgfxPagesCarryLayout(layout != nullptr, ask, cached, askCache);
+		const bool carried = rgfxPagesCarryLayout(layout != nullptr, ask, cached, asks);
 		if (inPlace && !postSurfacePages(context, offset, total, size, length, runs, count,
 		                                 cached, carried ? layout : nullptr, &status)) {
 			if (ask && status == RGFX_STATUS_CACHE) {
@@ -2278,6 +3133,7 @@ IOReturn RgfxAccelerator::acquireSurfaceBlock(RgfxAcceleratorUserClient *client,
 					posted = kIOReturnUnsupported;
 			} else {
 				posted = kIOReturnUnsupported;
+				why = kRgfxCopyRefusedHost;
 			}
 		}
 	}
@@ -2318,7 +3174,9 @@ IOReturn RgfxAccelerator::acquireSurfaceBlock(RgfxAcceleratorUserClient *client,
 		thread_call_enter(releaseCall);
 	if (client->isWindowServer())
 		noteReserve();
-	return posted == kIOReturnSuccess ? posted : refused(kRgfxCopyRefusedShare, posted);
+	if (posted == kIOReturnSuccess && !inPlace && cacheEvery)
+		noteFallbackCopy(true, length, size);
+	return posted == kIOReturnSuccess ? posted : refused(why, posted);
 }
 
 void RgfxAccelerator::wakeReleases()
@@ -2374,7 +3232,7 @@ bool RgfxAccelerator::cacheSurface(RgfxSurfaceEntry &e, task_t task, uint32_t su
 	// The header's page, where the kext writes the surface's CPU generation for the processes.
 	IOMemoryMap *header = region->createMappingInTask(
 	    kernel_task, 0, kIOMapAnywhere | kIOMapCopybackCache, offset, kPage);
-	if (!header || !rgfxSurfaceCacheAdd(cache, surface, offset, surfaceId, header,
+	if (!header || !rgfxSurfaceCacheAdd(this, cache, surface, offset, surfaceId, header,
 	                                    kRgfxSurfaceCpuGenOffset)) {
 		if (header)
 			header->release();
@@ -2455,14 +3313,22 @@ bool RgfxAccelerator::deferSurfaceBlock(RgfxSurfaceEntry &e, UInt32 context, uin
 	if (uncached)
 		OSSafeReleaseNULL(header);
 	*cached = !uncached;
-	// Where the device answers which surfaces need a cache, the block asks with its surface's
-	// layout, at its deferral and at its naming: the host defers only a block that would need a
-	// cache whatever its pages, and a block whose pages it then takes in place is not cached.
-	const RgfxSurfacePagesLayout *asking = askCache ? layout : nullptr;
+	// Where the device caches every surface, a block not cached names no pages: the caller lets
+	// it go as if never made, nothing posted.
+	if (uncached && cacheEvery) {
+		OSSafeReleaseNULL(uncached);
+		return false;
+	}
+	// Where the device answers which surfaces need a cache, and does not cache every surface,
+	// the block asks with its surface's layout, at its deferral and at its naming: the host
+	// defers only a block that would need a cache whatever its pages, and a block whose pages it
+	// then takes in place is not cached.
+	const bool asks = askCache && !cacheEvery;
+	const RgfxSurfacePagesLayout *asking = asks ? layout : nullptr;
 	// Where the device asks nothing, a cached block's messages carry the surface's layout, which
 	// places its cache on the host (rgfxPagesCarryLayout).
 	const RgfxSurfacePagesLayout *carriedLayout =
-	    rgfxPagesCarryLayout(layout != nullptr, false, *cached, askCache) ? layout : nullptr;
+	    rgfxPagesCarryLayout(layout != nullptr, false, *cached, asks) ? layout : nullptr;
 	// A deferral that carries pages names them in its runs, past the part the processes map, in
 	// the room the block keeps for one run a page: one whose runs could not be written names its
 	// pages now, as a refused one does, nothing read of the carried pages.
@@ -2575,7 +3441,12 @@ RgfxPagesNaming RgfxAccelerator::attachSurfacePages(UInt32 context, UInt64 offse
                                                     bool *inPlace,
                                                     const RgfxSurfacePagesLayout *carriedLayout)
 {
-	if (length > memory->getLength() || memory->prepare(kIODirectionOutIn) != kIOReturnSuccess)
+	if (length > memory->getLength())
+		return kRgfxPagesNotNamed;
+#if defined(__x86_64__)
+	faultTopDown(memory, length);
+#endif
+	if (memory->prepare(kIODirectionOutIn) != kIOReturnSuccess)
 		return kRgfxPagesNotNamed;
 	UInt32 count = 0;
 	RgfxPageRun *runs = walkRuns(memory, 0, length, &count);
@@ -2675,7 +3546,8 @@ bool RgfxAccelerator::postSurfacePages(UInt32 context, UInt64 offset, UInt64 tot
 
 IOReturn RgfxAccelerator::postPages(UInt32 context, UInt64 offset, UInt64 total,
                                     UInt64 runsOffset, UInt64 length, UInt32 count, UInt32 flags,
-                                    UInt32 *status, const RgfxSurfacePagesLayout *layout)
+                                    UInt32 *status, const RgfxSurfacePagesLayout *layout,
+                                    UInt64 *gpuAddress)
 {
 	// The message, then where it has flags, the part that holds them, and where it has a layout,
 	// the layout.
@@ -2706,22 +3578,30 @@ IOReturn RgfxAccelerator::postPages(UInt32 context, UInt64 offset, UInt64 total,
 	const UInt32 bytes = layout  ? sizeof(message)
 	                     : flags ? RGFX_SURFACE_PAGES_LAYOUT_OFFSET
 	                             : sizeof(message.pages);
-	RgfxComplete answer = {};
+	// A COMPLETE, or for a pages block where the kext took IMPORT_ADDRESSES, an RgfxPagesAnswer,
+	// which carries the GPU address of the block's view (rgfxPagesAnswer); 0 where it took
+	// IMPORT_ADDRESSES_LATER too, the device answering before the view has one.
+	RgfxPagesAnswer answer = {};
 	UInt32 answered = 0;
 	IOReturn r = postLifecycle(RGFX_CMD_SURFACE_PAGES, &message, bytes, RGFX_EVT_COMPLETE,
-	                           &answer, sizeof(answer), &answered, nullptr, kQueueAnswerMs);
-	if (r == kIOReturnSuccess && answered < sizeof(answer))
+	                           &answer, sizeof(answer), &answered, nullptr,
+	                           ReimsGraphics::kLifecycleUntilAnswered);
+	UInt32 answeredStatus = 0;
+	UInt64 at = 0;
+	if (r == kIOReturnSuccess && !rgfxPagesAnswer(answer, answered, &answeredStatus, &at))
 		r = kIOReturnTimeout;
 	if (r != kIOReturnSuccess)
 		return r;
 	if (status)
-		*status = answer.status;
-	return answer.status == RGFX_STATUS_OK ? kIOReturnSuccess : kIOReturnUnsupported;
+		*status = answeredStatus;
+	if (gpuAddress)
+		*gpuAddress = at;
+	return answeredStatus == RGFX_STATUS_OK ? kIOReturnSuccess : kIOReturnUnsupported;
 }
 
 IOReturn RgfxAccelerator::pagesBlock(RgfxAcceleratorUserClient *client, UInt32 context,
-                                     task_t task, UInt64 address, UInt64 length, bool writable,
-                                     UInt64 *offset, UInt64 *size)
+                                     task_t task, UInt64 address, UInt64 length, UInt64 how,
+                                     UInt64 *offset, UInt64 *size, UInt64 *gpuAddress)
 {
 	if (!contextLock)
 		return kIOReturnNotReady;
@@ -2730,8 +3610,11 @@ IOReturn RgfxAccelerator::pagesBlock(RgfxAcceleratorUserClient *client, UInt32 c
 	if (!surfacePages || !region || !(featureWord() & RGFX_FEATURE_PAGES_BUFFERS))
 		return kIOReturnUnsupported;
 	// Read-only memory only where the host keeps the GPU's writes out of it: the GPU's writes
-	// would otherwise land in pages the process cannot write, a file's among them.
-	const RgfxPagesWiring wiring = rgfxPagesWiring(writable, featureWord());
+	// would otherwise land in pages the process cannot write, a file's among them; unchanging
+	// memory only where the host knows its mark.
+	const RgfxPagesWiring wiring = rgfxPagesWiring(how, featureWord());
+	if (wiring.access == RgfxPagesAccess::kBadArgument)
+		return kIOReturnBadArgument;
 	if (wiring.access == RgfxPagesAccess::kRefused)
 		return kIOReturnUnsupported;
 	RgfxPagesRange range = {};
@@ -2747,18 +3630,44 @@ IOReturn RgfxAccelerator::pagesBlock(RgfxAcceleratorUserClient *client, UInt32 c
 	// Wired for the block's life: writable memory for reading and writing, which resolves
 	// copy-on-write first, so a private mapping's pages are its own before the device maps them;
 	// read-only memory for reading alone (kIODirectionOut: the device reads the memory), which
-	// asks of the VM system no access the process lacks.
+	// asks of the VM system no access the process lacks, unchanging memory among it, whose
+	// private mapping's pages the wire copies for the process (RgfxPagesBlock.hpp).
 	const IODirection direction =
 	    wiring.access == RgfxPagesAccess::kRead ? kIODirectionOut : kIODirectionOutIn;
+	// Writable memory's make is counted from before its wire, so a sole holder's block made while
+	// it is in flight sees it (soleHolderAlone).
+	const bool writableMake = direction == kIODirectionOutIn;
+	auto failMake = [writableMake](IOReturn r) {
+		if (writableMake) {
+			IOLockLock(contextLock);
+			writableMakes--;
+			IOLockUnlock(contextLock);
+		}
+		return r;
+	};
+	if (writableMake) {
+		IOLockLock(contextLock);
+		writableMakes++;
+		IOLockUnlock(contextLock);
+	}
 	IOMemoryDescriptor *md =
 	    IOMemoryDescriptor::withAddressRange(range.base, range.length, direction, task);
 	if (!md)
-		return kIOReturnNoMemory;
+		return failMake(kIOReturnNoMemory);
+#if defined(__x86_64__)
+	faultTopDown(task, range.base, range.length);
+#endif
 	if (md->prepare(direction) != kIOReturnSuccess) {
 		md->release();
-		return kIOReturnBadArgument;
+		return failMake(kIOReturnBadArgument);
 	}
-	return pagesBlockOver(client, context, md, range.length, md, offset, size, wiring.flags);
+	if (wiring.soleHolder && !soleHolderAlone(md, range.length)) {
+		md->complete(direction);
+		md->release();
+		return kIOReturnNotPermitted;
+	}
+	return pagesBlockOver(client, context, md, range.length, md, offset, size, wiring.flags,
+	                      gpuAddress, writableMake);
 }
 
 IOReturn RgfxAccelerator::pagesChunked(RgfxAcceleratorUserClient *client, UInt32 context,
@@ -2771,8 +3680,8 @@ IOReturn RgfxAccelerator::pagesChunked(RgfxAcceleratorUserClient *client, UInt32
 		return kIOReturnUnsupported;
 	if (length == 0 || length % kRgfxPagesChunk != 0 || length > kRgfxPagesChunkedMaxBytes)
 		return kIOReturnBadArgument;
-	// The chunks, each a run of RAM of its own, wired as the kernel's memory is, and zero-filled:
-	// the process sees them.
+	// The chunks, each a run of RAM of its own at a multiple of its bytes (kRgfxPagesChunkMask),
+	// wired as the kernel's memory is, and zero-filled: the process sees them.
 	const UInt32 count = static_cast<UInt32>(length / kRgfxPagesChunk);
 	const vm_size_t listBytes = count * sizeof(IOMemoryDescriptor *);
 	IOMemoryDescriptor **chunks = static_cast<IOMemoryDescriptor **>(IOMalloc(listBytes));
@@ -2783,7 +3692,7 @@ IOReturn RgfxAccelerator::pagesChunked(RgfxAcceleratorUserClient *client, UInt32
 		IOBufferMemoryDescriptor *chunk = IOBufferMemoryDescriptor::inTaskWithPhysicalMask(
 		    kernel_task,
 		    kIODirectionOutIn | kIOMemoryPhysicallyContiguous | kIOMemoryKernelUserShared,
-		    kRgfxPagesChunk, 0x0000FFFFFFFFF000ULL);
+		    kRgfxPagesChunk, kRgfxPagesChunkMask);
 		if (!chunk)
 			break;
 		bzero(chunk->getBytesNoCopy(), kRgfxPagesChunk);
@@ -2814,8 +3723,8 @@ IOReturn RgfxAccelerator::pagesChunked(RgfxAcceleratorUserClient *client, UInt32
 	}
 	md->release();
 	const UInt64 at = map->getAddress();
-	const IOReturn r =
-	    pagesBlockOver(client, context, md, length, map, offset, size, RGFX_SURFACE_PAGES_PRIVATE);
+	const IOReturn r = pagesBlockOver(client, context, md, length, map, offset, size,
+	                                  RGFX_SURFACE_PAGES_PRIVATE, nullptr);
 	if (r == kIOReturnSuccess)
 		*address = at;
 	return r;
@@ -2823,7 +3732,8 @@ IOReturn RgfxAccelerator::pagesChunked(RgfxAcceleratorUserClient *client, UInt32
 
 IOReturn RgfxAccelerator::pagesBlockOver(RgfxAcceleratorUserClient *client, UInt32 context,
                                          IOMemoryDescriptor *md, UInt64 length, void *wired,
-                                         UInt64 *offset, UInt64 *size, UInt32 flags)
+                                         UInt64 *offset, UInt64 *size, UInt32 flags,
+                                         UInt64 *gpuAddress, bool writableMake)
 {
 	auto segment = [md](uint64_t at, uint64_t *bytes) -> uint64_t {
 		IOByteCount n = 0;
@@ -2834,11 +3744,16 @@ IOReturn RgfxAccelerator::pagesBlockOver(RgfxAcceleratorUserClient *client, UInt
 	const uint32_t count = rgfxPagesRuns(length, segment, nullptr, 0);
 	if (!count) {
 		unwire(wired);
+		if (writableMake) {
+			IOLockLock(contextLock);
+			writableMakes--;
+			IOLockUnlock(contextLock);
+		}
 		return kIOReturnBadArgument;
 	}
 	// The client's block, holding the wired pages from here on, and pinned until the device has
 	// its grant. It is never in the client's window: the process never sees a guest physical
-	// address.
+	// address. A writable make's count ends here, its block in the table or failed.
 	const UInt64 bytes = rgfxPagesBlockSize(count, kPage);
 	RgfxBlockPin pin = {};
 	UInt64 at = 0;
@@ -2847,6 +3762,8 @@ IOReturn RgfxAccelerator::pagesBlockOver(RgfxAcceleratorUserClient *client, UInt
 	                                            &pin, client->isWindowServer());
 	if (made == kRgfxBlockOk)
 		rgfxBlockSetWired(blockTable, at, wired);
+	if (writableMake)
+		writableMakes--;
 	IOLockUnlock(contextLock);
 	if (made != kRgfxBlockOk) {
 		unwire(wired);
@@ -2863,7 +3780,9 @@ IOReturn RgfxAccelerator::pagesBlockOver(RgfxAcceleratorUserClient *client, UInt
 		written = rgfxPagesRuns(length, segment, runs, count) == count;
 		map->release();
 	}
-	IOReturn r = written ? postPages(context, at, bytes, at, length, count, flags)
+	UInt64 viewAddress = 0;
+	IOReturn r = written ? postPages(context, at, bytes, at, length, count, flags, nullptr,
+	                                 nullptr, &viewAddress)
 	                     : kIOReturnUnsupported;
 	// The device has no view of a block it never heard of, or refused: the block goes back as if
 	// never made, and its pages are unwired.
@@ -2905,6 +3824,8 @@ IOReturn RgfxAccelerator::pagesBlockOver(RgfxAcceleratorUserClient *client, UInt
 	}
 	*offset = at;
 	*size = bytes;
+	if (gpuAddress)
+		*gpuAddress = viewAddress;
 	return kIOReturnSuccess;
 }
 
@@ -3118,20 +4039,23 @@ IOReturn RgfxAccelerator::watchQueue(RgfxAcceleratorUserClient *client, UInt64 o
 		IOLog("RgfxAccelerator: queue 0x%llx: every watched ring is taken\n", objId);
 		return kIOReturnNoResources;
 	}
+	IOInterruptState is = IOSimpleLockLockDisableInterrupt(filterLock);
 	RgfxWatchedRing &w = watched[watchedCount++];
 	w.client = client;
 	w.objId = objId;
 	w.map = map;
 	w.header = header;
 	w.lastProducer = loadHeader64(header, kRingProducer);
+	w.filterProducer = w.lastProducer;
+	IOSimpleLockUnlockEnableInterrupt(filterLock, is);
 	bool hook = !hooked;
 	hooked = true;
 	IOLockUnlock(watchLock);
-	// The first watched ring has the framebuffer call queueInterrupt from now on.
+	// The first watched ring has the framebuffer call queueFilter and queueInterrupt from now on.
 	if (hook) {
 		ReimsGraphics *fb = copyFramebuffer();
 		if (fb) {
-			fb->setQueueInterrupt(this, &queueInterruptHook);
+			fb->setQueueInterrupt(this, &queueInterruptHook, &queueFilterHook);
 			fb->release();
 		} else {
 			IOLockLock(watchLock);
@@ -3151,7 +4075,9 @@ void RgfxAccelerator::unwatchQueue(RgfxAcceleratorUserClient *client, UInt64 obj
 	for (UInt32 i = 0; i < watchedCount; i++) {
 		if (watched[i].client == client && watched[i].objId == objId) {
 			map = watched[i].map;
+			IOInterruptState is = IOSimpleLockLockDisableInterrupt(filterLock);
 			watched[i] = watched[--watchedCount];
+			IOSimpleLockUnlockEnableInterrupt(filterLock, is);
 			break;
 		}
 	}
@@ -3170,10 +4096,14 @@ void RgfxAccelerator::unwatchClient(RgfxAcceleratorUserClient *client)
 	IOLockLock(watchLock);
 	for (UInt32 i = 0; i < watchedCount;) {
 		if (watched[i].client == client) {
-			// Released under the lock: the scan never meets a ring whose map is gone.
+			// Released under the lock, out of the table first: neither scan meets a ring whose
+			// map is gone, nor the filter's a client let go.
 			forgetQueueWrites(watched[i].objId);
-			watched[i].map->release();
+			IOMemoryMap *map = watched[i].map;
+			IOInterruptState is = IOSimpleLockLockDisableInterrupt(filterLock);
 			watched[i] = watched[--watchedCount];
+			IOSimpleLockUnlockEnableInterrupt(filterLock, is);
+			map->release();
 		} else {
 			i++;
 		}
@@ -3183,7 +4113,8 @@ void RgfxAccelerator::unwatchClient(RgfxAcceleratorUserClient *client)
 
 // On the framebuffer's work loop, once per pass over the control ring: the device raised its
 // vector, for a completion on some queue's ring or the control ring's. A ring whose producer
-// moved since the last look and that holds records its client has not taken wakes the client.
+// moved since the last look and that holds records its client has not taken wakes the client,
+// unless the vector's filter has looked at that producer (RgfxQueueWakes.hpp).
 void RgfxAccelerator::queueInterrupt()
 {
 	if (!watchLock)
@@ -3191,16 +4122,35 @@ void RgfxAccelerator::queueInterrupt()
 	IOLockLock(watchLock);
 	for (UInt32 i = 0; i < watchedCount; i++) {
 		RgfxWatchedRing &w = watched[i];
-		UInt64 producer = loadHeader64(w.header, kRingProducer);
-		if (producer == w.lastProducer)
-			continue;
-		w.lastProducer = producer;
-		if (producer != loadHeader64(w.header, kRingConsumer))
+		const UInt64 producer = loadHeader64(w.header, kRingProducer);
+		if (rgfxLoopWakes(&w.lastProducer, &w.filterProducer, producer,
+		                  [&w] { return loadHeader64(w.header, kRingConsumer); }))
 			w.client->wakeCompletions();
 	}
 	IOLockUnlock(watchLock);
 	// A lock waiting for a surface drawn in place looks at the completions again.
 	rgfxSurfaceLocksWake();
+}
+
+// At primary interrupt context, from the vector's filter (ReimsGraphics::filterAction), with
+// interrupts disabled: the first look at each watched ring, which wakes its client as the
+// interrupt arrives, so the client's completion thread is not woken by the work loop's look,
+// after the work loop's thread is scheduled and has taken the control ring. It takes filterLock
+// and each woken client's completion lock, spin locks that every other holder takes with
+// interrupts disabled, and nothing else: no allocation, no release, no blocking lock. A ring's
+// header mapping and its client stay while its entry is in the table.
+void RgfxAccelerator::queueFilter()
+{
+	if (!filterLock)
+		return;
+	IOSimpleLockLock(filterLock);
+	for (UInt32 i = 0; i < watchedCount; i++) {
+		RgfxWatchedRing &w = watched[i];
+		if (rgfxFilterWakes(&w.filterProducer, loadHeader64(w.header, kRingProducer),
+		                    [&w] { return loadHeader64(w.header, kRingConsumer); }))
+			w.client->wakeCompletions();
+	}
+	IOSimpleLockUnlock(filterLock);
 }
 
 UInt64 RgfxAccelerator::queueCompleted(UInt64 objId)
@@ -3232,6 +4182,14 @@ IOReturn RgfxAccelerator::postLifecycle(UInt32 type, const void *message, UInt32
 	                               replyLength, seqno, timeoutMs);
 	fb->release();
 	return r;
+}
+
+bool RgfxAccelerator::deviceAnswers()
+{
+	ReimsGraphics *fb = copyFramebuffer();
+	const bool up = fb && fb->answers();
+	OSSafeReleaseNULL(fb);
+	return up;
 }
 
 IOReturn RgfxAccelerator::postRun(UInt32 type, const void *messages, UInt32 size, UInt32 count,
@@ -3321,7 +4279,8 @@ UInt32 RgfxAccelerator::openQueue(const RgfxQueueCreate &create, UInt32 flags)
 	RgfxComplete answer = {};
 	UInt32 length = 0;
 	IOReturn r = postLifecycle(RGFX_CMD_QUEUE_CREATE, &message, size, RGFX_EVT_COMPLETE, &answer,
-	                           sizeof(answer), &length, nullptr, kQueueAnswerMs);
+	                           sizeof(answer), &length, nullptr,
+	                           ReimsGraphics::kLifecycleUntilAnswered);
 	if (r != kIOReturnSuccess || length < sizeof(answer)) {
 		IOLog("RgfxAccelerator: queue 0x%llx: no answer to its create (0x%x)\n", create.obj_id, r);
 		return RGFX_STATUS_INVALID_ARGUMENT;

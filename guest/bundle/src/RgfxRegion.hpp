@@ -26,16 +26,18 @@
  * aligned to a cache line so the ring header's 64-byte lines never share one; resource
  * blocks default to a page so a block can later back a mapping.
  *
- * WRITE-COMBINED PARTS. The region is no RAM of the guest's, so the kernel maps it uncached
- * whatever the kext asks for write-back (xnu's pmap sets PCD on every page it does not manage),
- * and an AMD host applies the guest's memory type: plain stores there cost about 0.3 us per
- * 4 bytes. Where the kext maps part of a block write-combined (setWriteCombinedSource,
+ * WRITE-COMBINED PARTS. The region is no RAM of the guest's, so the kernel maps a write-back ask of
+ * it through the guest PAT's entry 2 (xnu's pmap sets PCD on every page it does not manage), which
+ * xnu's PAT holds UC-, and an AMD host or Windows' hypervisor applies the guest's memory type:
+ * plain stores there cost about 0.3 us per 4 bytes. The x86-64 kext sets that entry to write-back
+ * on every CPU at its start (guest/kext/src/RgfxPat.hpp), so a write-back ask is write-back from
+ * then on. Where the kext maps part of a block write-combined (setWriteCombinedSource,
  * kRgfxKextFeatureWriteCombined), the bytes the process only writes take that part: a submission
  * ring's data (allocateRingPair, its header alone in the page before it), command buffers' bodies
- * and a library's staging chunks (allocate's `writeCombinedFrom`). Write-combined stores are
- * weakly ordered: the ring writer fences them (sfence) before it publishes a message that names
- * them, and a lock or a fence orders them for another thread, as for any store. The process never
- * reads them back, nor takes an atomic there: loads there are uncached, and a locked operation on
+ * and a library's staging chunks (allocate's `writeCombinedFrom`). Write-combined stores are weakly
+ * ordered: the ring writer fences them (sfence) before it publishes a message that names them, and
+ * a lock or a fence orders them for another thread, as for any store. The process never reads them
+ * back, nor takes an atomic there: loads there are uncached, and a locked operation on
  * write-combined memory is not atomic.
  *
  * Our own code; depends only on the committed wire header. In a unit test the region
@@ -58,11 +60,16 @@ public:
 	/// A block handed out of the region. `offset` is its place in the region (always
 	/// at or above the floor), `ptr` the CPU pointer base + offset, `size` the bytes
 	/// reserved. `ok` is false when the region had no room (the other fields are 0).
+	/// `gpuAddress` is the GPU address the device gave a pages block's view
+	/// (acquirePages, RGFX_FEATURE_IMPORT_ADDRESSES), which a joined block shares; 0 where it
+	/// gave none, where it answered the block before its view had one
+	/// (RGFX_FEATURE_IMPORT_ADDRESSES_LATER), and for every other block.
 	struct Block {
 		uint64_t offset;
 		volatile uint8_t *ptr;
 		uint64_t size;
 		bool ok;
+		uint64_t gpuAddress;
 	};
 
 	/// A submission + completion ring pair for a queue. The offsets and data sizes
@@ -247,18 +254,49 @@ public:
 	                                 uint32_t surfaceId, bool cacheable,
 	                                 const RgfxSurfacePagesLayout *layout, PagesAnswer *answer);
 
+	/// How a pages block's memory is (PagesBlockFn's `how`, the kext's kRgfxPagesWritable,
+	/// kRgfxPagesUnchanging, kRgfxPagesCopyOnWrite, kRgfxPagesSoleHolder and kRgfxPagesWhyShift):
+	/// none of them for memory the process may not write; kPagesWritable for memory it may;
+	/// kPagesUnchanging for read-only memory that cannot change (RgfxFilePages.hpp), with
+	/// kPagesCopyOnWrite where the app maps it private and copy-on-write (a file's, or anonymous
+	/// memory with a copy pending), or kPagesSoleHolder where the app's mapping alone holds the
+	/// anonymous memory, which the kext makes a block of only where no writable block of its own
+	/// covers a page of it; and for read-only memory not named unchanging, why not in the bits
+	/// from kPagesWhyShift (RGFX_PAGES_WHY_*, a diagnostic the host counts its copies by).
+	static const uint32_t kPagesWritable = 1u << 0;
+	static const uint32_t kPagesUnchanging = 1u << 1;
+	static const uint32_t kPagesCopyOnWrite = 1u << 2;
+	static const uint32_t kPagesSoleHolder = 1u << 3;
+	static const uint32_t kPagesWhyShift = 8;
+
 	/// Where pages blocks come from (the kext's PagesBlock, RGFX_FEATURE_PAGES_BUFFERS): `acquire`
 	/// answers the block of the runs of the pages that hold the `length` bytes at `address` in the
 	/// process, which the kext wires for the block's life and the device maps in place from the
-	/// first of them, where the memory is `writable`: its region offset and size, or false where
-	/// it gives none. Its blocks go back through the block source's release (release()). Called
-	/// with `context`, from any thread.
+	/// first of them, the memory as `how` says (kPagesWritable): its region offset and size, and
+	/// the GPU address the device gave the view of its pages in `*gpuAddress`, 0 where none
+	/// (RGFX_FEATURE_IMPORT_ADDRESSES); or false where it gives none. Its blocks go back through
+	/// the block source's release (release()). Called with `context`, from any thread.
 	typedef bool (*PagesBlockFn)(void *context, const void *address, uint64_t length,
-	                             bool writable, uint64_t *offset, uint64_t *size);
+	                             uint32_t how, uint64_t *offset, uint64_t *size,
+	                             uint64_t *gpuAddress);
 	void setPagesBlockSource(PagesBlockFn acquire, void *context);
 
 	/// Whether a pages block source is set.
 	bool hasPagesBlocks() const { return m_pagesBlock != nullptr; }
+
+	/// Whether the pages block source takes unchanging memory (kPagesUnchanging), where the kext
+	/// and the device took it (kRgfxKextFeatureUnchangingPages, RGFX_FEATURE_UNCHANGING_PAGES):
+	/// acquirePages then classifies the read-only memory it is asked for. Set with the pages
+	/// block source, before any block is asked.
+	void setUnchangingPages(bool on) { m_unchangingPages = on; }
+	bool unchangingPages() const { return m_unchangingPages; }
+
+	/// Whether the pages block source takes a sole holder's memory too (kPagesSoleHolder), where
+	/// the kext took it (kRgfxKextFeatureSoleHolderPages): acquirePages then names unchanging the
+	/// anonymous memory the app's mapping alone holds (kRgfxAnonymousPrivate). Set with
+	/// setUnchangingPages.
+	void setSoleHolderPages(bool on) { m_soleHolderPages = on; }
+	bool soleHolderPages() const { return m_soleHolderPages; }
 
 	/// Where chunked pages blocks come from (the kext's PagesChunked,
 	/// kRgfxKextFeaturePagesChunked): `make` answers `length` bytes of the kext's own memory,
@@ -311,6 +349,13 @@ public:
 	/// and writes would reach the old memory's pages, wired under the old block, while the app
 	/// writes the new: in a macOS 26.7.2 guest, System Settings' labels drew the strings of
 	/// labels on the pane before.
+	///
+	/// Where the source takes unchanging memory (setUnchangingPages), memory the process may not
+	/// write that a block is made for is classified (rgfxFilePagesOf): where it cannot change, the
+	/// block of the app's own memory is asked named kPagesUnchanging (and kPagesCopyOnWrite, or
+	/// kPagesSoleHolder), which the host reads once; else, and where the kext refuses that, it is
+	/// asked read-only with why not (kPagesWhyShift; RGFX_PAGES_WHY_REFUSED for the kext's
+	/// refusal). Each classification is counted (rgfxFilePagesNote), and only it is timed.
 	Block acquirePages(const void *address, uint64_t length, bool writable,
 	                   uint32_t join = kPagesOwn);
 
@@ -370,6 +415,8 @@ private:
 	void *m_pagesContext = nullptr;
 	PagesBlockFn m_pagesBlock = nullptr; // the pages block source, where set (the kext)
 	void *m_pagesBlockContext = nullptr;
+	bool m_unchangingPages = false; // unchangingPages()
+	bool m_soleHolderPages = false; // soleHolderPages()
 	ChunkedPagesFn m_chunkedPages = nullptr; // the chunked pages source, where set (the kext)
 	void *m_chunkedPagesContext = nullptr;
 #if defined(__arm64__)
@@ -395,6 +442,8 @@ private:
 		uint32_t held;     // the times given whose release has not come
 		// The memory the bytes were when the block was given (rgfxPagesIdentity).
 		std::vector<uint64_t> identity;
+		// The GPU address the device gave the block's view (Block::gpuAddress).
+		uint64_t gpuAddress;
 	};
 	std::map<PagesRange, uint64_t> m_joinablePages;
 	std::map<uint64_t, JoinedPages> m_joinedPages;

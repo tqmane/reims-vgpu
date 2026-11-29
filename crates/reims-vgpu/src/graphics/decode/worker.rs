@@ -21,23 +21,38 @@
 //! its pauses, and those only a burst ran wait longest and go (`reims_vgpu_graphics::keep`). A key
 //! whose job finds every thread busy waits for the next free one, behind the keys that were
 //! waiting before it, and is counted (a cap hit, logged at debug); a thread runs a job of each
-//! waiting key in turn. Where no thread can be started, the job runs where it is handed over.
+//! waiting key in turn. Where the OS refuses a thread, the key waits as where every thread is
+//! busy, for the threads running, and its job runs where it is handed over only where none runs.
+//! What a release of the platform's may hand over ([`Worker::drop_from_release`]) never does:
+//! where no thread runs to take it, the process ends at the refused spawn, as core's threads do.
 //! - The surface worker's (`reims-vgpu.graphics-surfaces-<i>`) key is a block's offset: a
 //!   `SURFACE_PAGES` and a `BUFFER_OVER_PAGES` handed over (a pages block's first, or one behind
 //!   its block's or its context's still being made) are their block's, as are a released block's
-//!   views and its device cache's let-go; an over-view buffer's drop at its destroy is its
-//!   block's, or its id's where it has none. A view's mapping, let go of there wherever the
-//!   view's last hold goes, is under a key of its own (`surface_pages::TEARDOWN`). The seal of a
-//!   group of pages blocks' views (`surface_pages`, "Group dma-bufs") is under its context's key
-//!   (`GraphicsControl::seal_group`): it waits for the group's window, at most
-//!   `surface_pages::GROUP_WINDOW`, never for another key's job, then carries out the messages
-//!   its members' jobs left it; a later message of a member's block joins them there, or waits
-//!   for them on its ring (`GraphicsControl::pages_buffers`), never on the worker.
+//!   views; an over-view buffer's drop at its destroy is its block's, or its id's where it has
+//!   none. A view's mapping, let go of there wherever the view's last hold goes, is under a key of
+//!   its own (`surface_pages::TEARDOWN`), and so is a `Managed` buffer's CPU copy's buffer, which
+//!   the platform's release of its import of the bytes, which drops no handle of the platform's,
+//!   hands over (`managed`). The cached views the views' cache's age lets go of are under one
+//!   more of their own (`surface_pages::AGED`).
+//! - The let-go worker's (`reims-vgpu.graphics-let-go-<i>`) key is a block's offset: a block's
+//!   device cache is let go of there, at its release or once the block is named again without
+//!   one, in its block's order. Those drops are off the surface worker's threads: a session's
+//!   video caches, released together, take a while each to go (a Direct3D 11 target pair's
+//!   flushes, `drawn`), and a `SURFACE_PAGES` handed over behind them would wait for a thread
+//!   until they were done. They answer nothing, and no job waits for them.
 //! - The ICB worker's (`reims-vgpu.icb-create-<i>`) key is the buffer's context: a process's
 //!   `ICB_CREATE`s are made in its ring order, other processes' beside them.
 //! - The closes' worker's (`reims-vgpu.graphics-closes-<i>`) key is the closed context: a
 //!   `CONTEXT_CLOSE` lets go of its objects there, and is answered after them, other processes'
 //!   closes beside it.
+//! - The into-pages worker's (`reims-vgpu.graphics-into-pages-<i>`) key is a block's offset: a
+//!   staged copy out of its cache, its command buffer completed, moves into its pages there and
+//!   lands, answering what waited for it (`surface_cache`, "Staged copies"), in the order its
+//!   block's copies completed, other blocks' beside it. It waits for nothing.
+//! - The video caches' spare surfaces' worker's (`reims-vgpu.graphics-drawn-spares-<i>`, on
+//!   Windows) jobs share one key: the spare surfaces over Direct3D 11 textures an ask hands over,
+//!   made ahead one at a time (`surface_cache`'s `exported` and `spares`), each under the reset
+//!   gate held shared, waiting for no key's job and answering nothing.
 //!
 //! **No job waits for another key's.** A job waits only for jobs of its own key, which were handed
 //! over before it and are done when it runs: a `BUFFER_OVER_PAGES` waits for its block's
@@ -68,6 +83,7 @@ use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 
 use reims_vgpu_graphics::keep::{KEEP, Keep};
 use reims_vgpu_vulkan::core::platform::os::MonoTime;
+use reims_vgpu_vulkan::core::raise::death::{DeathId, DeathKind, fatal_with_detail};
 use reims_vgpu_vulkan::core::sync::{Condvar, Mutex};
 
 /// The most threads a [`Worker`] runs.
@@ -75,6 +91,12 @@ pub(crate) const POOL_THREADS: usize = 4;
 
 /// A job of a [`Worker`]'s.
 pub(crate) type Job = Box<dyn FnOnce() + Send>;
+
+/// The call a refused thread ends the process at, as core's threads name it.
+#[cfg(not(windows))]
+const SPAWN: &str = "pthread_create";
+#[cfg(windows)]
+const SPAWN: &str = "CreateThread";
 
 thread_local! {
     /// The key of the worker job this thread runs, and whether the job may wait for it; `None`
@@ -120,6 +142,9 @@ struct Shared {
     /// Holds the threads before each job while shut (tests only).
     #[cfg(test)]
     gate: Gate,
+    /// No thread is started while set, as where the OS refuses them (tests only).
+    #[cfg(test)]
+    refuse: AtomicBool,
 }
 
 /// A worker's keys and threads.
@@ -201,12 +226,20 @@ impl Worker {
                 done: Condvar::new(),
                 #[cfg(test)]
                 gate: Gate::default(),
+                #[cfg(test)]
+                refuse: AtomicBool::new(false),
             }),
         }
     }
 
     /// Hands `job` over under `key`: it runs after the jobs handed over under `key` before it.
     pub(crate) fn submit(&self, key: u64, job: Job) {
+        self.hand_over(key, job, true);
+    }
+
+    /// [`Self::submit`]; `here` is whether the job may run where it is handed over, where the OS
+    /// refuses a thread and none runs. Where it may not, the process ends there.
+    fn hand_over(&self, key: u64, job: Job, here: bool) {
         let shared = &self.shared;
         let mut state = shared.state.lock();
         let jobs = state.keys.entry(key).or_default();
@@ -239,20 +272,14 @@ impl Worker {
             state.made += 1;
         }
         drop(state);
-        let spawned = {
-            let shared = Arc::clone(shared);
-            std::thread::Builder::new()
-                .name(format!("{}-{index}", shared.name))
-                .spawn(move || work(&shared, index))
-        };
-        let Err(e) = spawned else {
+        let Err(e) = shared.start(index) else {
             return;
         };
         if !shared.refused.swap(true, Ordering::Relaxed) {
             log::warn!(
                 target: "reims_vgpu::graphics",
-                "{}-{index} could not be started ({e}): a job no thread takes runs where it is \
-                 handed over",
+                "{}-{index} could not be started ({e}): a job waits for the threads running, \
+                 and runs where it is handed over where none runs",
                 shared.name
             );
         }
@@ -262,10 +289,29 @@ impl Worker {
         {
             state.made -= 1;
         }
+        // A thread that runs takes the key's turn once its job ends, as where every thread is
+        // busy: every named thread looks at the waiting keys before it ends (`work`).
+        if state.named.iter().any(|&taken| taken) {
+            return;
+        }
         // Unless a thread took it meanwhile.
         let Some(at) = state.ready.iter().position(|&k| k == key) else {
             return;
         };
+        if !here {
+            drop(state);
+            fatal_with_detail(
+                DeathId::Platform {
+                    kind: DeathKind::Abort,
+                    call: SPAWN,
+                },
+                &format!(
+                    "{}-{index} could not be started ({e}), and no thread of the worker's runs to \
+                     let go of what a release handed over",
+                    shared.name
+                ),
+            );
+        }
         state.ready.remove(at);
         let mut job = state.take(key);
         drop(state);
@@ -302,6 +348,14 @@ impl Worker {
     /// ([`super::drop_refused`]).
     pub(crate) fn drop_later<T: Send + 'static>(&self, key: u64, id: u64, value: T) {
         self.submit(key, Box::new(move || super::drop_refused(id, value)));
+    }
+
+    /// [`Self::drop_later`], for a value whose last hold may go inside a release of the
+    /// platform's (a deallocator's), which must drop no handle of the platform's: it is never let
+    /// go of where it is handed over. Where the OS refuses a thread and the worker runs none, the
+    /// process ends here, at the refused spawn.
+    pub(crate) fn drop_from_release<T: Send + 'static>(&self, key: u64, id: u64, value: T) {
+        self.hand_over(key, Box::new(move || super::drop_refused(id, value)), false);
     }
 
     /// The jobs that found every thread busy and waited for one (tests only).
@@ -342,6 +396,13 @@ impl Worker {
         self.shared.gate.opened.notify_all();
     }
 
+    /// Has every later start of a thread refused, as where the OS refuses them, or no longer
+    /// (tests only).
+    #[cfg(test)]
+    pub(crate) fn refuse_threads(&self, refuse: bool) {
+        self.shared.refuse.store(refuse, Ordering::Relaxed);
+    }
+
     /// Waits until no job of any key waits or runs: the device's reset, for the closes' worker's
     /// jobs before it ([`super::GraphicsDecoder::closes_let_go`]).
     pub(crate) fn flush(&self) {
@@ -364,6 +425,22 @@ impl Drop for Worker {
         for idler in idle {
             idler.wake.notify_one();
         }
+    }
+}
+
+impl Shared {
+    /// Starts the worker's thread `index`, whose name the caller took ([`State::named`]). Err
+    /// where the OS refuses it, or, in the tests, where they refuse it (`Worker::refuse_threads`).
+    fn start(self: &Arc<Self>, index: usize) -> std::io::Result<()> {
+        #[cfg(test)]
+        if self.refuse.load(Ordering::Relaxed) {
+            return Err(std::io::Error::other("refused by the test"));
+        }
+        let shared = Arc::clone(self);
+        std::thread::Builder::new()
+            .name(format!("{}-{index}", self.name))
+            .spawn(move || work(&shared, index))
+            .map(drop)
     }
 }
 
@@ -483,9 +560,12 @@ impl Unsettled {
                 "a job of key {own:#x} waits for key {key:#x}, another key's"
             );
         }
+        let began = reims_vgpu_vulkan::core::long_waits::begin();
         while keys.contains_key(&key) {
             self.settled.wait(&mut keys);
         }
+        drop(keys);
+        began.end("surface-worker");
     }
     /// Whether any of `keys` is unsettled.
     pub(crate) fn any(&self, mut keys: impl Iterator<Item = u64>) -> bool {
@@ -645,6 +725,104 @@ mod tests {
         drop(goes.remove(2));
         assert_eq!(fifth_ran.recv_timeout(Duration::from_secs(5)), Ok(()));
         drop(goes);
+        worker.flush();
+    }
+
+    /// Where the OS refuses a thread, a key's job waits for the threads running, as where every
+    /// thread is busy, and runs on one once its job ends, not where it is handed over
+    #[test]
+    fn a_job_whose_thread_is_refused_waits_for_a_running_thread() {
+        let worker = Worker::new("reims-vgpu.test-worker");
+        let (started, begun) = mpsc::channel();
+        let (job, go) = blocking(&started, 1);
+        worker.submit(1, job);
+        assert_eq!(begun.recv_timeout(Duration::from_secs(5)), Ok(1));
+        worker.refuse_threads(true);
+        let (ran, wait) = mpsc::channel();
+        worker.submit(
+            2,
+            Box::new(move || {
+                let _ = ran.send(std::thread::current().name().map(str::to_owned));
+            }),
+        );
+        assert_eq!(
+            wait.try_recv(),
+            Err(mpsc::TryRecvError::Empty),
+            "not run where handed over"
+        );
+        assert_eq!(worker.threads(), 1, "no thread started");
+        drop(go);
+        assert_eq!(
+            wait.recv_timeout(Duration::from_secs(5)),
+            Ok(Some("reims-vgpu.test-worker-0".to_owned()))
+        );
+        worker.flush();
+    }
+
+    /// Where the OS refuses a thread and the worker runs none, a key's job runs where it is handed
+    /// over
+    #[test]
+    fn a_job_whose_thread_is_refused_runs_where_handed_over_where_none_runs() {
+        let worker = Worker::new("reims-vgpu.test-worker");
+        worker.refuse_threads(true);
+        let (ran, wait) = mpsc::channel();
+        worker.submit(
+            3,
+            Box::new(move || {
+                let _ = ran.send(std::thread::current().id());
+            }),
+        );
+        assert_eq!(wait.try_recv(), Ok(std::thread::current().id()));
+        assert_eq!(worker.threads(), 0);
+        worker.flush();
+    }
+
+    /// Where the OS refuses a thread and the worker runs none, what a release hands over ends the
+    /// process at the refused spawn, never let go of where it is handed over; with a thread
+    /// running, it waits for that thread
+    #[test]
+    fn a_release_s_drop_whose_thread_is_refused_ends_the_process_where_none_runs() {
+        use reims_vgpu_vulkan::core::raise::death::DeathSite;
+        use reims_vgpu_vulkan::core::testkit::capture::catch_death;
+
+        /// Says when it is dropped, and where.
+        struct Sends(mpsc::Sender<Option<String>>);
+        impl Drop for Sends {
+            fn drop(&mut self) {
+                let _ = self
+                    .0
+                    .send(std::thread::current().name().map(str::to_owned));
+            }
+        }
+        let worker = Worker::new("reims-vgpu.test-worker");
+        worker.refuse_threads(true);
+        let (gone, went) = mpsc::channel();
+        assert_eq!(
+            catch_death(|| worker.drop_from_release(5, 0, Sends(gone.clone()))),
+            Err(DeathSite {
+                kind: DeathKind::Abort,
+                file: SPAWN,
+                line: 0
+            })
+        );
+        assert_eq!(
+            went.try_recv(),
+            Err(mpsc::TryRecvError::Empty),
+            "not let go of where handed over"
+        );
+        let worker = Worker::new("reims-vgpu.test-worker");
+        let (started, begun) = mpsc::channel();
+        let (job, go) = blocking(&started, 1);
+        worker.submit(1, job);
+        assert_eq!(begun.recv_timeout(Duration::from_secs(5)), Ok(1));
+        worker.refuse_threads(true);
+        worker.drop_from_release(5, 0, Sends(gone));
+        assert_eq!(went.try_recv(), Err(mpsc::TryRecvError::Empty), "waits");
+        drop(go);
+        assert_eq!(
+            went.recv_timeout(Duration::from_secs(5)),
+            Ok(Some("reims-vgpu.test-worker-0".to_owned()))
+        );
         worker.flush();
     }
 

@@ -4,6 +4,9 @@
 #include "RgfxGLLowering.hpp"
 
 #include <dlfcn.h>
+#include <mach-o/loader.h>
+#include <sys/stat.h>
+#include <sys/sysctl.h>
 #include <unistd.h>
 
 #include <algorithm>
@@ -20,6 +23,7 @@ namespace {
 
 constexpr char kCompilerVersions[] = "/System/Library/PrivateFrameworks/GPUCompiler.framework/Versions/";
 constexpr char kPlugins[] = "/System/Library/Extensions/AppleMetalOpenGLRenderer.bundle/Contents/PlugIns/";
+constexpr char kBuiltins[] = "/System/Library/Extensions/AppleMetalOpenGLRenderer.bundle/Contents/Resources/GLDBuiltins.bc";
 // The version where GPUCompiler.framework's Current names none (measured: macOS 26.6.1, 26.7.1 and
 // 27.0.1 all ship 32023).
 constexpr char kDefaultVersion[] = "32023";
@@ -62,6 +66,7 @@ struct Libraries {
 	Ref (*bufferCopy)(const char *data, size_t length, const char *name) = nullptr;
 	int (*parseIR)(Ref context, Ref buffer, Ref *module, char **message) = nullptr;
 	GenerateFn generate = nullptr;
+	std::string llvmPath, pluginPath;
 };
 
 std::string compilerVersion()
@@ -90,8 +95,9 @@ Libraries &libraries()
 	static std::once_flag once;
 	std::call_once(once, [] {
 		const std::string version = compilerVersion();
-		const std::string llvmPath = std::string(kCompilerVersions) + version + "/Libraries/libLLVM.dylib";
-		const std::string pluginPath = std::string(kPlugins) + "libGLDPlugin" + version + ".dylib";
+		const std::string llvmPath = libs.llvmPath =
+		    std::string(kCompilerVersions) + version + "/Libraries/libLLVM.dylib";
+		const std::string pluginPath = libs.pluginPath = std::string(kPlugins) + "libGLDPlugin" + version + ".dylib";
 		void *llvm = dlopen(llvmPath.c_str(), RTLD_NOW | RTLD_LOCAL);
 		if (llvm == nullptr) {
 			libs.why = "no " + llvmPath;
@@ -707,6 +713,69 @@ bool normalizeNode(std::string &line, bool input, const std::string &type, const
 }
 
 } // namespace
+
+bool RgfxGLSortDeclarations(std::string &text)
+{
+	struct Line {
+		size_t begin, end; // end at its '\n' or the text's end
+	};
+	std::vector<Line> lines;
+	std::vector<size_t> slots; // the declarations' lines
+	for (size_t a = 0; a < text.size();) {
+		size_t b = text.find('\n', a);
+		if (b == std::string::npos)
+			b = text.size();
+		if (text.compare(a, 8, "declare ") == 0)
+			slots.push_back(lines.size());
+		lines.push_back({a, b});
+		a = b + 1;
+	}
+	if (slots.size() < 2)
+		return false;
+	// A declaration's name: from its '@' to its '(' (past a quoted name's closing quote).
+	auto nameOf = [&](size_t i) {
+		const std::string line = text.substr(lines[i].begin, lines[i].end - lines[i].begin);
+		const size_t at = line.find(" @");
+		if (at == std::string::npos)
+			return line;
+		size_t from = at + 2;
+		if (from < line.size() && line[from] == '"') {
+			const size_t quote = line.find('"', from + 1);
+			from = quote == std::string::npos ? line.size() : quote;
+		}
+		const size_t paren = line.find('(', from);
+		return line.substr(at + 1, paren == std::string::npos ? std::string::npos : paren - at - 1);
+	};
+	std::vector<std::pair<std::string, size_t>> order;
+	for (size_t i : slots)
+		order.emplace_back(nameOf(i), i);
+	// By name, then by the whole line, so that the order is the text's own whatever came first.
+	std::sort(order.begin(), order.end(), [&](const auto &x, const auto &y) {
+		if (x.first != y.first)
+			return x.first < y.first;
+		return text.compare(lines[x.second].begin, lines[x.second].end - lines[x.second].begin, text,
+		                    lines[y.second].begin, lines[y.second].end - lines[y.second].begin) < 0;
+	});
+	bool moved = false;
+	for (size_t k = 0; k < slots.size(); k++)
+		if (order[k].second != slots[k] &&
+		    text.compare(lines[slots[k]].begin, lines[slots[k]].end - lines[slots[k]].begin, text,
+		                 lines[order[k].second].begin, lines[order[k].second].end - lines[order[k].second].begin) != 0)
+			moved = true;
+	if (!moved)
+		return false;
+	std::string out;
+	out.reserve(text.size());
+	size_t next = 0;
+	for (size_t i = 0; i < lines.size(); i++) {
+		const Line &from = next < slots.size() && slots[next] == i ? lines[order[next++].second] : lines[i];
+		out.append(text, from.begin, from.end - from.begin);
+		if (lines[i].end < text.size())
+			out.push_back('\n');
+	}
+	text = std::move(out);
+	return true;
+}
 
 bool RgfxGLNormalizeStageText(std::string &text, const RgfxGLSignature &signature)
 {
@@ -1684,6 +1753,72 @@ bool RgfxGLSpecializeStageIn(const std::string &stageInText, const RgfxGLStageIn
 	return ok;
 }
 
+namespace {
+
+// The LC_UUID of the image that holds `address`, in hex; "none" where it has none.
+std::string imageUUID(const void *address)
+{
+	Dl_info info;
+	if (address == nullptr || dladdr(address, &info) == 0 || info.dli_fbase == nullptr)
+		return "none";
+	const auto *header = static_cast<const mach_header_64 *>(info.dli_fbase);
+	if (header->magic != MH_MAGIC_64)
+		return "none";
+	const uint8_t *p = reinterpret_cast<const uint8_t *>(header + 1);
+	for (uint32_t i = 0; i < header->ncmds; i++) {
+		load_command command;
+		std::memcpy(&command, p, sizeof command);
+		if (command.cmd == LC_UUID) {
+			uuid_command u;
+			std::memcpy(&u, p, sizeof u);
+			static const char kHex[] = "0123456789abcdef";
+			std::string out;
+			for (uint8_t b : u.uuid) {
+				out.push_back(kHex[b >> 4]);
+				out.push_back(kHex[b & 15]);
+			}
+			return out;
+		}
+		p += command.cmdsize;
+	}
+	return "none";
+}
+
+} // namespace
+
+bool RgfxGLLoweringIdentity(std::string &identity, std::string &why)
+{
+	static std::string text;
+	static std::once_flag once;
+	Libraries &l = libraries();
+	if (!l.loaded) {
+		why = l.why;
+		return false;
+	}
+	std::call_once(once, [&l] {
+		text = "bundle " + imageUUID(reinterpret_cast<const void *>(&RgfxLowerGLIR)) + "\n";
+		text += "generator " + l.pluginPath + " " + imageUUID(reinterpret_cast<const void *>(l.generate)) + "\n";
+		text += "llvm " + l.llvmPath + " " + imageUUID(reinterpret_cast<const void *>(l.contextCreate)) + "\n";
+		char build[64] = {};
+		size_t length = sizeof build - 1;
+		text += std::string("os ") + (sysctlbyname("kern.osversion", build, &length, nullptr, 0) == 0 ? build : "?") +
+		        "\n";
+		struct stat st;
+		text += std::string("builtins ") + kBuiltins +
+		        (stat(kBuiltins, &st) == 0 ? " " + std::to_string(st.st_size) + " " +
+		                                         std::to_string(st.st_mtimespec.tv_sec) + "." +
+		                                         std::to_string(st.st_mtimespec.tv_nsec)
+		                               : std::string(" none")) +
+		        "\n";
+		for (const char *name : {"GLDPLUGIN_OPT", "GLR_ABORT_ON_UNSUPPORTED", "GLR_BREAK_ON_UNSUPPORTED"}) {
+			const char *v = getenv(name);
+			text += std::string("env ") + name + (v != nullptr ? "=" + std::string(v) : std::string(" unset")) + "\n";
+		}
+	});
+	identity = text;
+	return true;
+}
+
 bool RgfxGLIRPayload(const void *ir, const uint8_t **payload, size_t *length)
 {
 	if (ir == nullptr)
@@ -1744,7 +1879,8 @@ bool RgfxLowerGLIR(const uint8_t *ir, size_t irLength, const uint8_t *plugin, si
 		std::string text = printed != nullptr ? printed : "";
 		if (printed != nullptr)
 			l.disposeMessage(printed);
-		const bool normalized = RgfxGLNormalizeStageText(text, signatureOf(l, module, f.name));
+		const bool sorted = RgfxGLSortDeclarations(text);
+		const bool normalized = RgfxGLNormalizeStageText(text, signatureOf(l, module, f.name)) || sorted;
 		// A kernel of a patch control point input is made per stage input descriptor, from its text.
 		if (f.stage == RgfxMetallibStage::Kernel && text.find("!\"air.patch_control_point_input\"") != std::string::npos)
 			out.stageInText = text;

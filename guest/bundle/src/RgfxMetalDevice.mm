@@ -12,6 +12,7 @@
 #include "RgfxLog.hpp"
 #include "RgfxLogOnce.hpp"
 
+#import "RgfxBinaryArchive.h"
 #import "RgfxBuffer.h"
 #import "RgfxInterop.h"
 #import "RgfxIOSurface.h"
@@ -30,8 +31,10 @@
 #include <mach/mach_vm.h>
 #include <memory>
 #include <mutex>
+#include <time.h>
 #include <vector>
 
+#include "RgfxAllocationCount.hpp"
 #include "RgfxCommitOrder.hpp"
 #include "RgfxCompletionThread.hpp"
 #include "RgfxFeatureProfile.hpp"
@@ -327,6 +330,33 @@ bool rgfxRegionReclaim(void *context)
 	return slabs || views;
 }
 
+// The slabs' reuse counts (RgfxSlabs, CHURN), one line a process at most every
+// RgfxSlabs::kChurnLogMs once they changed: what the slabs' sources would serve with no empty or
+// cached slab kept.
+static void rgfxLogSlabChurn(void *pool, const RgfxSlabs::Churn &c)
+{
+	// The wall clock, so a run places each line in its own steps.
+	struct timespec now = {};
+	clock_gettime(CLOCK_REALTIME, &now);
+	os_log(rgfxLog(),
+	       "RGFX slab churn at %lld.%03ld s: small slabs made %llu (%llu KiB), emptied %llu, "
+	       "refilled while kept %llu (%llu KiB), empty let go %llu; large slabs made %llu, taken "
+	       "from the cache %llu (%llu KiB)",
+	       static_cast<long long>(now.tv_sec), now.tv_nsec / 1000000, c.classMade,
+	       c.classMadeBytes >> 10, c.emptied, c.refilled, c.refilledBytes >> 10,
+	       c.emptyLetGo, c.dedicatedMade, c.dedicatedReused, c.dedicatedReusedBytes >> 10);
+	// The Shared pool's takes, where its blocks are the slabs (`pool`, the RgfxPoolSlabSource):
+	// how long the threads that made the slabs waited for the host.
+	if (pool == nullptr)
+		return;
+	const RgfxPoolSlabSource::Takes t = static_cast<RgfxPoolSlabSource *>(pool)->takes();
+	os_log(rgfxLog(),
+	       "RGFX pool takes at %lld.%03ld s: %llu taken (%llu KiB), %llu refused, %llu us waited, "
+	       "longest %llu us; %llu given back; %llu heaps at the host's addresses",
+	       static_cast<long long>(now.tv_sec), now.tv_nsec / 1000000, t.taken, t.takenBytes >> 10,
+	       t.refused, t.waitUs, t.longestUs, t.given, t.addressed);
+}
+
 // The kext's chunks of texture resource ids, as RgfxIdSpace's chunk source; `context` is the
 // kext link (rgfxKextConn). False once every chunk of the guest's pool is held.
 bool rgfxKextResourceIds(void *context, uint64_t *first_id, uint64_t *ids)
@@ -341,6 +371,33 @@ bool rgfxKextResourceIds(void *context, uint64_t *first_id, uint64_t *ids)
 	*first_id = out[0];
 	*ids = out[1];
 	return true;
+}
+
+// The kext's Private blocks, as RgfxIdSpace's Private block source
+// (RGFX_FEATURE_PRIVATE_BLOCKS); `context` is the kext link (rgfxKextConn). The take answers a
+// block of at least `size` bytes, its GPU address and length; false where the host refused it.
+static bool rgfxKextPrivateTake(void *context, uint64_t size, uint64_t *gpu_address,
+                                uint64_t *length)
+{
+	io_connect_t conn = rgfxKextConn(context);
+	uint64_t out[2] = {};
+	uint32_t outCount = 2;
+	if (IOConnectCallScalarMethod(conn, kRgfxAccelMethodPrivateTake, &size, 1, out, &outCount) !=
+	        KERN_SUCCESS ||
+	    outCount != 2 || out[0] == 0 || out[1] < size)
+		return false;
+	*gpu_address = out[0];
+	*length = out[1];
+	return true;
+}
+
+// The give of a Private block no object of the process's lies in any more; its held destroys
+// go first (rgfxKextConn), so the host sees the block empty.
+static void rgfxKextPrivateGive(void *context, uint64_t gpu_address, uint64_t length)
+{
+	io_connect_t conn = rgfxKextConn(context);
+	const uint64_t in[2] = {gpu_address, length};
+	IOConnectCallScalarMethod(conn, kRgfxAccelMethodPrivateGive, in, 2, nullptr, nullptr);
 }
 
 // The completion thread's wait: the kext returns once a completion ring of the process's holds
@@ -504,23 +561,50 @@ RgfxRegion::PagesAnswer rgfxKextSurfacePagesCarrying(void *context, const void *
 	                                   cached);
 }
 
-// The region's pages block source (RgfxRegion::setPagesBlockSource): the kext's pages block of
-// the process's own memory (kRgfxAccelMethodPagesBlock), false where it makes none, for any
-// reason, and the memory then takes a shadow.
-bool rgfxKextPagesBlock(void *context, const void *address, uint64_t length, bool writable,
-                        uint64_t *offset, uint64_t *size)
+// The region's ways of a pages block's memory are the kext's (kRgfxAccelMethodPagesBlock's third
+// input).
+static_assert(RgfxRegion::kPagesWritable == kRgfxPagesWritable &&
+                  RgfxRegion::kPagesUnchanging == kRgfxPagesUnchanging &&
+                  RgfxRegion::kPagesCopyOnWrite == kRgfxPagesCopyOnWrite &&
+                  RgfxRegion::kPagesSoleHolder == kRgfxPagesSoleHolder &&
+                  RgfxRegion::kPagesWhyShift == kRgfxPagesWhyShift,
+              "the region's pages block ways are the kext's");
+
+// The kext's pages block of the process's own memory (kRgfxAccelMethodPagesBlock), asked for
+// `outputs` outputs: 3 for the GPU address the device gave the block's view too, else 2.
+static bool rgfxKextPagesBlockOf(void *context, const void *address, uint64_t length,
+                                 uint32_t how, uint64_t *offset, uint64_t *size,
+                                 uint64_t *gpuAddress, uint32_t outputs)
 {
 	io_connect_t conn = rgfxKextConn(context);
-	uint64_t in[3] = {reinterpret_cast<uintptr_t>(address), length, writable ? 1u : 0u};
-	uint64_t out[2] = {};
-	uint32_t outCount = 2;
+	uint64_t in[3] = {reinterpret_cast<uintptr_t>(address), length, how};
+	uint64_t out[3] = {};
+	uint32_t outCount = outputs;
 	kern_return_t kr =
 	    IOConnectCallScalarMethod(conn, kRgfxAccelMethodPagesBlock, in, 3, out, &outCount);
-	if (kr != KERN_SUCCESS || outCount != 2)
+	if (kr != KERN_SUCCESS || outCount != outputs)
 		return false;
 	*offset = out[0];
 	*size = out[1];
+	*gpuAddress = outputs == 3 ? out[2] : 0;
 	return true;
+}
+
+// The region's pages block source (RgfxRegion::setPagesBlockSource): the kext's pages block of
+// the process's own memory (kRgfxAccelMethodPagesBlock), false where it makes none, for any
+// reason, and the memory then takes a shadow. No GPU address.
+bool rgfxKextPagesBlock(void *context, const void *address, uint64_t length, uint32_t how,
+                        uint64_t *offset, uint64_t *size, uint64_t *gpuAddress)
+{
+	return rgfxKextPagesBlockOf(context, address, length, how, offset, size, gpuAddress, 2);
+}
+
+// rgfxKextPagesBlock, with the GPU address the device gave the block's view, where the kext and
+// the device took IMPORT_ADDRESSES (kRgfxKextFeatureImportAddresses).
+bool rgfxKextPagesBlockAt(void *context, const void *address, uint64_t length, uint32_t how,
+                          uint64_t *offset, uint64_t *size, uint64_t *gpuAddress)
+{
+	return rgfxKextPagesBlockOf(context, address, length, how, offset, size, gpuAddress, 3);
 }
 
 // The region's chunked pages source (RgfxRegion::setChunkedPagesSource): the kext's chunks and
@@ -560,6 +644,52 @@ void rgfxUnmapPages(void *, uint8_t *bytes, uint64_t size)
 	mach_vm_deallocate(mach_task_self(), reinterpret_cast<mach_vm_address_t>(bytes), size);
 }
 
+// The pool source's memory (RgfxPoolMemory): a block of the Shared pool the kext maps into the
+// process once the host answers its take, and its give; `context` is the kext link
+// (rgfxKextConn, whose held destroys, a slab's heap's among them, go before the give). The take
+// asks the kext for `outputs` answers: 3 (the block's address here, its pool offset and its
+// length), or 4, its GPU address too, where the kext answers it (kRgfxKextFeaturePoolAddresses).
+static int rgfxKextPoolTakeOf(void *context, uint64_t size, uint8_t **bytes, uint64_t *offset,
+                              uint64_t *gpu_address, uint32_t outputs)
+{
+	io_connect_t conn = rgfxKextConn(context);
+	uint64_t out[4] = {};
+	uint32_t outCount = outputs;
+	const kern_return_t kr =
+	    IOConnectCallScalarMethod(conn, kRgfxAccelMethodPoolTake, &size, 1, out, &outCount);
+	if (kr != KERN_SUCCESS)
+		return kr;
+	if (outCount != outputs || out[0] == 0)
+		return KERN_FAILURE;
+	if (out[2] != size) {
+		// Not the block asked for (the kext answers the take's length): back at once.
+		IOConnectCallScalarMethod(conn, kRgfxAccelMethodPoolGive, &out[1], 1, nullptr, nullptr);
+		return KERN_FAILURE;
+	}
+	*bytes = reinterpret_cast<uint8_t *>(out[0]);
+	*offset = out[1];
+	*gpu_address = out[3]; // 0 where the device gave none, or the kext was not asked
+	return KERN_SUCCESS;
+}
+
+int rgfxKextPoolTake(void *context, uint64_t size, uint8_t **bytes, uint64_t *offset,
+                     uint64_t *gpu_address)
+{
+	return rgfxKextPoolTakeOf(context, size, bytes, offset, gpu_address, 3);
+}
+
+int rgfxKextPoolTakeAddressed(void *context, uint64_t size, uint8_t **bytes, uint64_t *offset,
+                              uint64_t *gpu_address)
+{
+	return rgfxKextPoolTakeOf(context, size, bytes, offset, gpu_address, 4);
+}
+
+void rgfxKextPoolGive(void *context, uint64_t offset)
+{
+	io_connect_t conn = rgfxKextConn(context);
+	IOConnectCallScalarMethod(conn, kRgfxAccelMethodPoolGive, &offset, 1, nullptr, nullptr);
+}
+
 void rgfxKextSurfaceRelease(void *context, uint64_t offset)
 {
 	io_connect_t conn = rgfxKextConn(context);
@@ -585,9 +715,9 @@ void rgfxKextSurfaceWrites(void *context, uint64_t queue, uint64_t seqno, const 
 	// A refusal leaves the surfaces' CPU locks waiting for nothing; the kext logs it too.
 	static std::atomic<int> refusals{0};
 	if (r != KERN_SUCCESS && refusals.fetch_add(1) < 4)
-		NSLog(@"RGFX: the kext refused the naming of %u surface writes of queue %llu's buffer %llu "
-		      @"(0x%x)",
-		      count, (unsigned long long)queue, (unsigned long long)seqno, r);
+		rgfxLogLine(@"RGFX: the kext refused the naming of %u surface writes of queue %llu's buffer %llu "
+		            @"(0x%x)",
+		            count, (unsigned long long)queue, (unsigned long long)seqno, r);
 }
 
 void rgfxKextSurfaceRetire(void *context, uint64_t queue, uint64_t seqno)
@@ -840,10 +970,13 @@ id rgfxTargetDeviceArchitecture()
 	// mapped none, and the kext's doorbell call rings.
 	volatile uint32_t *_doorbellPage;
 	std::atomic<bool> _metalAssertions; // setMetalAssertionsEnabled:'s, read back
+	std::atomic<bool> _maximizeCompilation; // setShouldMaximizeConcurrentCompilation:'s, read back
 	RgfxStateCache *_stateCache; // samplers and depth/stencil states; nil until the handshake
-	// The slabs Shared and Managed buffers lie in, and their sources: the region's, and the
-	// process's own pages before it where the host maps them; null until then.
+	// The slabs Shared and Managed buffers lie in, and their sources: the region's, and before
+	// it the Shared pool's where the device has one, else the process's own pages where the host
+	// maps them; null until then.
 	std::unique_ptr<RgfxRegionSlabSource> _slabSource;
+	std::unique_ptr<RgfxPoolSlabSource> _poolSource;
 	std::unique_ptr<RgfxPagesSlabSource> _pagesSource;
 	std::unique_ptr<RgfxSlabs> _slabs;
 	// Shared events across processes: the sharer's link, and the queue whose completion ring
@@ -852,6 +985,8 @@ id rgfxTargetDeviceArchitecture()
 	RgfxEventShareLink _shareLink;
 	std::mutex _listenLock;
 	id<MTLCommandQueue> _listenQueue;
+	// The bytes its resources take in this process (currentAllocatedSize), made with it.
+	std::shared_ptr<RgfxAllocationCount> _allocationCount;
 }
 
 RGFX_LOG_UNRECOGNIZED
@@ -868,6 +1003,7 @@ RGFX_LOG_UNRECOGNIZED
 		return nil;
 	}
 	_acceleratorPort = port;
+	_allocationCount = std::make_shared<RgfxAllocationCount>();
 	_conn = IO_OBJECT_NULL;
 	_serializer = nullptr;
 	_region = nullptr;
@@ -1005,6 +1141,11 @@ RGFX_LOG_UNRECOGNIZED
 	                         (_caps.features() & RGFX_FEATURE_SMALL_ID_CHUNKS) != 0
 	                             ? RGFX_RESOURCE_ID_SMALL_CHUNK
 	                             : RGFX_RESOURCE_ID_CHUNK);
+	// Private objects' addresses lie in blocks the host gives where the kext and the device both
+	// took them (RgfxObjectModel.hpp).
+	if ((_caps.kextFeatures() & kRgfxKextFeaturePrivateBlocks) != 0 &&
+	    (_caps.features() & RGFX_FEATURE_PRIVATE_BLOCKS) != 0)
+		_ids.setPrivateBlockSource(&rgfxKextPrivateTake, &rgfxKextPrivateGive, connContext);
 	_region = new RgfxRegion(base, mapSize);
 	_region->setBlockSource(&rgfxKextAlloc, &rgfxKextRelease, connContext);
 	// The bytes the process only writes in write-combined parts of their blocks, where the kext
@@ -1024,6 +1165,15 @@ RGFX_LOG_UNRECOGNIZED
 	if (seeds)
 		_region->setSurfaceSeedsSource(&rgfxKextSurfaceSeeds, connContext);
 	rgfxIOSurfaceNoteSurfaceSeeds(seeds);
+	// So does a cached surface's device cache filled while such a lock was held, where the host
+	// fills one again when a command buffer's use asks it (RGFX_SURFACE_USE_REFILL).
+	rgfxIOSurfaceSetRefill(seeds && (_caps.features() & RGFX_FEATURE_SURFACE_REFILL) != 0);
+	// Where the device caches every surface the kext gives in place, a view that is a copy is a
+	// fallback, logged by its reason.
+	rgfxIOSurfaceSetCacheEvery((_caps.features() & RGFX_FEATURE_SURFACE_CACHE_EVERY) != 0);
+	// A refusal of a block in place is counted by its reason, which the kext's answer and this
+	// tell apart (RgfxSurfaceCopyReason).
+	rgfxIOSurfaceSetPagesTaken((_caps.features() & RGFX_FEATURE_SURFACE_PAGES) != 0);
 	// No-copy buffers over the process's own pages, where the kext makes pages blocks and the
 	// host took the feature that maps them.
 	if ((_caps.kextFeatures() & kRgfxKextFeaturePagesBlock) != 0 &&
@@ -1032,7 +1182,23 @@ RGFX_LOG_UNRECOGNIZED
 		// Whole 16 KiB pages where the kext took PAGES_16K, as it rounds the blocks' ranges then.
 		_region->setPagesPage((_caps.features() & RGFX_FEATURE_PAGES_16K) != 0 ? 0x4000 : 0x1000);
 #endif
-		_region->setPagesBlockSource(&rgfxKextPagesBlock, connContext);
+		// With the GPU address the host gave each block's view, where both took the feature
+		// (RgfxBuffer's bufferOverPagesOf places its buffers there).
+		const bool addressed =
+		    (_caps.kextFeatures() & kRgfxKextFeatureImportAddresses) != 0 &&
+		    (_caps.features() & RGFX_FEATURE_IMPORT_ADDRESSES) != 0;
+		_region->setPagesBlockSource(addressed ? &rgfxKextPagesBlockAt : &rgfxKextPagesBlock,
+		                             connContext);
+		// Read-only memory that cannot change, which the host reads once, where both took the
+		// feature (RgfxFilePages.hpp); the host offers it with READ_ONLY_PAGES.
+		_region->setUnchangingPages(
+		    (_caps.kextFeatures() & kRgfxKextFeatureUnchangingPages) != 0 &&
+		    (_caps.features() & (RGFX_FEATURE_UNCHANGING_PAGES | RGFX_FEATURE_READ_ONLY_PAGES)) ==
+		        (RGFX_FEATURE_UNCHANGING_PAGES | RGFX_FEATURE_READ_ONLY_PAGES));
+		// Anonymous memory the app's mapping alone holds among it, where the kext checks no
+		// writable block of its own covers it.
+		_region->setSoleHolderPages(_region->unchangingPages() &&
+		                            (_caps.kextFeatures() & kRgfxKextFeatureSoleHolderPages) != 0);
 		// Slabs of the kext's chunks first, where it makes them.
 		if ((_caps.kextFeatures() & kRgfxKextFeaturePagesChunked) != 0)
 			_region->setChunkedPagesSource(&rgfxKextPagesChunked, connContext);
@@ -1072,12 +1238,20 @@ RGFX_LOG_UNRECOGNIZED
 	                                          0);
 	_serializer->setCarriesTextureDidModifyData(
 	    (_caps.features() & RGFX_FEATURE_TEXTURE_DID_MODIFY_DATA) != 0);
+	_serializer->setCarriesBufferEscaped((_caps.features() & RGFX_FEATURE_BUFFER_ESCAPED) != 0);
 	_serializer->setCarriesRateMaps((_caps.features() & RGFX_FEATURE_RATE_MAPS) != 0);
 	_serializer->setSharesPipelines(_controlRing->shares());
 	_serializer->setCarriesFunctionPointers((_caps.features() & RGFX_FEATURE_FUNCTION_POINTERS) !=
 	                                        0);
 	_serializer->setCarriesDynamicLibraries((_caps.features() & RGFX_FEATURE_DYNAMIC_LIBRARIES) !=
 	                                        0);
+	_serializer->setManagedAtCopy((_caps.features() & RGFX_FEATURE_MANAGED_AT_COPY) != 0);
+	// Buffers over pages blocks at the host's address, asked where it is read, where the host
+	// answers a block before its view has one (RgfxBuffer's bufferOverPagesOf): both took
+	// IMPORT_ADDRESSES and IMPORT_ADDRESSES_LATER.
+	const uint64_t later = RGFX_FEATURE_IMPORT_ADDRESSES | RGFX_FEATURE_IMPORT_ADDRESSES_LATER;
+	_serializer->setPagesLater((_caps.kextFeatures() & kRgfxKextFeatureImportAddresses) != 0 &&
+	                           (_caps.features() & later) == later);
 	// Shared events cross processes through the kext's ports where the kext makes them and the
 	// host took the feature that names their events (RgfxUserClientABI.hpp,
 	// kRgfxSharedEventUserClientType).
@@ -1098,20 +1272,44 @@ RGFX_LOG_UNRECOGNIZED
 	const bool managedOverCopy = (_caps.features() & RGFX_FEATURE_MANAGED_BUFFER_SLABS) != 0;
 	_slabSource = std::make_unique<RgfxRegionSlabSource>(*_region, *_serializer, managedAtOffset,
 	                                                     managedOverCopy);
-	_slabs = std::make_unique<RgfxSlabs>(*_slabSource);
-	// The slabs whose buffers lie in heaps, and large Shared buffers, are the kext's chunks, or
-	// the process's own plain pages, wired into pages blocks the host makes heaps or buffers over,
-	// where the region has a pages block source (above) and the device took HEAP_OVER_PAGES; else
-	// the region's.
-	if (_region->hasPagesBlocks() && (_caps.features() & RGFX_FEATURE_HEAP_OVER_PAGES) != 0) {
+	_slabSource->setZeroedBlocks((_caps.kextFeatures() & kRgfxKextFeatureZeroedBlocks) != 0);
+	// Every slab is a block of the Shared pool, where the device has one, the kext maps its
+	// blocks and Managed buffers lie over Shared copies (MANAGED_BUFFER_SLABS, which every host
+	// that offers the pool offers): the pool is the slabs' one source, with no region behind it,
+	// so a buffer the pool has no block for is nil (RgfxSlabs.hpp, THE SOURCES). Else the slabs
+	// whose buffers lie in heaps, and large Shared buffers, are the kext's chunks, or the process's
+	// own plain pages, wired into pages blocks the host makes heaps or buffers over, where the
+	// region has a pages block source (above) and the device took HEAP_OVER_PAGES, ahead of the
+	// region's; else the region's.
+	if ((_caps.kextFeatures() & kRgfxKextFeaturePool) != 0 &&
+	    (_caps.features() & RGFX_FEATURE_POOL) != 0 && managedOverCopy) {
+		// Its blocks' heaps lie at the GPU addresses the host gives them, where the device and
+		// the kext both took POOL_ADDRESSES; else at the process's picks.
+		const bool addressed = (_caps.kextFeatures() & kRgfxKextFeaturePoolAddresses) != 0 &&
+		                       (_caps.features() & RGFX_FEATURE_POOL_ADDRESSES) != 0;
+		RgfxPoolMemory memory;
+		memory.context = connContext;
+		memory.take = addressed ? &rgfxKextPoolTakeAddressed : &rgfxKextPoolTake;
+		memory.give = &rgfxKextPoolGive;
+		// Its cache of slabs is sized by the guest's RAM, as the process's own pages' is.
+		_poolSource = std::make_unique<RgfxPoolSlabSource>(
+		    *_region, *_serializer, memory, [NSProcessInfo processInfo].physicalMemory,
+		    managedAtOffset, managedOverCopy);
+		_slabs = std::make_unique<RgfxSlabs>(*_poolSource);
+	} else if (_region->hasPagesBlocks() &&
+	           (_caps.features() & RGFX_FEATURE_HEAP_OVER_PAGES) != 0) {
 		RgfxPagesMemory memory;
 		memory.pages = &rgfxPlainPages;
 		memory.unmap = &rgfxUnmapPages;
 		_pagesSource = std::make_unique<RgfxPagesSlabSource>(
 		    *_region, *_serializer, memory, [NSProcessInfo processInfo].physicalMemory,
 		    managedAtOffset, managedOverCopy);
+		_slabs = std::make_unique<RgfxSlabs>(*_slabSource);
 		_slabs->setFirst(_pagesSource.get());
+	} else {
+		_slabs = std::make_unique<RgfxSlabs>(*_slabSource);
 	}
+	_slabs->setChurnLog(&rgfxLogSlabChurn, _poolSource.get());
 	if (!_slabs->start())
 		os_log_error(rgfxLog(),
 		             "RGFX: no slab thread; creates zero and frees let slabs go themselves");
@@ -1185,6 +1383,11 @@ RGFX_LOG_UNRECOGNIZED
 	return _slabs.get();
 }
 
+- (RgfxPoolSlabSource *)rgfxPool
+{
+	return _poolSource.get();
+}
+
 // A texture over a legacy IOAccel surface, which is how WindowServer's CoreDisplay reaches the
 // surface a display is drawn into. The kext answers where the surface's memory lies, the
 // framebuffer's scanout in the region, and lets this process name it; the texture lies over a
@@ -1202,10 +1405,10 @@ RGFX_LOG_UNRECOGNIZED
 	    rgfxKextConn(&_link), kRgfxAccelMethodSurfaceScanout, in, 2, out, &outCount);
 	static std::atomic<int> logged{0};
 	if (logged.fetch_add(1) < 8) {
-		NSLog(@"RGFX: newTextureWithSurface:0x%lx buffer:%lu -> 0x%x: offset 0x%llx, %llu bytes, "
-		      @"%llux%llu, %llu bytes a row",
-		      static_cast<unsigned long>(surfaceId), static_cast<unsigned long>(buffer), kr,
-		      out[0], out[1], out[2], out[3], out[4]);
+		rgfxLogLine(@"RGFX: newTextureWithSurface:0x%lx buffer:%lu -> 0x%x: offset 0x%llx, %llu bytes, "
+		            @"%llux%llu, %llu bytes a row",
+		            static_cast<unsigned long>(surfaceId), static_cast<unsigned long>(buffer), kr,
+		            out[0], out[1], out[2], out[3], out[4]);
 	}
 	if (kr != KERN_SUCCESS || outCount != 5) {
 		return nil;
@@ -1305,29 +1508,52 @@ RGFX_LOG_UNRECOGNIZED
 
 // --- identity ----------------------------------------------------------------
 
-- (NSString *)name
+// The host's name of its GPU, as the device info carries it, or "reims-graphics" where it
+// carries none: the name an arm64 guest's device answers, and the one the arm64e kext states as
+// the GPU's `model`, which System Information shows (the kext's RgfxDeviceName.hpp).
+static NSString *rgfxHostNameOf(const RgfxCaps &caps)
 {
-	if (_caps.valid() && _caps.name()[0] != '\0') {
-		return [NSString stringWithUTF8String:_caps.name()];
+	if (caps.valid() && caps.name()[0] != '\0') {
+		return [NSString stringWithUTF8String:caps.name()];
 	}
 	return @"reims-graphics";
 }
 
-// The MTLDeviceSPI family name, from the name the device answers (rgfxFamilyNameOf): "GeForce
-// RTX" for "NVIDIA GeForce RTX 5080 Laptop GPU". Metal's devices answer the name without the
-// vendor and the model number, each its own, so the answer is the lane's choice inside what they
-// give (dgpu-oracle.md class 2); the IOGPU base answered "", which no Mac does.
-- (NSString *)familyName
+// On an x86-64 guest the x86-64 name, the kext's `model` there (rgfxMetalNameOf): "AMD - " and the
+// host's name without "Intel" and "NVIDIA", on every type of GPU: "AMD - GeForce RTX 3090",
+// "AMD - Iris(R) Xe Graphics (RPL-P)". On an arm64 guest the host's name.
+- (NSString *)name
 {
-	return [NSString stringWithUTF8String:rgfxFamilyNameOf(self.name.UTF8String).c_str()];
+#if defined(__x86_64__)
+	const std::string name = rgfxMetalNameOf(_caps.name());
+	return [NSString stringWithUTF8String:name.c_str()];
+#else
+	return rgfxHostNameOf(_caps);
+#endif
 }
 
-// The MTLDeviceSPI vendor name, the host GPU's vendor from the name the device answers
-// (rgfxVendorNameOf): "NVIDIA" for "NVIDIA GeForce RTX 5080 Laptop GPU". The IOGPU base answered
-// "Apple", on which the system's GL renderer ends every process that makes a GL context.
+// The MTLDeviceSPI family name, from the host's name (rgfxFamilyNameOf), on either guest:
+// "GeForce RTX" for "NVIDIA GeForce RTX 5080 Laptop GPU". Metal's devices answer the name without
+// the vendor and the model number, each its own, so the answer is the lane's choice inside what
+// they give (dgpu-oracle.md class 2); the IOGPU base answered "", which no Mac does.
+- (NSString *)familyName
+{
+	const std::string name = rgfxFamilyNameOf(rgfxHostNameOf(_caps).UTF8String);
+	return [NSString stringWithUTF8String:name.c_str()];
+}
+
+// The MTLDeviceSPI vendor name, the vendor of the name the device answers (rgfxVendorNameOf): on
+// an x86-64 guest "AMD" on every host, as its name says (rgfxMetalVendorNameOf); on an arm64 guest
+// the host GPU's vendor, "NVIDIA" for "NVIDIA GeForce RTX 5080 Laptop GPU". The IOGPU base
+// answered "Apple", on which the system's GL renderer ends every process that makes a GL context.
 - (NSString *)vendorName
 {
-	return [NSString stringWithUTF8String:rgfxVendorNameOf(self.name.UTF8String).c_str()];
+#if defined(__x86_64__)
+	const std::string name = rgfxMetalVendorNameOf(_caps.name());
+#else
+	const std::string name = rgfxVendorNameOf(rgfxHostNameOf(_caps).UTF8String);
+#endif
+	return [NSString stringWithUTF8String:name.c_str()];
 }
 
 - (uint64_t)registryID
@@ -1446,12 +1672,16 @@ RGFX_LOG_UNRECOGNIZED
 	return static_cast<uint32_t>(_caps.size(kRgfxSizePeerCount));
 }
 
-// The bytes the device has allocated for this process. The bundle keeps no count of its
-// allocations, so it answers 0, as a device that has made nothing does, and logs the ask.
+// The bytes the device's resources take in this process: each one it makes counts its
+// allocatedSize while it lives, a heap its size (RgfxAllocationCount.hpp, RgfxCounted).
 - (NSUInteger)currentAllocatedSize
 {
-	RGFX_UNSUPPORTED("the device's allocation count (answers 0)");
-	return 0;
+	return _allocationCount ? static_cast<NSUInteger>(_allocationCount->bytes()) : 0;
+}
+
+- (std::shared_ptr<RgfxAllocationCount>)rgfxAllocationCount
+{
+	return _allocationCount;
 }
 
 - (uint64_t)recommendedMaxWorkingSetSize
@@ -1459,9 +1689,30 @@ RGFX_LOG_UNRECOGNIZED
 	return _caps.size(kRgfxSizeRecommendedMaxWorkingSetSize);
 }
 
+// The guest's own logical processor count, at either state of
+// shouldMaximizeConcurrentCompilation (rgfxConcurrentCompilationTaskCount, RgfxCaps.hpp, which
+// says why), never the host's.
 - (NSUInteger)maximumConcurrentCompilationTaskCount
 {
-	return _caps.size(kRgfxSizeMaximumConcurrentCompilationTaskCount);
+	return static_cast<NSUInteger>(rgfxConcurrentCompilationTaskCount());
+}
+
+// NO in each new device, then what setShouldMaximizeConcurrentCompilation: set; the count above
+// does not follow it.
+- (BOOL)shouldMaximizeConcurrentCompilation
+{
+	return _maximizeCompilation.load(std::memory_order_relaxed);
+}
+
+// Kept per device, and passed on to _MTLDevice's setter where the base has it (MTLDevice's from
+// macOS 13.3; RgfxMetalPrivate.h), which took every call before the device kept its own: whatever
+// the base does with it, which is not measured, it still does. The device's source libraries
+// compile through the base, in Metal's compiler service (RgfxCompileOverMetal).
+- (void)setShouldMaximizeConcurrentCompilation:(BOOL)maximize
+{
+	_maximizeCompilation.store(maximize, std::memory_order_relaxed);
+	if ([IOGPUMetalDevice instancesRespondToSelector:_cmd])
+		[super setShouldMaximizeConcurrentCompilation:maximize];
 }
 
 // --- limits (RgfxCaps) -------------------------------------------------------
@@ -1679,6 +1930,71 @@ RGFX_LOG_UNRECOGNIZED
 - (BOOL)supportsFunctionPointersFromRender
 {
 	return NO;
+}
+
+// The device's private compile of a visible function (`v40@0:8@16@24^@32`,
+// `v48@0:8@16@24@32^@40`, `v40@0:8@16@24@?32`), as the AMD 5300M and the Intel 630 answer it
+// (measured: macOS 26.7.1, tools/oracle/oracle_binfn.m; RgfxBinaryArchive's
+// rgfxCompileVisibleFunction:descriptor:archive:): no error, whatever the function and the
+// descriptor; the archive form keeps the function in the archive; the handler form calls its
+// handler, of one argument, with nil on the caller's thread before it returns. Metal's library
+// sends it for MTLFunctionOptionCompileToBinary, and Metal's own link of Core Image's kernels on
+// macOS 12 and 13. Where the host makes no function pointers (supportsFunctionPointers NO), each
+// answers the unsupported error as before.
+- (void)compileVisibleFunction:(id<MTLFunction>)function
+                withDescriptor:(id)descriptor
+                         error:(NSError **)error
+{
+	if (![self supportsFunctionPointers]) {
+		RGFX_UNSUPPORTED_ERROR(error, "function pointers, where the host makes none");
+		return;
+	}
+	[RgfxBinaryArchive rgfxCompileVisibleFunction:function descriptor:descriptor archive:nil];
+}
+
+- (void)compileVisibleFunction:(id<MTLFunction>)function
+                withDescriptor:(id)descriptor
+      destinationBinaryArchive:(id<MTLBinaryArchive>)archive
+                         error:(NSError **)error
+{
+	if (![self supportsFunctionPointers]) {
+		RGFX_UNSUPPORTED_ERROR(error, "function pointers, where the host makes none");
+		return;
+	}
+	[RgfxBinaryArchive rgfxCompileVisibleFunction:function descriptor:descriptor archive:archive];
+}
+
+- (void)compileVisibleFunction:(id<MTLFunction>)function
+                withDescriptor:(id)descriptor
+             completionHandler:(id)completionHandler
+{
+	NSError *error = nil;
+	if (![self supportsFunctionPointers])
+		RGFX_UNSUPPORTED_ERROR(&error, "function pointers, where the host makes none");
+	else
+		[RgfxBinaryArchive rgfxCompileVisibleFunction:function descriptor:descriptor archive:nil];
+	if (completionHandler != nil)
+		((void (^)(NSError *))completionHandler)(error);
+}
+
+// A function's handle of the device (macOS 26's functionHandleWithFunction:, and the SPI's at a
+// resource index, `@32@0:8@16Q24`): the AMD 5300M's and the Intel 630's devices raise an
+// unrecognized selector at each, answering respondsToSelector: YES (measured: macOS 26.7.1,
+// tools/oracle/oracle_binfn.m), and so does this.
+- (id<MTLFunctionHandle>)functionHandleWithFunction:(id<MTLFunction>)function
+{
+	(void)function;
+	[self doesNotRecognizeSelector:_cmd];
+	return nil;
+}
+
+- (id<MTLFunctionHandle>)functionHandleWithFunction:(id<MTLFunction>)function
+                                      resourceIndex:(NSUInteger)resourceIndex
+{
+	(void)function;
+	(void)resourceIndex;
+	[self doesNotRecognizeSelector:_cmd];
+	return nil;
 }
 
 - (BOOL)supportsRaytracingFromRender
@@ -2055,9 +2371,9 @@ RGFX_LOG_UNRECOGNIZED
 	const uint64_t profile = rgfx_profile::forGuest(metalHasArchitecture);
 	static std::atomic<bool> logged{false};
 	if (!logged.exchange(true)) {
-		NSLog(@"RGFX: feature profile %llu: the guest's Metal %s the MTLArchitecture class "
-		      @"(logged once a process)",
-		      (unsigned long long)profile, metalHasArchitecture ? "has" : "lacks");
+		rgfxLogLine(@"RGFX: feature profile %llu: the guest's Metal %s the MTLArchitecture class "
+		            @"(logged once a process)",
+		            (unsigned long long)profile, metalHasArchitecture ? "has" : "lacks");
 	}
 	return profile;
 }
@@ -2077,10 +2393,24 @@ RGFX_LOG_UNRECOGNIZED
 	return _caps.size(kRgfxSizeDoubleFpConfig);
 }
 
-// `unsigned int`, as Metal's (`I16@0:8`).
+// `unsigned int`, as Metal's (`I16@0:8`): the host's count, 0 where it has none, on an Apple GPU,
+// an arm64 guest's device. Elsewhere, an x86-64 guest's, the device does not respond to it
+// (rgfxAnswersGpuCoreCount), as the AMD 5300M's and the Intel 630's do not, and a call raises an
+// unrecognized selector, as it does there.
 - (unsigned int)gpuCoreCount
 {
+	if (!rgfxAnswersGpuCoreCount(self)) {
+		[self doesNotRecognizeSelector:_cmd];
+		return 0;
+	}
 	return static_cast<unsigned int>(_caps.gpuCoreCount());
+}
+
+- (BOOL)respondsToSelector:(SEL)selector
+{
+	if (selector == @selector(gpuCoreCount))
+		return rgfxAnswersGpuCoreCount(self);
+	return [super respondsToSelector:selector];
 }
 
 // As supportsTextureSampleCount: (the same for each count from 1 to 16).
@@ -2206,14 +2536,14 @@ RGFX_LOG_UNRECOGNIZED
 - (id)newIndirectComputeCommandEncoderWithBuffer:(id<MTLBuffer>)buffer
 {
 	(void)buffer;
-	RGFX_UNSUPPORTED("indirect command encoders (none on the wire)");
+	RGFX_UNSUPPORTED("indirect command encoders (the bundle answers nil, as Metal's device does)");
 	return nil;
 }
 
 - (id)newIndirectRenderCommandEncoderWithBuffer:(id<MTLBuffer>)buffer
 {
 	(void)buffer;
-	RGFX_UNSUPPORTED("indirect command encoders (none on the wire)");
+	RGFX_UNSUPPORTED("indirect command encoders (the bundle answers nil, as Metal's device does)");
 	return nil;
 }
 

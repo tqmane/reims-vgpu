@@ -30,7 +30,9 @@
 #include <cstdint>
 #include <deque>
 #include <functional>
+#include <map>
 #include <mutex>
+#include <set>
 #include <unordered_map>
 #include <vector>
 
@@ -86,6 +88,18 @@ static_assert(offsetof(RgfxSamplerCreateWhole, ext) == RGFX_SAMPLER_CREATE_EXT_O
                   sizeof(RgfxSamplerCreateWhole) ==
                       RGFX_SAMPLER_CREATE_EXT_OFFSET + sizeof(RgfxSamplerCreateExt),
               "SAMPLER_CREATE and its extension");
+
+/// MANAGED_BUFFER_CREATE as the serialiser sends it: the create and the bytes of its CPU copy
+/// that read zero (RGFX_MANAGED_BUFFER_ZERO_OFFSET), from `zero_from` to the length; a
+/// `zero_from` of the length says nothing of them.
+struct RgfxManagedBufferCreateWhole {
+	RgfxManagedBufferCreate create;
+	RgfxManagedBufferZero zero;
+};
+static_assert(offsetof(RgfxManagedBufferCreateWhole, zero) == RGFX_MANAGED_BUFFER_ZERO_OFFSET &&
+                  sizeof(RgfxManagedBufferCreateWhole) ==
+                      RGFX_MANAGED_BUFFER_ZERO_OFFSET + sizeof(RgfxManagedBufferZero),
+              "MANAGED_BUFFER_CREATE and its zero bytes");
 
 /// A function reference a pipeline draws from: the library it lives in, its
 /// entry-point name, and the function constants that specialise it (`constants`
@@ -145,6 +159,16 @@ struct RgfxRenderPipelineParams {
 	/// The descriptor's private state, sent after the head with RGFX_RENDER_PIPELINE_PRIVATE_STATE;
 	/// null for none.
 	const RgfxRenderPipelinePrivateState *private_state;
+	/// The tessellation state, each Metal's raw value (tessellationFactorScaleEnabled is
+	/// RGFX_RENDER_PIPELINE_TESSELLATION_FACTOR_SCALE in `flags`).
+	uint32_t tessellation_partition_mode;
+	uint32_t max_tessellation_factor;
+	uint32_t tessellation_factor_format;
+	uint32_t tessellation_control_point_index_type;
+	uint32_t tessellation_factor_step_function;
+	uint32_t tessellation_output_winding_order;
+	uint32_t max_vertex_call_stack_depth;
+	uint32_t max_fragment_call_stack_depth;
 };
 
 /// A mesh render pipeline's descriptor, as MTLMeshRenderPipelineDescriptor gives it, in plain
@@ -236,6 +260,10 @@ struct RgfxCreated {
 	uint64_t seqno;
 	bool posted;
 	uint32_t status;
+	/// Whether `gpu_address` is another object's, not a pick of the process's: a Managed buffer's
+	/// at its CPU copy's (createManagedBuffer, managedAtCopy), which goes back with the copy, never
+	/// through this answer (refused, releaseAddress).
+	bool sharesAddress = false;
 };
 
 /// A rasterization rate map's descriptor (MTLRasterizationRateMapDescriptor) as RATE_MAP_CREATE
@@ -270,11 +298,56 @@ struct RgfxPipelinePost {
 	RgfxPipelineReflection reflection = {};
 };
 
+/// The give-backs of the process's destroys (RgfxSerializer::destroy's `after`: an object's
+/// resource id and GPU address, its heap's bytes, its region and pool blocks, its pages and its
+/// ICB slots), each held until the host has completed every command buffer the process
+/// committed before the destroy was asked for, a failed one included. The host's runtime keeps a
+/// destroyed object for the buffers committed before it, but a new object made with its resource
+/// id or at its address takes that id or address at once, so a buffer still running there would
+/// read the new object for the old one: what an object lay over goes to a new one only once those
+/// buffers are done. A buffer committed after the destroy holds nothing back.
+class RgfxRetireGate {
+public:
+	RgfxRetireGate() = default;
+	RgfxRetireGate(const RgfxRetireGate &) = delete;
+	RgfxRetireGate &operator=(const RgfxRetireGate &) = delete;
+
+	/// A command buffer committed: its serial, from 1, in flight until completed() takes it.
+	uint64_t committed();
+	/// The buffer `serial` is done: the host completed it, failed it, or it went without its
+	/// completion. Runs, out of the lock and in the order of their stamps, the give-backs that
+	/// waited for no buffer still in flight.
+	void completed(uint64_t serial);
+	/// The serial of the last buffer committed, 0 where none was: a give-back stamped with it
+	/// waits for every buffer committed up to it.
+	uint64_t stamp() const;
+	/// Runs `after` once every buffer committed up to `stamp` is done: here, where none of them
+	/// is in flight or the gate is closed, else held for completed().
+	void release(uint64_t stamp, std::function<void()> after);
+	/// The context's end: runs every give-back held, and each one released later at once, and
+	/// logs once how many waited at most.
+	void close();
+	/// How many give-backs wait now, and how many waited at most at once.
+	size_t held() const;
+	size_t peak() const;
+
+private:
+	mutable std::mutex m_lock;
+	uint64_t m_last = 0;
+	std::set<uint64_t> m_inFlight;
+	std::multimap<uint64_t, std::function<void()>> m_held;
+	size_t m_peak = 0;
+	bool m_closed = false;
+};
+
 class RgfxSerializer {
 public:
 	/// Serialises onto `control`, picking ids from `ids`. Both outlive the
 	/// serialiser. `control` is the device's ring 0.
 	RgfxSerializer(RgfxRingWriter &control, RgfxIdSpace &ids);
+	/// Runs the give-backs of its destroys still held for command buffers in flight
+	/// (RgfxRetireGate::close): the process's context ends with it.
+	~RgfxSerializer();
 
 	// --- queues ---------------------------------------------------------------
 
@@ -330,6 +403,11 @@ public:
 	/// RGFX_FEATURE_TEXTURE_DID_MODIFY_DATA. Set once, before the first texture; off by default.
 	void setCarriesTextureDidModifyData(bool carries) { m_textureDidModifyData = carries; }
 	bool carriesTextureDidModifyData() const { return m_textureDidModifyData; }
+	/// Whether the host hears of a no-copy buffer's identity leaving with no message
+	/// (bufferEscaped): the host took RGFX_FEATURE_BUFFER_ESCAPED. Set once, before the first
+	/// buffer; off by default, and then no buffer notes its escape (RgfxBuffer.h, RgfxNoteEscape).
+	void setCarriesBufferEscaped(bool carries) { m_bufferEscaped = carries; }
+	bool carriesBufferEscaped() const { return m_bufferEscaped; }
 	/// Whether the host makes rasterization rate maps (createRateMap, resetRateMap and
 	/// queryRateMap): it took RGFX_FEATURE_RATE_MAPS. Set once, before the first map; off by
 	/// default.
@@ -354,6 +432,17 @@ public:
 	/// RGFX_FEATURE_DYNAMIC_LIBRARIES. Set once, before the first library; off by default.
 	void setCarriesDynamicLibraries(bool carries) { m_dynamicLibraries = carries; }
 	bool carriesDynamicLibraries() const { return m_dynamicLibraries; }
+	/// Whether a Managed buffer lies at its CPU copy's GPU address (createManagedBuffer): the
+	/// host took RGFX_FEATURE_MANAGED_AT_COPY, on a GPU that shares the CPU's memory, where a
+	/// Managed buffer is its bytes. Set once, before the first buffer; off by default.
+	void setManagedAtCopy(bool atCopy) { m_managedAtCopy = atCopy; }
+	bool managedAtCopy() const { return m_managedAtCopy; }
+	/// Whether the process's buffers over its pages blocks lie at the host's address, asked where
+	/// it is read (createBufferOverPagesLater, pagesBufferAddress): the host took
+	/// RGFX_FEATURE_IMPORT_ADDRESSES_LATER beside IMPORT_ADDRESSES, so it answers a block before
+	/// the block's view has an address. Set once, before the first buffer; off by default.
+	void setPagesLater(bool later) { m_pagesLater = later; }
+	bool pagesLater() const { return m_pagesLater; }
 	/// Names shared event `event` for other processes: its port, 0 where none was given.
 	uint32_t shareEvent(RgfxObjId event);
 	/// The process's new shared event made of the one `port` names: its id in `obj_id` and the
@@ -389,7 +478,9 @@ public:
 	// --- heaps ----------------------------------------------------------------
 
 	/// A device heap of `size_bytes`. `options` is MTLResourceOptions, `heap_type`
-	/// MTLHeapType. A GPU address of `size_bytes` aligned to `align` is picked. This and the
+	/// MTLHeapType. A GPU address of `size_bytes` aligned to `align` is picked, in a Private
+	/// block where the process takes them, there at a multiple of kHeapAddressAlign too from
+	/// the block's first byte (RgfxIdSpace::allocPrivateAddress, blockAlign). This and the
 	/// three creates after it post nothing, and answer an obj_id and a gpu_address of 0, where
 	/// the context's range has no room left for the address.
 	RgfxCreated createHeap(uint64_t size_bytes, uint32_t options, int32_t heap_type,
@@ -407,9 +498,21 @@ public:
 	                                uint64_t block_offset, uint64_t block_size,
 	                                uint64_t align = kDefaultAddressAlign);
 
+	/// A Shared heap over `size_bytes` of the Shared pool's block the process holds at
+	/// `pool_offset` (HEAP_OVER_POOL, where the device took RGFX_FEATURE_POOL).
+	RgfxCreated createHeapOverPool(uint64_t size_bytes, uint32_t options, int32_t heap_type,
+	                               uint64_t pool_offset, uint64_t align = kDefaultAddressAlign);
+
+	/// As createHeapOverPool, at `gpu_address`, the GPU address the host gave the block (where
+	/// the device took RGFX_FEATURE_POOL_ADDRESSES): no pick of the process's, so its release
+	/// at the heap's drop gives nothing back.
+	RgfxCreated createHeapOverPoolAt(uint64_t size_bytes, uint32_t options, int32_t heap_type,
+	                                 uint64_t pool_offset, uint64_t gpu_address);
+
 	// --- buffers --------------------------------------------------------------
 
-	/// A device buffer of `length` bytes at a picked GPU address.
+	/// A device buffer of `length` bytes at a picked GPU address, in a Private block where the
+	/// process takes them (RgfxIdSpace::allocPrivateAddress).
 	RgfxCreated createBuffer(uint64_t length, uint32_t options,
 	                         uint64_t align = kDefaultAddressAlign);
 
@@ -432,6 +535,30 @@ public:
 	RgfxCreated createBufferOverPages(uint64_t length, uint32_t options, uint64_t block_offset,
 	                                  uint64_t block_size, uint64_t offset);
 
+	/// createBufferOverPages at `gpu_address`, the GPU address the host gave the block's view
+	/// (RGFX_FEATURE_IMPORT_ADDRESSES, RgfxRegion::Block::gpuAddress), with no pick: the
+	/// answer's `gpu_address` is that address, the host's, never given back through
+	/// releaseAddress, and the buffer's is that plus `offset`. No object where the address is 0
+	/// or the buffer's end would wrap.
+	RgfxCreated createBufferOverPagesAt(uint64_t length, uint32_t options, uint64_t block_offset,
+	                                    uint64_t block_size, uint64_t offset,
+	                                    uint64_t gpu_address);
+
+	/// createBufferOverPages at the host's address (RGFX_FEATURE_IMPORT_ADDRESSES_LATER, whose
+	/// block's answer carries none), with no pick: its message names `gpu_address` 0, which the
+	/// host places at the block's view's address plus `offset`. The answer's `gpu_address` is 0;
+	/// the buffer's is asked of the host (pagesBufferAddress). No object where the buffer's end
+	/// would wrap.
+	RgfxCreated createBufferOverPagesLater(uint64_t length, uint32_t options,
+	                                       uint64_t block_offset, uint64_t block_size,
+	                                       uint64_t offset);
+
+	/// The GPU address of `buffer`, a buffer createBufferOverPagesLater made, asked of the host
+	/// (PAGES_BUFFER_ADDRESS), which answers once the buffer lies there; 0 where no asker is set,
+	/// no answer came, the host refused the buffer's create, or it knows no such buffer of the
+	/// process's.
+	uint64_t pagesBufferAddress(RgfxObjId buffer);
+
 	/// A buffer at `offset` in the heap `heap`. No one waits for it: where the control ring
 	/// batches (RgfxRingWriter::postLater), it is held to go with the messages around it, before
 	/// anything posted after it and before any command buffer committed after it
@@ -439,22 +566,32 @@ public:
 	RgfxCreated createBufferAtOffset(RgfxObjId heap, uint64_t offset, uint64_t length,
 	                                 uint32_t options);
 
-	/// A Managed buffer of `length` bytes at a picked GPU address, its CPU copy the bytes at
-	/// `offset` in the heap over host memory `heap` (`BUFFER_MANAGED_AT_OFFSET`, where the
+	/// A Managed buffer of `length` bytes at a GPU address picked as createBuffer's, its CPU
+	/// copy the bytes at `offset` in the heap over host memory `heap` (`BUFFER_MANAGED_AT_OFFSET`, where the
 	/// device took RGFX_FEATURE_MANAGED_AT_OFFSET).
 	RgfxCreated createBufferManagedAtOffset(RgfxObjId heap, uint64_t offset, uint64_t length,
 	                                        uint32_t options,
 	                                        uint64_t align = kDefaultAddressAlign);
 
-	/// A Managed buffer of `length` bytes at a picked GPU address, its CPU copy the first `length`
-	/// bytes of the Shared buffer `cpu_buffer` over the process's memory (`MANAGED_BUFFER_CREATE`,
-	/// where the device took RGFX_FEATURE_MANAGED_BUFFER_SLABS). The pick holds `offset` bytes
+	/// A Managed buffer of `length` bytes at a GPU address picked as createBuffer's, its CPU copy
+	/// the first `length` bytes of the Shared buffer `cpu_buffer` over the process's memory (`MANAGED_BUFFER_CREATE`,
+	/// where the device took RGFX_FEATURE_MANAGED_BUFFER_SLABS), whose bytes from `zeroFrom` to
+	/// the length read zero as it is posted (RgfxManagedBufferZero): the host's GPU copy, where
+	/// it keeps one, starts with zeros there rather than the CPU copy's bytes. A `zeroFrom` of
+	/// `length` or more says nothing of them (sent as `length`). The pick holds `offset` bytes
 	/// more, and the buffer's address is the pick plus `offset`, as a no-copy buffer's over the
 	/// app's pages keeps its pointer's offset in its page (createBufferOverPages). The answer's
 	/// `gpu_address` is the address picked, given back through releaseAddress. No one waits for
 	/// it: held where the control ring batches, as createBufferAtOffset's buffer is.
+	///
+	/// Where the host makes Managed buffers at their copies (managedAtCopy), there is no pick:
+	/// the buffer's address is `copy_address`, the GPU address of `cpu_buffer`'s first byte, as
+	/// its create gave it, and the answer's `gpu_address` that less `offset`, so the buffer's is
+	/// still the answer's plus `offset`. The answer `sharesAddress`: the address goes back with
+	/// the copy. No object where `copy_address` is 0 or less than `offset`.
 	RgfxCreated createManagedBuffer(RgfxObjId cpu_buffer, uint64_t length, uint32_t options,
-	                                uint64_t align = kDefaultAddressAlign, uint64_t offset = 0);
+	                                uint64_t zeroFrom, uint64_t align = kDefaultAddressAlign,
+	                                uint64_t offset = 0, uint64_t copy_address = 0);
 
 	/// The process wrote `length` bytes at `location` of Managed buffer `buffer`'s CPU copy
 	/// (`didModifyRange:`): every command buffer committed after it sees them. Held where the
@@ -468,6 +605,14 @@ public:
 	/// carry it (carriesTextureDidModifyData), which posts nothing.
 	bool textureDidModifyData(RgfxObjId texture);
 
+	/// The identity of buffer `buffer`, a no-copy buffer the host reads in place, leaves the
+	/// process's Metal with no message, by the act `kind` (RGFX_BUFFER_ESCAPED_*): a message no one
+	/// waits for (postUnwaited), held or posted before anything posted after it and before any
+	/// command buffer committed after it, so the host has it before any command buffer that could
+	/// use the identity. False where it was neither held nor posted, and where the host does not
+	/// carry it (carriesBufferEscaped), which posts nothing.
+	bool bufferEscaped(RgfxObjId buffer, uint32_t kind);
+
 	// --- textures -------------------------------------------------------------
 
 	/// Gives a texture's resource id back as the texture goes (RgfxIdSpace::freeResourceId).
@@ -480,7 +625,8 @@ public:
 	/// Whether the device never got the create `created` describes (its message went nowhere:
 	/// the kext refused it, or the ring had no room), so no object of that id exists there: the
 	/// caller makes none, as Metal answers nil for an object it cannot make. Gives back the GPU
-	/// address and resource id it picked then, as no destroy will follow.
+	/// address and resource id it picked then, as no destroy will follow; an address it
+	/// `sharesAddress` with another object stays that object's.
 	bool refused(const RgfxCreated &created);
 
 	/// A texture of shape `desc`. When `heap` is RGFX_OBJ_NONE the texture is
@@ -716,12 +862,26 @@ public:
 	/// (RGFX_VIDEO_DECODE or RGFX_VIDEO_ENCODE), which video encoders name. Not answered.
 	RgfxCreated createVideoSession(uint32_t codec, uint32_t direction);
 
+	// --- command buffers in flight ----------------------------------------------
+
+	/// A command buffer of the process's committed, with a completion to come: its serial, which
+	/// commandBufferDone() takes back once (RgfxRetireGate::committed).
+	uint64_t commandBufferCommitted() { return m_retires.committed(); }
+	/// The buffer `serial` is done: completed by the host, failed, or gone without its
+	/// completion. Runs the destroys' give-backs that waited for it alone.
+	void commandBufferDone(uint64_t serial) { m_retires.completed(serial); }
+	/// The destroys' give-backs that wait for command buffers now, and the most that waited.
+	size_t heldGiveBacks() const { return m_retires.held(); }
+	size_t heldGiveBacksPeak() const { return m_retires.peak(); }
+
 	// --- destroy --------------------------------------------------------------
 
 	/// Drops the host handle for `obj_id` (an object of any kind, a queue
 	/// included: the host handle table knows the kind), after the waiting ICB records, which may
 	/// name it, then runs `after` (when set): what the host object lay over (its GPU address, its
-	/// resource id, its heap's bytes) goes back once the host is told to drop it. Where the
+	/// resource id, its heap's bytes) goes back once the host is told to drop it, and once the
+	/// host has completed every command buffer the process committed before this call
+	/// (RgfxRetireGate): at once where none is in flight, else at the last one's completion. Where the
 	/// destroy does not reach the ring (the kext refused it, as it does where its control ring
 	/// stays full), the host still holds the object: the destroy and its `after` wait, behind any
 	/// destroy waiting before them, and go out at the next destroy() or postWaitingDestroys(), so
@@ -729,16 +889,16 @@ public:
 	/// this destroy reached the ring now.
 	///
 	/// Where the route batches (RgfxRingWriter::batches), the destroy is held to go with others in
-	/// one call instead (RgfxRingWriter::postLater), unless `atOnce`, and `after` runs at once:
-	/// whatever reuses what it gives back, a create or a block's free, is posted after the held
-	/// destroys, so the host still drops the object first. A destroy the host orders other
+	/// one call instead (RgfxRingWriter::postLater), unless `atOnce`, and `after` goes to the gate
+	/// at once: whatever reuses what it gives back, a create or a block's free, is posted after
+	/// the held destroys, so the host still drops the object first. A destroy the host orders other
 	/// contexts' messages by goes `atOnce`: a texture over an IOSurface, which a present of the
 	/// surface waits for (docs/graphics-kext/design.md, "Destroys and heap-placed buffers go
 	/// together").
 	bool destroy(RgfxObjId obj_id, std::function<void()> after = {}, bool atOnce = false);
 
 	/// Posts the destroys waiting (destroy()), in the order they were made, each one's `after`
-	/// run once it is on the ring, until one is refused again. One load where none waits.
+	/// handed to the gate once it is on the ring, until one is refused again. One load where none waits.
 	/// Returns whether none waits now.
 	bool postWaitingDestroys();
 
@@ -746,7 +906,8 @@ public:
 	/// buffer's commit does before the buffer goes on its ring, which the host reads after the
 	/// control ring's messages posted before it: whether nothing but destroys stays held, so no
 	/// create the buffer may name, nor a Managed buffer's range it may read. Destroys left held
-	/// wait for a later post, as refused ones do.
+	/// wait for a later post, as refused ones do. What another thread holds once the post is made
+	/// is not counted (RgfxRingWriter::flushLeavesBut): the buffer cannot name it.
 	bool postHeldCreates();
 
 	/// The control ring's writer, where a command buffer's commit may hand its publish to the held
@@ -767,6 +928,15 @@ public:
 	/// is a safe floor for the first slice.
 	static constexpr uint64_t kDefaultAddressAlign = 256;
 
+	/// What a device heap's GPU address is a multiple of, from its Private block's first
+	/// byte (createHeap): 256 KiB, the largest image alignment measured on the hosts' GPUs (a
+	/// multisample target on an RX 7900 XTX; 64 KiB on a Radeon 780M and an Iris Xe, 1 KiB on
+	/// an RTX 3090). The host binds a heap's texture at the heap's offset in the block's memory
+	/// plus the texture's offset, which Metal's rule aligns, and metal2vulkan-runtime refuses one
+	/// whose place there is off the image's alignment; the block's memory starts at a multiple
+	/// of 2 MiB there.
+	static constexpr uint64_t kHeapAddressAlign = 0x40000;
+
 private:
 	RgfxRingWriter &m_control;
 	RgfxIdSpace &m_ids;
@@ -780,9 +950,12 @@ private:
 	EventTakeFn m_eventTake = nullptr;
 	bool m_privateRenderState = false;
 	bool m_textureDidModifyData = false;
+	bool m_bufferEscaped = false;
 	bool m_rateMaps = false;
 	bool m_functionPointers = false;
 	bool m_dynamicLibraries = false;
+	bool m_managedAtCopy = false;
+	bool m_pagesLater = false;
 	bool m_sharesPipelines = false;
 	void *m_eventContext = nullptr;
 
@@ -793,6 +966,10 @@ private:
 	// `post`'s known pipelines, then the kext's answers of every process, where it can.
 	void postPipeline(uint32_t type, const uint8_t *message, uint32_t size, RgfxCreated &out,
 	                  RgfxPipelinePost *post);
+	// Posts the BUFFER_OVER_PAGES of `out`'s object at `out.gpu_address` plus `offset`
+	// (createBufferOverPages, createBufferOverPagesAt), its posting and seqno into `out`.
+	void postBufferOverPages(RgfxCreated &out, uint64_t length, uint32_t options,
+	                         uint64_t block_offset, uint64_t block_size, uint64_t offset);
 
 	// heapTextureSizeAndAlign's answers, by the shape's bytes, under m_sizesLock.
 	typedef std::array<uint8_t, sizeof(RgfxTextureDescriptor)> SizeKey;
@@ -816,6 +993,8 @@ private:
 	std::mutex m_destroyLock;
 	std::atomic<bool> m_destroysWaiting{false};
 	std::deque<WaitingDestroy> m_destroys;
+	// The destroys' give-backs, held for the command buffers committed before each destroy.
+	RgfxRetireGate m_retires;
 	// Posts OBJECT_DESTROY of `obj_id`: whether it reached the ring.
 	bool postDestroy(RgfxObjId obj_id);
 

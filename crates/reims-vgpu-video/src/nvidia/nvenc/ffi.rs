@@ -1,7 +1,8 @@
 //! NVENC's declarations (`nvEncodeAPI.h`), the subset this crate uses, at
 //! NVENC API 13.1: the function list, sessions on a CUDA context, the codec,
 //! profile and preset GUIDs, caps, the configuration and initialisation,
-//! input and bitstream buffers, pictures, and the sequence parameters.
+//! input and bitstream buffers, CUDA memory registered and mapped as input,
+//! pictures, and the sequence parameters.
 //!
 //! Field names are the header's, so that `crate::nvidia::layout`'s test can check
 //! each size and offset against ffnvcodec's `nvEncodeAPI.h` (13.1.15.0).
@@ -67,9 +68,12 @@ pub(crate) const NV_ENC_PRESET_CONFIG_VER: u32 = struct_version(5) | (1 << 31);
 pub(crate) const NV_ENC_PIC_PARAMS_VER: u32 = struct_version(7) | (1 << 31);
 pub(crate) const NV_ENC_LOCK_BITSTREAM_VER: u32 = struct_version(2) | (1 << 31);
 pub(crate) const NV_ENC_LOCK_INPUT_BUFFER_VER: u32 = struct_version(1);
+pub(crate) const NV_ENC_REGISTER_RESOURCE_VER: u32 = struct_version(5);
+pub(crate) const NV_ENC_MAP_INPUT_RESOURCE_VER: u32 = struct_version(4);
 pub(crate) const NV_ENC_SEQUENCE_PARAM_PAYLOAD_VER: u32 = struct_version(1);
 pub(crate) const NV_ENC_OPEN_ENCODE_SESSION_EX_PARAMS_VER: u32 = struct_version(1);
 pub(crate) const NV_ENCODE_API_FUNCTION_LIST_VER: u32 = struct_version(2);
+pub(crate) const NV_ENC_RESTORE_ENCODER_STATE_PARAMS_VER: u32 = struct_version(2);
 
 /// `NVENC_INFINITE_GOPLENGTH`.
 pub(crate) const NVENC_INFINITE_GOPLENGTH: u32 = 0xffff_ffff;
@@ -116,6 +120,11 @@ pub(crate) const NV_ENC_BUFFER_FORMAT_YUV420_10BIT: NV_ENC_BUFFER_FORMAT = 0x1_0
 
 pub(crate) const NV_ENC_MEMORY_HEAP_AUTOSELECT: NvEncEnum = 0;
 
+/// `NV_ENC_INPUT_RESOURCE_TYPE_CUDADEVICEPTR`: a CUDA device pointer.
+pub(crate) const NV_ENC_INPUT_RESOURCE_TYPE_CUDADEVICEPTR: NvEncEnum = 1;
+/// `NV_ENC_INPUT_IMAGE`: a registered resource used as an input picture.
+pub(crate) const NV_ENC_INPUT_IMAGE: NvEncEnum = 0;
+
 pub(crate) const NV_ENC_TUNING_INFO_HIGH_QUALITY: NV_ENC_TUNING_INFO = 1;
 pub(crate) const NV_ENC_TUNING_INFO_LOW_LATENCY: NV_ENC_TUNING_INFO = 2;
 
@@ -134,6 +143,11 @@ pub(crate) const NV_ENC_PIC_TYPE_NONREF_P: NV_ENC_PIC_TYPE = 0x7;
 pub(crate) const NV_ENC_PIC_FLAG_FORCEIDR: u32 = 0x2;
 pub(crate) const NV_ENC_PIC_FLAG_OUTPUT_SPSPPS: u32 = 0x4;
 pub(crate) const NV_ENC_PIC_FLAG_EOS: u32 = 0x8;
+pub(crate) const NV_ENC_PIC_FLAG_DISABLE_ENC_STATE_ADVANCE: u32 = 0x10;
+
+/// `NV_ENC_STATE_RESTORE_TYPE`.
+pub(crate) type NV_ENC_STATE_RESTORE_TYPE = c_int;
+pub(crate) const NV_ENC_STATE_RESTORE_FULL: NV_ENC_STATE_RESTORE_TYPE = 0x01;
 
 pub(crate) const NV_ENC_H264_ENTROPY_CODING_MODE_CABAC: NvEncEnum = 0x1;
 pub(crate) const NV_ENC_H264_ENTROPY_CODING_MODE_CAVLC: NvEncEnum = 0x2;
@@ -157,6 +171,7 @@ pub(crate) mod caps {
     pub(crate) const WIDTH_MIN: NV_ENC_CAPS = 45;
     pub(crate) const HEIGHT_MIN: NV_ENC_CAPS = 46;
     pub(crate) const SUPPORT_MULTIPLE_REF_FRAMES: NV_ENC_CAPS = 47;
+    pub(crate) const DISABLE_ENC_STATE_ADVANCE: NV_ENC_CAPS = 51;
 }
 
 /// `NV_ENC_CAPS`' names without their `NV_ENC_CAPS_` prefix, by value,
@@ -711,6 +726,20 @@ pub(crate) struct NV_ENC_PIC_PARAMS {
     pub(crate) reserved6: [*mut c_void; 57],
 }
 
+/// `NV_ENC_RESTORE_ENCODER_STATE_PARAMS`.
+#[repr(C)]
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct NV_ENC_RESTORE_ENCODER_STATE_PARAMS {
+    pub(crate) version: u32,
+    pub(crate) bufferIdx: u32,
+    pub(crate) state: NV_ENC_STATE_RESTORE_TYPE,
+    pub(crate) reserved: u32,
+    pub(crate) outputBitstream: *mut c_void,
+    pub(crate) completionEvent: *mut c_void,
+    pub(crate) reserved1: [u32; 64],
+    pub(crate) reserved2: [*mut c_void; 64],
+}
+
 /// `NV_ENC_LOCK_BITSTREAM`.
 #[repr(C)]
 #[derive(Clone, Copy, Debug)]
@@ -761,6 +790,41 @@ pub(crate) struct NV_ENC_LOCK_INPUT_BUFFER {
     pub(crate) pitch: u32,
     pub(crate) reserved1: [u32; 251],
     pub(crate) reserved2: [*mut c_void; 64],
+}
+
+/// `NV_ENC_REGISTER_RESOURCE`.
+#[repr(C)]
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct NV_ENC_REGISTER_RESOURCE {
+    pub(crate) version: u32,
+    pub(crate) resourceType: NvEncEnum,
+    pub(crate) width: u32,
+    pub(crate) height: u32,
+    pub(crate) pitch: u32,
+    pub(crate) subResourceIndex: u32,
+    pub(crate) resourceToRegister: *mut c_void,
+    pub(crate) registeredResource: *mut c_void,
+    pub(crate) bufferFormat: NV_ENC_BUFFER_FORMAT,
+    pub(crate) bufferUsage: NvEncEnum,
+    pub(crate) pInputFencePoint: *mut c_void,
+    pub(crate) chromaOffset: [u32; 2],
+    pub(crate) chromaOffsetIn: [u32; 2],
+    pub(crate) reserved1: [u32; 244],
+    pub(crate) reserved2: [*mut c_void; 61],
+}
+
+/// `NV_ENC_MAP_INPUT_RESOURCE`.
+#[repr(C)]
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct NV_ENC_MAP_INPUT_RESOURCE {
+    pub(crate) version: u32,
+    pub(crate) subResourceIndex: u32,
+    pub(crate) inputResource: *mut c_void,
+    pub(crate) registeredResource: *mut c_void,
+    pub(crate) mappedResource: *mut c_void,
+    pub(crate) mappedBufferFmt: NV_ENC_BUFFER_FORMAT,
+    pub(crate) reserved1: [u32; 251],
+    pub(crate) reserved2: [*mut c_void; 63],
 }
 
 /// `NV_ENC_SEQUENCE_PARAM_PAYLOAD`.
@@ -904,13 +968,13 @@ function_list! {
         nvEncGetSequenceParams: fn(Encoder, *mut NV_ENC_SEQUENCE_PARAM_PAYLOAD) -> NVENCSTATUS;
         nvEncRegisterAsyncEvent: fn(Encoder, *mut c_void) -> NVENCSTATUS;
         nvEncUnregisterAsyncEvent: fn(Encoder, *mut c_void) -> NVENCSTATUS;
-        nvEncMapInputResource: fn(Encoder, *mut c_void) -> NVENCSTATUS;
+        nvEncMapInputResource: fn(Encoder, *mut NV_ENC_MAP_INPUT_RESOURCE) -> NVENCSTATUS;
         nvEncUnmapInputResource: fn(Encoder, *mut c_void) -> NVENCSTATUS;
         nvEncDestroyEncoder: fn(Encoder) -> NVENCSTATUS;
         nvEncInvalidateRefFrames: fn(Encoder, u64) -> NVENCSTATUS;
         nvEncOpenEncodeSessionEx: fn(*mut NV_ENC_OPEN_ENCODE_SESSION_EX_PARAMS, *mut Encoder)
             -> NVENCSTATUS;
-        nvEncRegisterResource: fn(Encoder, *mut c_void) -> NVENCSTATUS;
+        nvEncRegisterResource: fn(Encoder, *mut NV_ENC_REGISTER_RESOURCE) -> NVENCSTATUS;
         nvEncUnregisterResource: fn(Encoder, *mut c_void) -> NVENCSTATUS;
         nvEncReconfigureEncoder: fn(Encoder, *mut NV_ENC_RECONFIGURE_PARAMS) -> NVENCSTATUS;
         reserved1: fn() -> NVENCSTATUS;
@@ -931,7 +995,8 @@ function_list! {
             *mut NV_ENC_INITIALIZE_PARAMS,
             *mut NV_ENC_SEQUENCE_PARAM_PAYLOAD,
         ) -> NVENCSTATUS;
-        nvEncRestoreEncoderState: fn(Encoder, *mut c_void) -> NVENCSTATUS;
+        nvEncRestoreEncoderState: fn(Encoder, *mut NV_ENC_RESTORE_ENCODER_STATE_PARAMS)
+            -> NVENCSTATUS;
         nvEncLookaheadPicture: fn(Encoder, *mut c_void) -> NVENCSTATUS;
     }
     reserved2: 275
@@ -956,6 +1021,8 @@ unsafe impl Zeroed for NV_ENC_CREATE_INPUT_BUFFER {}
 // SAFETY: as above.
 unsafe impl Zeroed for NV_ENC_CREATE_BITSTREAM_BUFFER {}
 // SAFETY: as above.
+unsafe impl Zeroed for NV_ENC_RESTORE_ENCODER_STATE_PARAMS {}
+// SAFETY: as above.
 unsafe impl Zeroed for NV_ENC_CONFIG {}
 // SAFETY: as above.
 unsafe impl Zeroed for NV_ENC_INITIALIZE_PARAMS {}
@@ -969,6 +1036,10 @@ unsafe impl Zeroed for NV_ENC_PIC_PARAMS {}
 unsafe impl Zeroed for NV_ENC_LOCK_BITSTREAM {}
 // SAFETY: as above.
 unsafe impl Zeroed for NV_ENC_LOCK_INPUT_BUFFER {}
+// SAFETY: as above.
+unsafe impl Zeroed for NV_ENC_REGISTER_RESOURCE {}
+// SAFETY: as above.
+unsafe impl Zeroed for NV_ENC_MAP_INPUT_RESOURCE {}
 // SAFETY: as above.
 unsafe impl Zeroed for NV_ENC_SEQUENCE_PARAM_PAYLOAD {}
 // SAFETY: as above.
@@ -996,6 +1067,8 @@ const _: () = {
     assert!(size_of::<NV_ENC_PIC_PARAMS>() == 3360);
     assert!(size_of::<NV_ENC_LOCK_BITSTREAM>() == 1544);
     assert!(size_of::<NV_ENC_LOCK_INPUT_BUFFER>() == 1544);
+    assert!(size_of::<NV_ENC_REGISTER_RESOURCE>() == 1536);
+    assert!(size_of::<NV_ENC_MAP_INPUT_RESOURCE>() == 1544);
     assert!(size_of::<NV_ENC_SEQUENCE_PARAM_PAYLOAD>() == 1544);
     assert!(size_of::<NV_ENC_OPEN_ENCODE_SESSION_EX_PARAMS>() == 1552);
     assert!(size_of::<NV_ENCODE_API_FUNCTION_LIST>() == 2552);

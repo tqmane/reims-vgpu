@@ -19,13 +19,19 @@ use crate::wire::*;
 /// The queue the tests make, in context 5.
 const QUEUE: u64 = (5 << RGFX_CONTEXT_OBJ_ID_SHIFT) | 1;
 
+/// The posts a host timed for the trace: each one's kind and values ([`Host::trace`]).
+type Timed = Arc<Mutex<Vec<(&'static str, Vec<u64>)>>>;
+
 /// A host that keeps each queue's completion poster as the device tells it of the queue, and
-/// records what the device told it of its completion rings and the threads it raised on.
+/// records what the device told it of its completion rings, the threads it raised on, and the
+/// posts it timed for the trace, which it times on the tests' platform handler thread
+/// ([`returns_at_once`]) alone.
 #[derive(Clone, Default)]
 struct PostingHost {
     posters: Arc<Mutex<Vec<CompletionPoster>>>,
     degraded: Arc<Mutex<Vec<RingDegradation>>>,
     raised_on: Arc<Mutex<Vec<Option<String>>>>,
+    timed: Timed,
 }
 
 impl Host for PostingHost {
@@ -39,6 +45,14 @@ impl Host for PostingHost {
     fn ring_degraded(&self, kind: RingDegradation) {
         self.degraded.lock().push(kind);
     }
+    fn trace(&self, kind: &'static str, values: &[u64]) {
+        if matches!(kind, "qraise" | "qhanded") {
+            self.timed.lock().push((kind, values.to_vec()));
+        }
+    }
+    fn times_posts_here(&self) -> bool {
+        std::thread::current().name() == Some("platform-handler")
+    }
 }
 
 impl PostingHost {
@@ -49,6 +63,11 @@ impl PostingHost {
 
     fn degraded(&self) -> Vec<RingDegradation> {
         self.degraded.lock().clone()
+    }
+
+    /// The timed posts' kinds and values ([`Host::trace`]).
+    fn timed(&self) -> Vec<(&'static str, Vec<u64>)> {
+        self.timed.lock().clone()
     }
 }
 
@@ -221,6 +240,19 @@ fn on_service_thread(name: &Option<String>) -> bool {
     name.as_deref() == Some(&*format!("reims-vgpu.graphics-queue-{QUEUE:#x}"))
 }
 
+/// Waits, after a post handed a record over onto the tests' queue's full ring, until the queue's
+/// service thread sleeps with no wake pending ([`crate::wake::Wake::parked`]). The hand-over woke
+/// it, and each take of a wake is followed by a look at the records handed over, so it has looked
+/// since and found no room, the record still handed over; with the device's poll for room at a
+/// minute, it looks again only when woken, which the guest's take of the ring does not do.
+fn wait_service_thread_parked(rig: &Rig) {
+    let queue = rig.device.shared.queues.lock().by_obj[&QUEUE].clone();
+    assert!(
+        eventually(|| queue.wake.parked(None)),
+        "the queue's service thread did not park"
+    );
+}
+
 /// A post that waits for nothing onto a full queue ring returns at once, the record handed to
 /// the queue's service thread with what follows it; a post that waits goes behind them, and waits
 /// for nothing either. Once the guest takes the ring, the service thread posts them in their
@@ -286,8 +318,9 @@ fn a_post_unwaiting_onto_a_full_queue_ring_returns_at_once_and_its_records_follo
 }
 
 /// A post that waits for nothing, finding records handed over and not yet posted, goes behind
-/// them though the ring has room by then, posting them first, and a tried post goes nowhere:
-/// here the guest takes the ring while the service thread, waiting for room, has not looked again
+/// them though the ring has room by then, and they are posted first, here or on the service
+/// thread its hand-over wakes; a tried post goes nowhere: here the guest takes the ring while the
+/// service thread, waiting for room, has not looked again
 #[test]
 fn a_post_unwaiting_goes_behind_records_handed_over_though_the_ring_has_room() {
     let host = PostingHost::default();
@@ -303,22 +336,85 @@ fn a_post_unwaiting_goes_behind_records_handed_over_though_the_ring_has_room() {
     poster.post_unwaiting(&record(HOLDS), None);
     // The service thread found no room for the record and looks again only after its poll; the
     // guest makes room, ringing nothing.
-    std::thread::sleep(Duration::from_millis(50));
+    wait_service_thread_parked(&rig);
     let (taken, consumed) = take_all(&rig, 0);
     assert_eq!(taken.len() as u64, HOLDS);
     assert!(!poster.try_post(&record(99)), "a tried post went ahead");
-    std::thread::sleep(Duration::from_millis(20));
     assert_eq!(
         produced(&rig),
         consumed,
         "a post went ahead of a record handed over"
     );
 
+    // Its hand-over wakes the service thread, which may take the records first: whichever
+    // thread posts them posts both, in their order.
     poster.post_unwaiting(&record(HOLDS + 1), None);
-    assert_eq!(produced(&rig), consumed + 16 + 2 * 48);
+    assert!(
+        eventually(|| produced(&rig) == consumed + 16 + 2 * 48),
+        "the records handed over were not posted: produced {}",
+        produced(&rig)
+    );
     let (taken, _) = take_all(&rig, consumed);
     assert_eq!(taken, [HOLDS, HOLDS + 1]);
     assert_eq!(rig.device.handed_over(), 2);
+}
+
+/// On a thread where the host times posts, a raise of a queue's vector is traced as `qraise`, with
+/// the queue, and a post of the records handed over on its ring as `qhanded`, with the queue and
+/// how many it posted, after the raises among them; on another thread neither is
+#[test]
+fn a_host_that_times_posts_on_a_thread_is_told_of_the_raises_and_handed_posts_there() {
+    let host = PostingHost::default();
+    let rig = queue_rig(&host);
+    rig.device
+        .shared
+        .room_poll_ns
+        .store(60_000_000_000, Ordering::Relaxed);
+    let arm = || {
+        rig.region()
+            .atomic_u32(QUEUE_COMPLETE + 0xc0)
+            .store(1, Ordering::SeqCst);
+    };
+    let poster = host.poster();
+    let raised = host.raised_on.lock().len();
+    arm();
+    let posted = {
+        let poster = poster.clone();
+        returns_at_once(move || poster.post_unwaiting(&record(0), None))
+    };
+    assert!(posted);
+    arm();
+    poster.post(&record(1));
+    assert_eq!(host.raised_on.lock().len(), raised + 2);
+    let timed = host.timed();
+    assert_eq!(timed.len(), 1, "{timed:?}");
+    assert_eq!((timed[0].0, timed[0].1[0]), ("qraise", QUEUE));
+
+    // A record handed over behind a full ring: the service thread finds no room and looks again
+    // only after its poll, and the guest makes room, ringing nothing.
+    for cb in 2..HOLDS {
+        poster.post(&record(cb));
+    }
+    poster.post_unwaiting(&record(HOLDS), None);
+    wait_service_thread_parked(&rig);
+    let (taken, consumed) = take_all(&rig, 0);
+    assert_eq!(taken.len() as u64, HOLDS);
+    arm();
+    let queue = rig.device.shared.queues.lock().by_obj[&QUEUE].clone();
+    let shared = Arc::clone(&rig.device.shared);
+    assert!(returns_at_once(move || assert!(shared.post_handed(&queue))));
+    assert_eq!(produced(&rig), consumed + 16 + 48);
+    let timed = host.timed();
+    let kinds: Vec<_> = timed
+        .iter()
+        .map(|(kind, values)| (*kind, values[0]))
+        .collect();
+    assert_eq!(
+        kinds,
+        [("qraise", QUEUE), ("qraise", QUEUE), ("qhanded", QUEUE)]
+    );
+    assert_eq!(timed[2].1[1], 1, "the records it posted");
+    assert!(timed[2].1[2] >= timed[1].1[1], "its time holds its raise's");
 }
 
 /// The records handed over to a queue's service thread when the device is reset are dropped,
@@ -381,7 +477,13 @@ struct AnsweringHost {
 
 impl Host for AnsweringHost {
     fn raise_interrupt(&self, _vector: u32) {}
-    fn present_surface(&self, _iosurface_id: u32, _generation: Option<u64>, answer: PresentAnswer) {
+    fn present_surface(
+        &self,
+        _display: u32,
+        _iosurface_id: u32,
+        _generation: Option<u64>,
+        answer: PresentAnswer,
+    ) {
         self.answers.lock().push(answer);
     }
     fn ring_degraded(&self, kind: RingDegradation) {

@@ -45,7 +45,7 @@ use reims_vgpu_graphics::wire::{
     RGFX_CMD_BUFFER_OVER_SURFACE_PAGES, RGFX_CMD_COMPUTE_PIPELINE_CREATE,
     RGFX_CMD_DEPTH_STENCIL_CREATE, RGFX_CMD_EVENT_CREATE, RGFX_CMD_FENCE_CREATE,
     RGFX_CMD_HEAP_CREATE, RGFX_CMD_HEAP_OVER_HOST_MEMORY, RGFX_CMD_HEAP_OVER_PAGES,
-    RGFX_CMD_LINEAR_TEXTURE_FROM_BUFFER, RGFX_CMD_MANAGED_BUFFER_CREATE,
+    RGFX_CMD_HEAP_OVER_POOL, RGFX_CMD_LINEAR_TEXTURE_FROM_BUFFER, RGFX_CMD_MANAGED_BUFFER_CREATE,
     RGFX_CMD_MANAGED_TEXTURE_CREATE, RGFX_CMD_MESH_RENDER_PIPELINE_CREATE,
     RGFX_CMD_RENDER_PIPELINE_CREATE, RGFX_CMD_SAMPLER_CREATE, RGFX_CMD_SHARED_EVENT_CREATE,
     RGFX_CMD_TEXTURE_CREATE, RGFX_CMD_TEXTURE_FROM_BUFFER, RGFX_CMD_TEXTURE_FROM_IOSURFACE,
@@ -115,7 +115,22 @@ pub(crate) fn reference(obj_id: u64) -> Raise {
     ))
 }
 
-/// Whether `raise` is a resolver's of an object whose create the host refused ([`reference()`]).
+/// The raise of a resolver that met `obj_id`, a buffer over a device cache's buffer itself whose
+/// memory, made at its first use, the platform refused (the cache's module doc, "Deferred
+/// memory"): the op that named it is dropped as for a refused object's ([`is_refused`]), and the
+/// command buffer fails with Metal's out-of-memory error at its commit
+/// ([`super::GraphicsDecoder::require_buffer`]); elsewhere it is refused as any other raise is.
+#[cold]
+#[inline(never)]
+pub(crate) fn out_of_memory(obj_id: u64) -> Raise {
+    Raise::foreign(SITE).with_detail(format_args!(
+        "an op named object {obj_id:#x}, over a device cache's buffer whose memory the platform \
+         refused"
+    ))
+}
+
+/// Whether `raise` is a resolver's of an object whose create the host refused ([`reference()`]),
+/// or of a cache's buffer refused its memory ([`out_of_memory()`]).
 pub(crate) fn is_refused(raise: &Raise) -> bool {
     raise.origin() == Origin::Boundary(SITE)
 }
@@ -173,6 +188,7 @@ pub(crate) fn posted_create(message: &[u8]) -> Option<(u32, u64)> {
             | RGFX_CMD_HEAP_CREATE
             | RGFX_CMD_HEAP_OVER_HOST_MEMORY
             | RGFX_CMD_HEAP_OVER_PAGES
+            | RGFX_CMD_HEAP_OVER_POOL
             | RGFX_CMD_TEXTURE_CREATE
             | RGFX_CMD_MANAGED_TEXTURE_CREATE
             | RGFX_CMD_TEXTURE_VIEW

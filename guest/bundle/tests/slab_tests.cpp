@@ -40,8 +40,9 @@ constexpr uint64_t kMiB = 1ull << 20;
 // Memory of the test's own, handed out first fit in units of `unitBytes` (16 KiB, as the region's),
 // every byte 0xee as it first comes, with a log of what the allocator asked of it, in order. Its
 // Shared classes are heaped where `heapedClasses`, as the region's are. A give waits while the
-// gate is shut (shut()), as a block's release waits for the host, and `held` counts the gives
-// that came to it.
+// gate is shut (shut()), as a block's release waits for the host, but for one let through
+// (letOneThrough()) and those of the thread passThread() names; `held` counts the gives that
+// waited at it, and `passed` that thread's.
 struct Source : RgfxSlabSource {
 	std::vector<uint8_t> raw;
 	uint8_t *base; // raw's first byte at a 16 KiB boundary
@@ -60,6 +61,9 @@ struct Source : RgfxSlabSource {
 	std::condition_variable gateMoved;
 	bool gateShut = false;
 	int held = 0;
+	std::thread::id passer; // whose gives the shut gate lets through
+	int letThrough = 0;     // other gives the shut gate lets through
+	int passed = 0;         // the passer's gives
 
 	explicit Source(uint64_t size, uint64_t unit = 0x4000)
 	    : raw(size + 0x4000, 0xee), bytes(size), free(size), unitBytes(unit)
@@ -73,7 +77,7 @@ struct Source : RgfxSlabSource {
 	{
 		return heapedClasses && ((options >> 4) & 0xf) == 0;
 	}
-	bool take(uint64_t size, Memory *out) override
+	bool take(uint64_t size, bool heap, Memory *out) override
 	{
 		std::lock_guard<std::mutex> hold(lock);
 		uint64_t at = 0;
@@ -96,9 +100,15 @@ struct Source : RgfxSlabSource {
 	{
 		{
 			std::unique_lock<std::mutex> gate(gateLock);
-			held++;
-			gateMoved.notify_all();
-			gateMoved.wait(gate, [this] { return !gateShut; });
+			if (gateShut && std::this_thread::get_id() == passer) {
+				passed++;
+			} else {
+				held++;
+				gateMoved.notify_all();
+				gateMoved.wait(gate, [this] { return !gateShut || letThrough > 0; });
+				if (gateShut)
+					letThrough--;
+			}
 		}
 		std::lock_guard<std::mutex> hold(lock);
 		gives++;
@@ -144,6 +154,26 @@ struct Source : RgfxSlabSource {
 			gateShut = false;
 		}
 		gateMoved.notify_all();
+	}
+	// Lets one give the shut gate holds, or the next to come, through.
+	void letOneThrough()
+	{
+		{
+			std::lock_guard<std::mutex> gate(gateLock);
+			letThrough++;
+		}
+		gateMoved.notify_all();
+	}
+	// The shut gate lets `thread`'s gives through.
+	void passThread(std::thread::id thread)
+	{
+		std::lock_guard<std::mutex> gate(gateLock);
+		passer = thread;
+	}
+	int passes()
+	{
+		std::lock_guard<std::mutex> gate(gateLock);
+		return passed;
 	}
 	// Waits until `n` gives came to the gate.
 	void waitHeld(int n)
@@ -302,6 +332,7 @@ void test_slab_zeroing()
 	RgfxSlabs slabs(source);
 	RgfxSlabs::Range r;
 	CHECK(slabs.take(0x3000, kShared, 0, &r) && allBytes(r.contents, 0x3000, 0));
+	CHECK(r.zeroFrom == 0); // a range reads zero from its caller's bytes on
 	// The rest of the slab is still the source's bytes until the background zeroes it.
 	CHECK(r.contents[0x3000] == 0xee && slabs.stats().dirtyBytes == 0x20000 - 0x3000);
 	std::memset(r.contents, 0xa5, 0x3000);
@@ -312,6 +343,7 @@ void test_slab_zeroing()
 	// The caller writes its first 256 bytes: the rest reads zero.
 	CHECK(again.contents[0] == 0xa5 && again.contents[0xff] == 0xa5 &&
 	      allBytes(again.contents + 0x100, 0x1f00, 0));
+	CHECK(again.zeroFrom == 0x100);
 	slabs.give(again);
 	while (slabs.step()) {
 	}
@@ -321,7 +353,13 @@ void test_slab_zeroing()
 	// Clean memory is taken as it is: a byte the background zeroed and nothing wrote since.
 	RgfxSlabs::Range clean;
 	CHECK(slabs.take(0x20000, kShared, 0, &clean) && allBytes(clean.contents, 0x20000, 0));
+	CHECK(clean.zeroFrom == 0);
 	slabs.give(clean);
+	// Bytes of the caller's past the range: none of it reads zero for sure.
+	RgfxSlabs::Range past;
+	CHECK(slabs.take(0x800, kShared, 0x5000, &past) && past.size == 0x1000 &&
+	      past.zeroFrom == 0x1000);
+	slabs.give(past);
 	// A source's zeroed slabs are clean from the start.
 	Source zeroed(64 * kMiB);
 	zeroed.zeroed = true;
@@ -419,6 +457,70 @@ void test_slab_idle_empty_slabs_go()
 	g_testNowMs += RgfxSlabs::kCacheIdleMs;
 	drain();
 	CHECK(slabs.stats().cachedSlabs == 0 && slabs.stats().slabs == 0);
+}
+
+// CHURN: the slabs made, the small buffers' slabs emptied, the empty ones kept that a buffer took
+// from again and those let go, and the cached slabs large buffers took, counted; the background's
+// step calls the churn log with them once they changed, kChurnLogMs after its last call at the
+// soonest.
+std::vector<RgfxSlabs::Churn> g_churnLines;
+void testChurnLog(void *, const RgfxSlabs::Churn &churn) { g_churnLines.push_back(churn); }
+
+void test_slab_churn_counts()
+{
+	Source source(64 * kMiB);
+	RgfxSlabs slabs(source);
+	g_testNowMs = 1000;
+	g_churnLines.clear();
+	slabs.setClock(&testClock, nullptr);
+	slabs.setChurnLog(&testChurnLog, nullptr);
+	auto drain = [&]() {
+		while (slabs.step()) {
+		}
+	};
+	drain();
+	CHECK(g_churnLines.empty()); // nothing counted yet
+	// Slabs of 256 KiB, 512 KiB, 1 and 2 MiB, each emptied: the last two let go.
+	std::vector<RgfxSlabs::Range> held;
+	while (source.takes < 4) {
+		RgfxSlabs::Range r;
+		CHECK(slabs.take(0x20000, kShared, 0, &r));
+		held.push_back(r);
+	}
+	for (auto &r : held)
+		slabs.give(r);
+	RgfxSlabs::Churn c = slabs.churn();
+	CHECK(c.classMade == 4 && c.classMadeBytes == 3840 * 1024 && c.emptied == 4);
+	CHECK(c.emptyLetGo == 2 && c.refilled == 0 && c.dedicatedMade == 0);
+	// A kept empty slab taken from again, the oldest: 256 KiB.
+	RgfxSlabs::Range r;
+	CHECK(slabs.take(0x1000, kShared, 0, &r) && source.takes == 4);
+	c = slabs.churn();
+	CHECK(c.refilled == 1 && c.refilledBytes == 256 * 1024 && c.classMade == 4);
+	// The first log line at the first step with the counts changed.
+	drain();
+	CHECK(g_churnLines.size() == 1 && g_churnLines[0].refilled == 1 &&
+	      g_churnLines[0].emptyLetGo == 2);
+	// A large buffer's slab made, cached at its free, taken again: counted, logged no sooner
+	// than kChurnLogMs after the last line.
+	RgfxSlabs::Range big, again;
+	CHECK(slabs.take(3 * kMiB, kShared, 0, &big));
+	slabs.give(big);
+	CHECK(slabs.take(2 * kMiB, kShared, 0, &again) && again.slab == big.slab);
+	c = slabs.churn();
+	CHECK(c.dedicatedMade == 1 && c.dedicatedReused == 1 && c.dedicatedReusedBytes == 3 * kMiB);
+	g_testNowMs += RgfxSlabs::kChurnLogMs - 1;
+	drain();
+	CHECK(g_churnLines.size() == 1);
+	g_testNowMs += 1;
+	drain();
+	CHECK(g_churnLines.size() == 2 && g_churnLines[1].dedicatedReused == 1);
+	// No line where nothing changed.
+	g_testNowMs += 2 * RgfxSlabs::kChurnLogMs;
+	drain();
+	CHECK(g_churnLines.size() == 2);
+	slabs.give(again);
+	slabs.give(r);
 }
 
 // A buffer past 1 MiB takes a slab of its own; once freed the slab is cached, and a later buffer
@@ -704,6 +806,55 @@ void test_slab_take_waits_for_slabs_given_back()
 	CHECK(source.used() == 0 && slabs.stats().slabs == 0);
 }
 
+// A create that waited for a slab on its way back gives back, before it asks again, the slabs let
+// go while it waited (THE FALLBACKS), which the background thread, behind on its drops as under
+// CPU load, leaves doomed with their memory out of the source: a 1.25 MiB slab and two of 3 MiB
+// fill the source, and the first is let go, its release on the background held at the source,
+// while another thread asks for 3 MiB; the two others are let go as it waits, and once the first
+// is back, 1.25 MiB short of the create's 3, the background's release of the next is held too.
+void test_slab_take_gives_back_slabs_let_go_while_it_waited()
+{
+	Source source(7 * kMiB + (256 << 10));
+	RgfxSlabs slabs(source);
+	CHECK(slabs.start());
+	RgfxSlabs::Range first, second, third;
+	CHECK(slabs.take(kMiB + (256 << 10), kShared, 0, &first));
+	CHECK(slabs.take(3 * kMiB, kShared, 0, &second) && slabs.take(3 * kMiB, kShared, 0, &third));
+	CHECK(source.used() == source.bytes);
+	// Past the cache's cap (a sixteenth of the source), each slab goes as its buffer does.
+	source.shut();
+	slabs.give(first);
+	source.waitHeld(1);
+	std::atomic<int> answer{-1};
+	RgfxSlabs::Range got;
+	std::thread taker([&] { answer = slabs.take(3 * kMiB, kShared, 0, &got) ? 1 : 0; });
+	source.passThread(taker.get_id()); // the create's own releases go through
+	// It found no room, and waits for the slab on its way back.
+	while (source.refusals() == 0)
+		std::this_thread::sleep_for(std::chrono::milliseconds(1));
+	std::this_thread::sleep_for(std::chrono::milliseconds(50));
+	CHECK(answer == -1);
+	slabs.give(second);
+	slabs.give(third);
+	source.letOneThrough();
+	// It gives back what is still let go itself, waits for the one the background holds, and
+	// takes the room: without that, it is nil here. (Should it have come to wait for all three,
+	// the gate opens after 2 s.)
+	for (int i = 0; i < 2000 && answer == -1 && source.passes() == 0; i++)
+		std::this_thread::sleep_for(std::chrono::milliseconds(1));
+	source.open();
+	taker.join();
+	CHECK(answer == 1 && got.size == 3 * kMiB);
+	slabs.give(got);
+	bool settled = false;
+	for (int i = 0; i < 2000 && !settled; i++) {
+		settled = slabs.stats().slabs == 0 && slabs.stats().dooming == 0;
+		if (!settled)
+			std::this_thread::sleep_for(std::chrono::milliseconds(1));
+	}
+	CHECK(settled && source.used() == 0);
+}
+
 // Over the region: a Shared slab is a Placement heap over host memory at its block, each buffer a
 // BUFFER_AT_OFFSET there; a Managed one is the block, each buffer a BUFFER_OVER_HOST_MEMORY over
 // its own range of it. A slab let go destroys its heap.
@@ -828,6 +979,31 @@ struct Kext {
 // Where the kext has no room for a block, the region lets the slabs the process keeps go (the
 // cached and the empty ones) and asks once more: a block is refused only where nothing the
 // process holds could make room.
+// A region slab source over a kext that zeroes the blocks it gives (kRgfxKextFeatureZeroedBlocks):
+// its slabs come clean and are not zeroed again, so a buffer reads what the block held as the
+// kext gave it (the test region's 0xee standing for the kext's zeros). Without the kext's word,
+// the bytes a buffer takes are zeroed here.
+void test_region_slab_source_zeroed_blocks()
+{
+	for (int kextZeroes = 0; kextZeroes < 2; kextZeroes++) {
+		std::vector<uint8_t> mem(RGFX_ALLOCATIONS_OFFSET + 0x800000, 0xee);
+		TestRing ring(0x8000);
+		RgfxRingWriter writer(ring.base(), ring.dataSize, RGFX_CONTROL_RING_ID, TestRing::doorbell,
+		                      nullptr);
+		RgfxIdSpace ids;
+		RgfxSerializer ser(writer, ids);
+		RgfxRegion region(mem.data(), mem.size());
+		RgfxRegionSlabSource source(region, ser);
+		source.setZeroedBlocks(kextZeroes != 0);
+		RgfxSlabs slabs(source);
+		RgfxSlabs::Range r;
+		CHECK(slabs.take(0x3000, kShared, 0, &r));
+		CHECK(allBytes(r.contents, 0x3000, kextZeroes ? 0xee : 0));
+		CHECK(slabs.stats().dirtyBytes == (kextZeroes ? 0 : 0x20000 - 0x3000));
+		slabs.give(r);
+	}
+}
+
 void test_region_reclaims_slabs()
 {
 	constexpr uint64_t kRoom = 80 * kMiB; // a cache of 5 MiB
@@ -949,10 +1125,12 @@ struct PagesKext {
 		k->blocks[*offset] = size;
 		return true;
 	}
-	static bool pagesBlock(void *context, const void *address, uint64_t length, bool writable,
-	                       uint64_t *offset, uint64_t *size)
+	static bool pagesBlock(void *context, const void *address, uint64_t length, uint32_t how,
+	                       uint64_t *offset, uint64_t *size, uint64_t *gpuAddress)
 	{
+		const bool writable = (how & RgfxRegion::kPagesWritable) != 0;
 		PagesKext *k = static_cast<PagesKext *>(context);
+		*gpuAddress = 0;
 		k->lastAddress = address;
 		k->lastLength = length;
 		k->lastWritable = writable;
@@ -1068,8 +1246,11 @@ void test_pages_slab_source()
 	RgfxRegionSlabSource regionSource(region, ser);
 	RgfxPagesSlabSource pages(region, ser, calls, 16ull << 30);
 	CHECK(pages.unit() == 2 * kMiB && pages.heaped(kShared) && !pages.heaped(kManaged));
-	CHECK(pages.serves(kShared, 2 * kMiB) && pages.serves(kSharedUntracked, 2 * kMiB));
-	CHECK(pages.serves(kShared, 4 * kMiB) && !pages.serves(kManaged, 2 * kMiB));
+	CHECK(pages.serves(kShared, 2 * kMiB, false) && pages.serves(kSharedUntracked, 2 * kMiB, false));
+	CHECK(pages.serves(kShared, 4 * kMiB, true) && !pages.serves(kManaged, 2 * kMiB, false));
+	// Without the kext's chunks a class's slab is 2 MiB, and a buffer past 1 MiB has its own.
+	CHECK(!pages.serves(kShared, 4 * kMiB, false) && pages.slabMax() == 2 * kMiB);
+	CHECK(pages.smallMax() == kMiB);
 	RgfxSlabs slabs(regionSource);
 	slabs.setFirst(&pages);
 	RgfxMsgHeader h = {};
@@ -1155,7 +1336,7 @@ void test_pages_slab_source()
 	// With MANAGED_AT_OFFSET, a Managed slab is the process's pages too, its buffers' CPU copies
 	// placed in its heap.
 	RgfxPagesSlabSource managed(region, ser, calls, 16ull << 30, true);
-	CHECK(managed.serves(kManaged, 2 * kMiB) && !managed.serves(kManaged, 4 * kMiB));
+	CHECK(managed.serves(kManaged, 2 * kMiB, true) && !managed.serves(kManaged, 4 * kMiB, true));
 	CHECK(managed.heaped(kManaged));
 	RgfxRegionSlabSource managedRegion(region, ser, true);
 	RgfxSlabs both(managedRegion);
@@ -1225,13 +1406,14 @@ void test_pages_slab_source_chunks()
 	CHECK(slabs.makeBuffer(a, 0x100, kShared, &made));
 	auto at = expectMessage<RgfxBufferAtOffset>(ring, RGFX_CMD_BUFFER_AT_OFFSET);
 	CHECK(at.heap_obj_id == heap.obj_id && at.offset == 0);
-	// A large Shared slab: chunks too, its buffer over their block's view.
+	// A large Shared slab, of a buffer past 4 MiB (CHUNKED SLABS GROW): chunks too, its buffer over
+	// their block's view.
 	RgfxSlabs::Range big;
-	CHECK(slabs.take(3 * kMiB, kShared, 0, &big) && big.offset == 0);
-	CHECK(endsWith(log, {"chunked 4194304"}) && kext.chunks.size() == 2 && vm.held.empty());
-	CHECK(slabs.makeBuffer(big, 3 * kMiB, kShared, &made));
+	CHECK(slabs.take(5 * kMiB, kShared, 0, &big) && big.offset == 0);
+	CHECK(endsWith(log, {"chunked 6291456"}) && kext.chunks.size() == 2 && vm.held.empty());
+	CHECK(slabs.makeBuffer(big, 5 * kMiB, kShared, &made));
 	auto over = expectMessage<RgfxBufferOverPages>(ring, RGFX_CMD_BUFFER_OVER_PAGES);
-	CHECK(over.block_offset == kext.chunks.rbegin()->first && over.length == 3 * kMiB);
+	CHECK(over.block_offset == kext.chunks.rbegin()->first && over.length == 5 * kMiB);
 	CHECK(made.ownsAddress && made.objId == over.obj_id);
 	// No chunks from the kext: plain pages, wired into a pages block.
 	kext.refuseChunks = true;
@@ -1252,6 +1434,92 @@ void test_pages_slab_source_chunks()
 	CHECK(log.size() == 4 && std::count(log.begin(), log.end(), "release chunked") == 2);
 	const auto released = std::find(log.begin(), log.end(), "release pages");
 	CHECK(released != log.end() && released + 1 != log.end() && released[1] == "unmap 2097152");
+}
+
+// Where the kext gives chunks, a class's slabs of the process's pages grow from 2 MiB, doubling, to
+// 16 MiB, each one heap over its block, and a buffer of up to 4 MiB lies in them (CHUNKED SLABS
+// GROW): the host imports one view a slab, whatever the buffers in it. A buffer past 4 MiB takes a
+// slab of its own, as past 1 MiB without chunks; a class's slab past 2 MiB that the kext gives no
+// chunks for is no plain pages, but the region's slab of at most 2 MiB that holds the buffer.
+void test_chunked_slabs_grow()
+{
+	std::vector<uint8_t> mem(RGFX_ALLOCATIONS_OFFSET + 16 * kMiB, 0xee);
+	TestRing ring(0x10000);
+	RgfxRingWriter writer(ring.base(), ring.dataSize, RGFX_CONTROL_RING_ID, TestRing::doorbell,
+	                      nullptr);
+	RgfxIdSpace ids;
+	RgfxSerializer ser(writer, ids);
+	RgfxRegion region(mem.data(), mem.size());
+	std::vector<std::string> log;
+	PagesKext kext(16 * kMiB, &log);
+	region.setBlockSource(&PagesKext::alloc, &PagesKext::release, &kext);
+	region.setPagesBlockSource(&PagesKext::pagesBlock, &kext);
+	region.setChunkedPagesSource(&PagesKext::chunked, &kext);
+	PagesVm vm(&log);
+	RgfxPagesMemory calls;
+	calls.context = &vm;
+	calls.pages = &PagesVm::pages;
+	calls.unmap = &PagesVm::unmap;
+	RgfxRegionSlabSource regionSource(region, ser);
+	RgfxPagesSlabSource pages(region, ser, calls, 16ull << 30);
+	CHECK(pages.smallMax() == 4 * kMiB && pages.slabMax() == 16 * kMiB);
+	CHECK(pages.serves(kShared, 16 * kMiB, false) && !pages.serves(kShared, 18 * kMiB, false));
+	CHECK(!pages.serves(kManaged, 2 * kMiB, false));
+	RgfxSlabs slabs(regionSource);
+	slabs.setFirst(&pages);
+	RgfxMsgHeader h = {};
+	std::vector<uint8_t> bytes;
+
+	// Buffers of 1 MiB: each new slab of the class twice the last, up to 16 MiB, each a heap.
+	std::vector<RgfxSlabs::Range> held;
+	std::vector<uint64_t> heaps;
+	while (heaps.size() < 6) {
+		RgfxSlabs::Range r;
+		CHECK(slabs.take(kMiB, kShared, 0, &r));
+		held.push_back(r);
+		while (ring.next(&h, &bytes)) {
+			if (h.type == RGFX_CMD_HEAP_OVER_PAGES) {
+				RgfxHeapOverPages m;
+				std::memcpy(&m, bytes.data(), sizeof(m));
+				heaps.push_back(m.size_bytes);
+			}
+		}
+	}
+	CHECK(heaps == std::vector<uint64_t>({2 * kMiB, 4 * kMiB, 8 * kMiB, 16 * kMiB, 16 * kMiB,
+	                                      16 * kMiB}));
+	CHECK(std::count(log.begin(), log.end(), "chunked 16777216") == 3 && vm.held.empty());
+	// A buffer of 4 MiB lies in its class's slab, placed in its heap; one past it has a slab of
+	// its own, its buffer over the block's view.
+	RgfxSlabs::Range four, five;
+	CHECK(slabs.take(4 * kMiB, kShared, 0, &four) && four.slab == held.back().slab);
+	RgfxSlabSource::Made made;
+	CHECK(slabs.makeBuffer(four, 4 * kMiB, kShared, &made));
+	CHECK(expectMessage<RgfxBufferAtOffset>(ring, RGFX_CMD_BUFFER_AT_OFFSET).length == 4 * kMiB);
+	CHECK(slabs.take(5 * kMiB, kShared, 0, &five) && five.offset == 0 && five.slab != four.slab);
+	CHECK(endsWith(log, {"chunked 6291456"}));
+	CHECK(slabs.makeBuffer(five, 5 * kMiB, kShared, &made));
+	CHECK(expectMessage<RgfxBufferOverPages>(ring, RGFX_CMD_BUFFER_OVER_PAGES).length == 5 * kMiB);
+	// No chunks for another class's slab of 4 MiB: no plain pages, but the region's heaped slab,
+	// of 2 MiB at most and at least the buffer.
+	kext.refuseChunks = true;
+	RgfxSlabs::Range c1, c2;
+	CHECK(slabs.take(kMiB, kSharedUntracked, 0, &c1));
+	CHECK(endsWith(log, {"chunked 2097152 refused", "pages 2097152"}));
+	CHECK(slabs.take(3 * kMiB / 2, kSharedUntracked, 0, &c2) && c2.slab != c1.slab);
+	CHECK(endsWith(log, {"chunked 4194304 refused"}) && vm.held.size() == 1);
+	RgfxHeapOverHostMemory region2 = {};
+	while (ring.next(&h, &bytes)) {
+		if (h.type == RGFX_CMD_HEAP_OVER_HOST_MEMORY)
+			std::memcpy(&region2, bytes.data(), sizeof(region2));
+	}
+	CHECK(region2.size_bytes == 2 * kMiB);
+	kext.refuseChunks = false;
+	for (auto &r : held)
+		slabs.give(r);
+	for (RgfxSlabs::Range *r : {&four, &five, &c1, &c2})
+		slabs.give(*r);
+	CHECK(slabs.reclaim() && slabs.stats().slabs == 0);
+	CHECK(kext.chunks.empty() && kext.pages.empty() && vm.held.empty());
 }
 
 // Where the device took MANAGED_BUFFER_SLABS, a Managed buffer lies in its Shared class: a range
@@ -1299,9 +1567,11 @@ void test_managed_buffers_over_shared_copies()
 	auto copy = expectMessage<RgfxBufferAtOffset>(ring, RGFX_CMD_BUFFER_AT_OFFSET);
 	CHECK(copy.heap_obj_id == heap.obj_id && copy.offset == 0 && copy.length == 0x800 &&
 	      copy.options == kShared);
-	auto over = expectMessage<RgfxManagedBufferCreate>(ring, RGFX_CMD_MANAGED_BUFFER_CREATE);
+	auto overWhole = expectMessage<RgfxManagedBufferCreateWhole>(ring, RGFX_CMD_MANAGED_BUFFER_CREATE);
+	const RgfxManagedBufferCreate &over = overWhole.create;
 	CHECK(over.cpu_buffer_obj_id == copy.obj_id && over.length == 0x800 &&
 	      over.options == kManaged && over.gpu_address != 0);
+	CHECK(overWhole.zero.zero_from == 0); // taken with no bytes of the caller's
 	CHECK(made.objId == over.obj_id && made.gpuAddress == over.gpu_address && made.ownsAddress);
 	CHECK(slabs.take(0x1000, kShared, 0, &s) && s.slab == m.slab && s.offset == 0x1000);
 
@@ -1313,8 +1583,10 @@ void test_managed_buffers_over_shared_copies()
 	CHECK(slabs.makeBuffer(big, 3 * kMiB, kManaged, &made));
 	auto bigCopy = expectMessage<RgfxBufferOverPages>(ring, RGFX_CMD_BUFFER_OVER_PAGES);
 	CHECK(bigCopy.offset == 0 && bigCopy.length == 3 * kMiB && bigCopy.options == kShared);
-	auto bigOver = expectMessage<RgfxManagedBufferCreate>(ring, RGFX_CMD_MANAGED_BUFFER_CREATE);
+	auto bigWhole = expectMessage<RgfxManagedBufferCreateWhole>(ring, RGFX_CMD_MANAGED_BUFFER_CREATE);
+	const RgfxManagedBufferCreate &bigOver = bigWhole.create;
 	CHECK(bigOver.cpu_buffer_obj_id == bigCopy.obj_id && bigOver.length == 3 * kMiB);
+	CHECK(bigWhole.zero.zero_from == 0);
 	CHECK(made.objId == bigOver.obj_id && bigOver.gpu_address != bigCopy.gpu_address);
 	CHECK(slabs.stats().slabs == 2 && slabs.stats().firstSlabs == 2);
 
@@ -1330,8 +1602,11 @@ void test_managed_buffers_over_shared_copies()
 	CHECK(slabs.makeBuffer(r, 0x1000, kManaged | 0x1, &made));
 	auto regionCopy = expectMessage<RgfxBufferAtOffset>(ring, RGFX_CMD_BUFFER_AT_OFFSET);
 	CHECK(regionCopy.heap_obj_id == regionHeap.obj_id && regionCopy.options == (kShared | 0x1));
-	auto regionOver = expectMessage<RgfxManagedBufferCreate>(ring, RGFX_CMD_MANAGED_BUFFER_CREATE);
+	auto regionWhole =
+	    expectMessage<RgfxManagedBufferCreateWhole>(ring, RGFX_CMD_MANAGED_BUFFER_CREATE);
+	const RgfxManagedBufferCreate &regionOver = regionWhole.create;
 	CHECK(regionOver.cpu_buffer_obj_id == regionCopy.obj_id && regionOver.options == (kManaged | 0x1));
+	CHECK(regionWhole.zero.zero_from == 0);
 
 	// Each give destroys its copy, and only then is the range free again: the small Managed
 	// buffer's range is taken again by the next buffer of the class.
@@ -1350,7 +1625,654 @@ void test_managed_buffers_over_shared_copies()
 	CHECK(expectMessage<RgfxObjectDestroy>(ring, RGFX_CMD_OBJECT_DESTROY).obj_id ==
 	      regionCopy.obj_id);
 	slabs.give(again);
+
+	// One whose caller writes its first bytes: its create says its bytes read zero from there,
+	// as they do; and nothing of one whose caller writes all of it.
+	auto nextCreate = [&]() {
+		RgfxManagedBufferCreateWhole whole = {};
+		while (ring.next(&h, &bytes)) {
+			if (h.type != RGFX_CMD_MANAGED_BUFFER_CREATE)
+				continue;
+			CHECK(bytes.size() == sizeof(whole));
+			std::memcpy(&whole, bytes.data(), sizeof(whole));
+			return whole;
+		}
+		CHECK(false);
+		return whole;
+	};
+	RgfxSlabs::Range kept, full;
+	CHECK(slabs.take(0x1000, kManaged, 0x300, &kept) && kept.zeroFrom == 0x300);
+	CHECK(allBytes(kept.contents + 0x300, 0xd00, 0));
+	CHECK(slabs.makeBuffer(kept, 0x800, kManaged, &made));
+	auto keptCreate = nextCreate();
+	CHECK(keptCreate.create.obj_id == made.objId && keptCreate.create.length == 0x800 &&
+	      keptCreate.zero.zero_from == 0x300);
+	CHECK(slabs.take(0x800, kManaged, 0x800, &full) && full.zeroFrom == 0x800);
+	CHECK(slabs.makeBuffer(full, 0x800, kManaged, &made));
+	auto fullCreate = nextCreate();
+	CHECK(fullCreate.create.obj_id == made.objId && fullCreate.zero.zero_from == 0x800);
+	slabs.give(kept);
+	slabs.give(full);
+	while (ring.next(&h, &bytes)) {
+	}
 	CHECK(slabs.reclaim() && slabs.stats().slabs == 0 && kext.pages.empty() && vm.held.empty());
+	while (ring.next(&h, &bytes)) {
+	}
+}
+
+// The kext's blocks of the device's Shared pool for the pool source: first fit in 64 KiB blocks
+// of a pool of `size` bytes whose first block another process holds, each block `fill` (0, as the
+// host zeroes it) as it comes. Each take and give is logged, and a give first logs the destroys
+// on the ring then, which the slab's let-go posted before it.
+struct PoolKext {
+	RgfxHeapRanges free;
+	std::map<uint64_t, std::vector<uint8_t>> blocks; // by offset in the pool
+	std::vector<std::string> *log;
+	TestRing *ring;
+	bool refuse = false;
+	uint8_t fill = 0;
+	// The GPU address of the pool's start where the host gives blocks theirs
+	// (RGFX_FEATURE_POOL_ADDRESSES): a block's is it plus the block's offset; 0 for none.
+	uint64_t gpuBase = 0;
+
+	PoolKext(uint64_t size, std::vector<std::string> *events, TestRing *posted)
+	    : free(size), log(events), ring(posted)
+	{
+		uint64_t held = 0;
+		free.take(RgfxPoolSlabSource::kUnit, RgfxPoolSlabSource::kUnit, &held);
+	}
+	static int take(void *context, uint64_t size, uint8_t **bytes, uint64_t *offset,
+	                uint64_t *gpu_address)
+	{
+		PoolKext *k = static_cast<PoolKext *>(context);
+		const std::string what = "take " + std::to_string(size);
+		if (k->refuse || !k->free.take(size, RgfxPoolSlabSource::kUnit, offset)) {
+			k->log->push_back(what + " refused");
+			return KERN_NO_SPACE;
+		}
+		k->log->push_back(what);
+		std::vector<uint8_t> memory(size, k->fill);
+		*bytes = memory.data();
+		*gpu_address = k->gpuBase != 0 ? k->gpuBase + *offset : 0;
+		k->blocks[*offset] = std::move(memory);
+		return KERN_SUCCESS;
+	}
+	static void give(void *context, uint64_t offset)
+	{
+		PoolKext *k = static_cast<PoolKext *>(context);
+		RgfxMsgHeader h = {};
+		std::vector<uint8_t> bytes;
+		while (k->ring->next(&h, &bytes)) {
+			if (h.type != RGFX_CMD_OBJECT_DESTROY || bytes.size() != sizeof(RgfxObjectDestroy)) {
+				k->log->push_back("message " + std::to_string(h.type));
+				continue;
+			}
+			RgfxObjectDestroy destroy;
+			std::memcpy(&destroy, bytes.data(), sizeof(destroy));
+			k->log->push_back("destroy " + std::to_string(destroy.obj_id));
+		}
+		auto it = k->blocks.find(offset);
+		if (it == k->blocks.end()) {
+			k->log->push_back("give of no block");
+			return;
+		}
+		k->free.give(offset, it->second.size());
+		k->log->push_back("give " + std::to_string(it->second.size()));
+		k->blocks.erase(it);
+	}
+};
+
+// What the tests' pool sources answer as their capacity, which sizes the cache of their slabs: a
+// guest's RAM of 1 GiB, as the device gives its own (a sixteenth, 64 MiB, cached at most).
+constexpr uint64_t kPoolCapacity = 1024 * kMiB;
+
+// The device's Shared pool as the slabs' one source: a heaped class's slab is a block of the pool
+// the kext maps, zero as the host gives it, made one HEAP_OVER_POOL whose region_offset is the
+// block's offset in the pool, its buffers placed in it (BUFFER_AT_OFFSET, and
+// BUFFER_MANAGED_AT_OFFSET where the device took MANAGED_AT_OFFSET, or a Managed buffer over a
+// Shared copy where it took MANAGED_BUFFER_SLABS). A class holds buffers of up to 4 MiB in slabs
+// of up to 16 MiB, and a larger buffer has a block and a heap of its own. No region is behind the
+// pool: a Managed class with no heap, a buffer past the longest block and a buffer the kext takes
+// no block for, after slabs half as large down to its size, are nil, and the region gives no
+// block. The pool's slabs are kept once empty as the region's are (LETTING GO): an emptied class
+// slab, and a large buffer's own in the cache, serve a later buffer, and each goes kCacheIdleMs
+// after its last buffer, its heap's destroy posted, then its block given back.
+void test_pool_slab_source()
+{
+	using Pool = RgfxPoolSlabSource;
+	std::vector<uint8_t> mem(RGFX_ALLOCATIONS_OFFSET + 16 * kMiB, 0xee);
+	TestRing ring(0x10000);
+	RgfxRingWriter writer(ring.base(), ring.dataSize, RGFX_CONTROL_RING_ID, TestRing::doorbell,
+	                      nullptr);
+	RgfxIdSpace ids;
+	RgfxSerializer ser(writer, ids);
+	RgfxRegion region(mem.data(), mem.size());
+	std::vector<std::string> log;
+	PagesKext regionKext(16 * kMiB, &log);
+	region.setBlockSource(&PagesKext::alloc, &PagesKext::release, &regionKext);
+	PoolKext kext(64 * kMiB, &log, &ring);
+	RgfxPoolMemory calls;
+	calls.context = &kext;
+	calls.take = &PoolKext::take;
+	calls.give = &PoolKext::give;
+	Pool pool(region, ser, calls, kPoolCapacity);
+	CHECK(pool.unit() == 64 * 1024 && pool.smallMax() == 4 * kMiB && pool.slabMax() == 16 * kMiB);
+	CHECK(pool.capacity() == kPoolCapacity && pool.heaped(kShared) && !pool.heaped(kManaged));
+	CHECK(pool.serves(kShared, Pool::kUnit, false) && pool.serves(kSharedUntracked, 16 * kMiB, false));
+	CHECK(!pool.serves(kShared, 32 * kMiB, false) && pool.serves(kShared, 32 * kMiB, true));
+	CHECK(!pool.serves(kShared, 0x4000, false) && !pool.serves(kShared, 0, true));
+	CHECK(pool.serves(kShared, Pool::kTakeMax, true));
+	CHECK(!pool.serves(kShared, Pool::kTakeMax + Pool::kUnit, true));
+	CHECK(!pool.serves(kManaged, Pool::kUnit, false) && !pool.serves(kManaged, 8 * kMiB, true));
+	CHECK(pool.heapedSlab(32 * kMiB, kShared, true));
+	RgfxSlabs slabs(pool);
+	g_testNowMs = 1000;
+	slabs.setClock(&testClock, nullptr);
+	auto settle = [&] {
+		while (slabs.step()) {
+		}
+	};
+	RgfxMsgHeader h = {};
+	std::vector<uint8_t> bytes;
+	auto drain = [&] {
+		while (ring.next(&h, &bytes)) {
+		}
+	};
+
+	// The thread has no work and takes nothing; the first take takes the class's slab, past the
+	// block another process holds. The host zeroed it, and the allocator writes none of it: a
+	// block the test fills with 0xee reads 0xee.
+	CHECK(!slabs.step() && log.empty());
+	RgfxSlabs::Range a, b;
+	kext.fill = 0xee;
+	CHECK(slabs.take(256, kShared, 0, &a) && a.offset == 0 && a.size == 0x1000);
+	kext.fill = 0;
+	CHECK(log == std::vector<std::string>({"take 131072"}) && kext.blocks.size() == 1);
+	CHECK(a.contents == kext.blocks.at(Pool::kUnit).data() && allBytes(a.contents, a.size, 0xee));
+	CHECK(slabs.stats().dirtyBytes == 0 && slabs.stats().slabs == 1);
+	auto heap = expectMessage<RgfxHeapOverHostMemory>(ring, RGFX_CMD_HEAP_OVER_POOL);
+	CHECK(heap.region_offset == Pool::kUnit && heap.size_bytes == 128 * 1024);
+	CHECK(heap.options == kShared && heap.heap_type == 1 && heap.gpu_address != 0);
+	CHECK(slabs.take(0x3000, kShared, 0, &b) && b.slab == a.slab && b.offset == 0x1000);
+	RgfxSlabSource::Made made;
+	CHECK(slabs.makeBuffer(b, 0x2800, kShared, &made));
+	auto at = expectMessage<RgfxBufferAtOffset>(ring, RGFX_CMD_BUFFER_AT_OFFSET);
+	CHECK(at.heap_obj_id == heap.obj_id && at.offset == 0x1000 && at.length == 0x2800);
+	CHECK(made.objId == at.obj_id && made.gpuAddress == heap.gpu_address + 0x1000);
+	CHECK(!made.ownsAddress && !slabs.step() && log.size() == 1);
+
+	// A 3 MiB buffer shares its class's slab, 8 MiB from the pool; a buffer past 4 MiB has a block
+	// of its own, whole blocks, with its heap, its buffer at the heap's start.
+	RgfxSlabs::Range c, d;
+	CHECK(slabs.take(3 * kMiB, kShared, 0, &c) && c.offset == 0 && c.slab != a.slab);
+	CHECK(endsWith(log, {"take 8388608"}));
+	auto cheap = expectMessage<RgfxHeapOverHostMemory>(ring, RGFX_CMD_HEAP_OVER_POOL);
+	CHECK(cheap.region_offset == 3 * Pool::kUnit && cheap.size_bytes == 8 * kMiB);
+	CHECK(slabs.take(5 * kMiB + 0x1000, kShared, 0, &d) && d.offset == 0);
+	CHECK(d.size == 5 * kMiB + 0x1000 && endsWith(log, {"take 5308416"}));
+	auto dheap = expectMessage<RgfxHeapOverHostMemory>(ring, RGFX_CMD_HEAP_OVER_POOL);
+	CHECK(dheap.region_offset == 3 * Pool::kUnit + 8 * kMiB && dheap.size_bytes == 5308416);
+	CHECK(slabs.makeBuffer(d, 5 * kMiB + 0x1000, kShared, &made));
+	auto dat = expectMessage<RgfxBufferAtOffset>(ring, RGFX_CMD_BUFFER_AT_OFFSET);
+	CHECK(dat.heap_obj_id == dheap.obj_id && dat.offset == 0 && dat.length == 5 * kMiB + 0x1000);
+	CHECK(made.gpuAddress == dheap.gpu_address && !made.ownsAddress);
+
+	drain();
+
+	// Managed, with no MANAGED_AT_OFFSET: a class the pool has no heap for, so nil, nothing taken
+	// and nothing sent.
+	const size_t asked = log.size();
+	RgfxSlabs::Range m;
+	CHECK(!slabs.take(0x1000, kManaged, 0, &m) && log.size() == asked && !ring.next(&h, &bytes));
+	// A buffer past the longest block: nil, nothing taken.
+	CHECK(!slabs.take(Pool::kTakeMax + 1, kShared, 0, &m) && log.size() == asked);
+	CHECK(!ring.next(&h, &bytes));
+	// A take the kext refuses: asked again once the process's slabs went, then half as large down
+	// to the buffer's size, and nil, with no slab of the region's.
+	RgfxSlabs::Range f;
+	kext.refuse = true;
+	CHECK(!slabs.take(0x1000, kSharedUntracked, 0, &f));
+	CHECK(endsWith(log, {"take 131072 refused", "take 131072 refused", "take 65536 refused"}));
+	kext.refuse = false;
+	CHECK(!ring.next(&h, &bytes) && regionKext.blocks.empty());
+	CHECK(slabs.stats().slabs == 3);
+	Pool::Takes t = pool.takes();
+	CHECK(t.taken == 3 && t.takenBytes == 131072 + 8388608 + 5308416 && t.refused == 3);
+	CHECK(t.given == 0 && t.longestUs <= t.waitUs && t.addressed == 0);
+
+	// The slabs are kept once their buffers go: the class's two, emptied, and the large buffer's
+	// own, cached. Nothing is destroyed or given back.
+	drain();
+	log.clear();
+	slabs.give(c);
+	slabs.give(d);
+	slabs.give(a);
+	slabs.give(b);
+	CHECK(log.empty() && kext.blocks.size() == 3 && slabs.stats().slabs == 3);
+	CHECK(slabs.stats().emptySlabs == 2 && slabs.stats().cachedSlabs == 1);
+	// A later buffer of the class lies in the oldest kept slab, and a large one in the cached
+	// slab, with no block taken.
+	RgfxSlabs::Range again, large;
+	CHECK(slabs.take(0x1000, kShared, 0, &again) && again.slab == a.slab && again.offset == 0);
+	CHECK(slabs.take(5 * kMiB, kShared, 0, &large) && large.slab == d.slab && large.offset == 0);
+	CHECK(log.empty() && slabs.churn().refilled == 1 && slabs.churn().dedicatedReused == 1);
+	slabs.give(again);
+	slabs.give(large);
+	// Not yet a millisecond before kCacheIdleMs; then each goes, its heap destroyed before its
+	// block is given back: the cached slab first, then the class's in the order they were made.
+	g_testNowMs += RgfxSlabs::kCacheIdleMs - 1;
+	settle();
+	CHECK(log.empty() && slabs.stats().slabs == 3);
+	g_testNowMs += 1;
+	settle();
+	CHECK(log == std::vector<std::string>({"destroy " + std::to_string(dheap.obj_id), "give 5308416",
+	                                        "destroy " + std::to_string(heap.obj_id), "give 131072",
+	                                        "destroy " + std::to_string(cheap.obj_id),
+	                                        "give 8388608"}));
+	CHECK(kext.blocks.empty() && slabs.stats().slabs == 0);
+	CHECK(slabs.churn().emptyLetGo == 2 && slabs.churn().refilled == 1);
+	CHECK(pool.takes().given == 3 && pool.takes().taken == 3);
+	// A later buffer of the class takes a block again, of the class's first size, as the class
+	// holds no slab (THE SIZES), kept once it goes.
+	RgfxSlabs::Range later;
+	CHECK(slabs.take(0x1000, kShared, 0, &later) && log.size() == 7);
+	CHECK(log.back() == "take 131072" && kext.blocks.size() == 1);
+	drain();
+	slabs.give(later);
+	CHECK(log.size() == 7 && slabs.stats().emptySlabs == 1);
+	g_testNowMs += RgfxSlabs::kCacheIdleMs;
+	settle();
+	CHECK(log.size() == 9 && endsWith(log, {"give " + log[6].substr(5)}) && kext.blocks.empty());
+	drain();
+	CHECK(slabs.stats().slabs == 0 && regionKext.blocks.empty());
+	CHECK(pool.takes().taken == 4 && pool.takes().given == 4 && pool.takes().refused == 3);
+
+	// A pool with room for a block of 64 KiB alone: the class's slab of 128 KiB is refused, and
+	// one half as large, the buffer's size, taken.
+	{
+		PoolKext tight(2 * Pool::kUnit, &log, &ring);
+		RgfxPoolMemory tightCalls = calls;
+		tightCalls.context = &tight;
+		Pool small(region, ser, tightCalls, kPoolCapacity);
+		RgfxSlabs halved(small);
+		log.clear();
+		RgfxSlabs::Range e;
+		CHECK(halved.take(0x1000, kShared, 0, &e) && e.offset == 0);
+		CHECK(log == std::vector<std::string>(
+		                 {"take 131072 refused", "take 131072 refused", "take 65536"}));
+		auto eheap = expectMessage<RgfxHeapOverHostMemory>(ring, RGFX_CMD_HEAP_OVER_POOL);
+		CHECK(eheap.region_offset == Pool::kUnit && eheap.size_bytes == Pool::kUnit);
+		halved.give(e);
+		CHECK(halved.reclaim()); // the kept slab let go now, as where a take found no room
+		CHECK(endsWith(log, {"destroy " + std::to_string(eheap.obj_id), "give 65536"}));
+		CHECK(tight.blocks.empty() && regionKext.blocks.empty());
+		drain();
+	}
+
+	// With MANAGED_AT_OFFSET, a Managed class's slab is a block of the pool too, its buffers' CPU
+	// copies placed in its Shared heap.
+	Pool managed(region, ser, calls, kPoolCapacity, true);
+	CHECK(managed.heaped(kManaged) && managed.serves(kManaged, Pool::kUnit, false));
+	RgfxSlabs both(managed);
+	log.clear();
+	RgfxSlabs::Range g;
+	CHECK(both.take(0x1000, kManaged, 0, &g) && log == std::vector<std::string>({"take 131072"}));
+	auto mheap = expectMessage<RgfxHeapOverHostMemory>(ring, RGFX_CMD_HEAP_OVER_POOL);
+	CHECK(mheap.options == kShared && mheap.size_bytes == 128 * 1024);
+	CHECK(mheap.region_offset == kext.blocks.begin()->first);
+	CHECK(both.makeBuffer(g, 0x800, kManaged, &made));
+	auto mat = expectMessage<RgfxBufferManagedAtOffset>(ring, RGFX_CMD_BUFFER_MANAGED_AT_OFFSET);
+	CHECK(mat.heap_obj_id == mheap.obj_id && mat.offset == 0 && mat.length == 0x800);
+	CHECK(made.ownsAddress && made.gpuAddress == mat.gpu_address);
+	drain();
+	both.give(g);
+	CHECK(both.reclaim());
+	CHECK(endsWith(log, {"destroy " + std::to_string(mheap.obj_id), "give 131072"}));
+	CHECK(kext.blocks.empty() && managed.takes().given == 1);
+	drain();
+
+	// With MANAGED_BUFFER_SLABS, as the device takes the pool, a Managed buffer lies over a Shared
+	// copy in its Shared class's block.
+	Pool copies(region, ser, calls, kPoolCapacity, false, true);
+	RgfxSlabs over(copies);
+	log.clear();
+	RgfxSlabs::Range o;
+	CHECK(over.take(0x1000, kManaged, 0, &o) && log == std::vector<std::string>({"take 131072"}));
+	auto oheap = expectMessage<RgfxHeapOverHostMemory>(ring, RGFX_CMD_HEAP_OVER_POOL);
+	CHECK(oheap.options == kShared && oheap.size_bytes == 128 * 1024);
+	CHECK(over.makeBuffer(o, 0x800, kManaged, &made));
+	auto copy = expectMessage<RgfxBufferAtOffset>(ring, RGFX_CMD_BUFFER_AT_OFFSET);
+	CHECK(copy.heap_obj_id == oheap.obj_id && copy.offset == 0 && copy.options == kShared);
+	auto overWhole =
+	    expectMessage<RgfxManagedBufferCreateWhole>(ring, RGFX_CMD_MANAGED_BUFFER_CREATE);
+	CHECK(overWhole.create.cpu_buffer_obj_id == copy.obj_id && overWhole.create.length == 0x800);
+	CHECK(made.objId == overWhole.create.obj_id && made.ownsAddress);
+	drain();
+	over.give(o);
+	CHECK(over.reclaim());
+	// The Managed buffer's own destroy is its RgfxBuffer's: the slabs post its copy's.
+	CHECK(endsWith(log, {"destroy " + std::to_string(copy.obj_id),
+	                     "destroy " + std::to_string(oheap.obj_id), "give 131072"}));
+	CHECK(kext.blocks.empty() && copies.takes().given == 1 && regionKext.blocks.empty());
+	drain();
+}
+
+// Where the host gives a block of the pool its GPU address (RGFX_FEATURE_POOL_ADDRESSES), the
+// block's heap lies there, picked by no one in the process's range of addresses, its buffers at
+// their offsets from it; the heap's drop gives no address of the process's back, though one of
+// its picks starts there. A Managed buffer's own address is still the process's pick.
+void test_pool_slab_source_at_host_addresses()
+{
+	using Pool = RgfxPoolSlabSource;
+	std::vector<uint8_t> mem(RGFX_ALLOCATIONS_OFFSET + 16 * kMiB, 0xee);
+	TestRing ring(0x10000);
+	RgfxRingWriter writer(ring.base(), ring.dataSize, RGFX_CONTROL_RING_ID, TestRing::doorbell,
+	                      nullptr);
+	// Room for one pick of a page, which the process holds: the slabs pick nothing more.
+	RgfxIdSpace ids(RGFX_CONTEXT_VA_BASE, RgfxIdSpace::addressSpan(0x1000));
+	const uint64_t picked = ids.allocAddress(0x1000, 1);
+	CHECK(picked == RGFX_CONTEXT_VA_BASE && ids.allocAddress(0x1000, 1) == 0);
+	RgfxSerializer ser(writer, ids);
+	RgfxRegion region(mem.data(), mem.size());
+	std::vector<std::string> log;
+	PoolKext kext(64 * kMiB, &log, &ring);
+	RgfxPoolMemory calls;
+	calls.context = &kext;
+	calls.take = &PoolKext::take;
+	calls.give = &PoolKext::give;
+	Pool pool(region, ser, calls, kPoolCapacity);
+	RgfxSlabs slabs(pool);
+	RgfxMsgHeader h = {};
+	std::vector<uint8_t> bytes;
+	auto drain = [&] {
+		while (ring.next(&h, &bytes)) {
+		}
+	};
+
+	// A block at the host's address 2^45 plus its offset in the pool. (Each slab, kept once
+	// empty, is let go with reclaim, as where a take found no room.)
+	kext.gpuBase = 1ull << 45;
+	RgfxSlabs::Range a, b;
+	CHECK(slabs.take(256, kShared, 0, &a) && log == std::vector<std::string>({"take 131072"}));
+	auto heap = expectMessage<RgfxHeapOverHostMemory>(ring, RGFX_CMD_HEAP_OVER_POOL);
+	CHECK(heap.region_offset == Pool::kUnit && heap.size_bytes == 128 * 1024);
+	CHECK(heap.gpu_address == (1ull << 45) + Pool::kUnit);
+	CHECK(slabs.take(0x3000, kShared, 0, &b) && b.slab == a.slab && b.offset == 0x1000);
+	RgfxSlabSource::Made made;
+	CHECK(slabs.makeBuffer(b, 0x2800, kShared, &made));
+	auto at = expectMessage<RgfxBufferAtOffset>(ring, RGFX_CMD_BUFFER_AT_OFFSET);
+	CHECK(at.heap_obj_id == heap.obj_id && at.offset == 0x1000);
+	CHECK(made.gpuAddress == heap.gpu_address + 0x1000 && !made.ownsAddress);
+	CHECK(pool.takes().taken == 1 && pool.takes().addressed == 1);
+	drain();
+	log.clear();
+	slabs.give(a);
+	slabs.give(b);
+	CHECK(log.empty() && slabs.reclaim());
+	CHECK(log == std::vector<std::string>(
+	                 {"destroy " + std::to_string(heap.obj_id), "give 131072"}));
+
+	// A host address where a pick of the process's starts: the heap's drop leaves the pick held.
+	// (The class holds no slab, so its next is of its first size again: THE SIZES.)
+	kext.gpuBase = picked - Pool::kUnit;
+	RgfxSlabs::Range c;
+	CHECK(slabs.take(0x1000, kShared, 0, &c) && log.back() == "take 131072");
+	const std::string took = log.back().substr(5);
+	auto cheap = expectMessage<RgfxHeapOverHostMemory>(ring, RGFX_CMD_HEAP_OVER_POOL);
+	CHECK(cheap.region_offset == Pool::kUnit && cheap.gpu_address == picked);
+	drain();
+	slabs.give(c);
+	CHECK(slabs.reclaim());
+	CHECK(endsWith(log, {"destroy " + std::to_string(cheap.obj_id), "give " + took}));
+	CHECK(ids.allocAddress(0x1000, 1) == 0);
+	ids.freeAddress(picked);
+	CHECK(ids.allocAddress(0x1000, 1) == picked);
+	CHECK(pool.takes().addressed == 2 && pool.takes().given == 2 && kext.blocks.empty());
+	drain();
+}
+
+// Where the host makes Managed buffers at their copies (RGFX_FEATURE_MANAGED_AT_COPY, a GPU that
+// shares the CPU's memory), a Managed buffer over a Shared copy in a pool block at the host's
+// address lies at the copy's address, with no pick of the process's: one is made with no room
+// left for a pick, where without the feature none is. Its address goes back with its copy, so
+// its give leaves the process's own pick held.
+void test_pool_managed_buffers_at_their_copies()
+{
+	using Pool = RgfxPoolSlabSource;
+	std::vector<uint8_t> mem(RGFX_ALLOCATIONS_OFFSET + 16 * kMiB, 0xee);
+	TestRing ring(0x10000);
+	RgfxRingWriter writer(ring.base(), ring.dataSize, RGFX_CONTROL_RING_ID, TestRing::doorbell,
+	                      nullptr);
+	// Room for one pick of a page, which the process holds: no pick is left for anything else.
+	RgfxIdSpace ids(RGFX_CONTEXT_VA_BASE, RgfxIdSpace::addressSpan(0x1000));
+	const uint64_t picked = ids.allocAddress(0x1000, 1);
+	CHECK(picked == RGFX_CONTEXT_VA_BASE && ids.allocAddress(0x1000, 1) == 0);
+	RgfxSerializer ser(writer, ids);
+	RgfxRegion region(mem.data(), mem.size());
+	std::vector<std::string> log;
+	PoolKext kext(64 * kMiB, &log, &ring);
+	kext.gpuBase = 1ull << 45;
+	RgfxPoolMemory calls;
+	calls.context = &kext;
+	calls.take = &PoolKext::take;
+	calls.give = &PoolKext::give;
+	Pool pool(region, ser, calls, kPoolCapacity, false, true);
+	RgfxSlabs slabs(pool);
+	RgfxMsgHeader h = {};
+	std::vector<uint8_t> bytes;
+	auto drain = [&] {
+		while (ring.next(&h, &bytes)) {
+		}
+	};
+
+	// Without the feature: the Managed buffer's address is a pick, and none is left.
+	RgfxSlabs::Range m;
+	RgfxSlabSource::Made made;
+	CHECK(!ser.managedAtCopy());
+	CHECK(slabs.take(0x1000, kManaged, 0, &m));
+	CHECK(!slabs.makeBuffer(m, 0x800, kManaged, &made));
+	drain();
+	slabs.give(m);
+	CHECK(slabs.reclaim()); // its slab, kept once empty, let go
+	drain();
+
+	// With it: at the copy's address, the heap's at the host's address plus its offset.
+	ser.setManagedAtCopy(true);
+	log.clear();
+	RgfxSlabs::Range a, b;
+	CHECK(slabs.take(0x1000, kShared, 0, &a) && slabs.take(0x1000, kManaged, 0, &b));
+	CHECK(b.slab == a.slab && b.offset == 0x1000);
+	CHECK(log.size() == 1 && log[0].rfind("take ", 0) == 0);
+	const std::string took = log[0].substr(5);
+	auto heap = expectMessage<RgfxHeapOverHostMemory>(ring, RGFX_CMD_HEAP_OVER_POOL);
+	CHECK(heap.gpu_address >= (1ull << 45) && heap.options == kShared);
+	CHECK(slabs.makeBuffer(b, 0x800, kManaged, &made));
+	auto copy = expectMessage<RgfxBufferAtOffset>(ring, RGFX_CMD_BUFFER_AT_OFFSET);
+	CHECK(copy.heap_obj_id == heap.obj_id && copy.offset == 0x1000 && copy.options == kShared);
+	auto overWhole =
+	    expectMessage<RgfxManagedBufferCreateWhole>(ring, RGFX_CMD_MANAGED_BUFFER_CREATE);
+	CHECK(overWhole.create.cpu_buffer_obj_id == copy.obj_id && overWhole.create.length == 0x800 &&
+	      overWhole.create.options == kManaged);
+	CHECK(overWhole.create.gpu_address == heap.gpu_address + 0x1000);
+	CHECK(made.objId == overWhole.create.obj_id && made.gpuAddress == heap.gpu_address + 0x1000 &&
+	      !made.ownsAddress);
+	CHECK(ids.privatePicksLive() == 0 && ids.privateBlocksHeld() == 0);
+	drain();
+	slabs.give(b);
+	slabs.give(a);
+	CHECK(slabs.reclaim());
+	CHECK(endsWith(log, {"destroy " + std::to_string(copy.obj_id),
+	                     "destroy " + std::to_string(heap.obj_id), "give " + took}));
+	// Nothing of the process's went back: its own pick is still held.
+	CHECK(ids.allocAddress(0x1000, 1) == 0);
+	ids.freeAddress(picked);
+	CHECK(ids.allocAddress(0x1000, 1) == picked);
+	CHECK(kext.blocks.empty());
+	drain();
+}
+
+// One buffer made and freed again and again in an otherwise empty class of the pool, 60 ms apart
+// (about 17 a second), then one large buffer the same way: the class keeps its emptied slab and
+// the cache the large buffer's own, so the 100 buffers of each take one block of the pool between
+// them, not one a buffer, and the class's slab stays its first, 128 KiB, rather than growing to
+// 16 MiB a new slab at a time. Each buffer reads zeros as it comes, though the one before it in
+// the same range wrote 0xa5 over its bytes: zeroed by the background between them, or by the take
+// itself where the background had not run. Each slab goes kCacheIdleMs after the last free.
+void test_pool_slab_churn_is_bounded()
+{
+	using Pool = RgfxPoolSlabSource;
+	std::vector<uint8_t> mem(RGFX_ALLOCATIONS_OFFSET + 16 * kMiB, 0xee);
+	TestRing ring(0x10000);
+	RgfxRingWriter writer(ring.base(), ring.dataSize, RGFX_CONTROL_RING_ID, TestRing::doorbell,
+	                      nullptr);
+	RgfxIdSpace ids;
+	RgfxSerializer ser(writer, ids);
+	RgfxRegion region(mem.data(), mem.size());
+	std::vector<std::string> log;
+	PoolKext kext(256 * kMiB, &log, &ring);
+	RgfxPoolMemory calls;
+	calls.context = &kext;
+	calls.take = &PoolKext::take;
+	calls.give = &PoolKext::give;
+	Pool pool(region, ser, calls, kPoolCapacity);
+	RgfxSlabs slabs(pool);
+	g_testNowMs = 1000;
+	slabs.setClock(&testClock, nullptr);
+	RgfxMsgHeader h = {};
+	std::vector<uint8_t> bytes;
+	auto drain = [&] {
+		while (ring.next(&h, &bytes)) {
+		}
+	};
+	auto settle = [&] {
+		while (slabs.step()) {
+		}
+	};
+	constexpr int kRounds = 100;
+	const void *small = nullptr;
+	for (int i = 0; i < kRounds; i++) {
+		RgfxSlabs::Range r;
+		RgfxSlabSource::Made made;
+		CHECK(slabs.take(0x1000, kShared, 0, &r) && slabs.makeBuffer(r, 0x1000, kShared, &made));
+		CHECK(allBytes(r.contents, r.size, 0) && (small == nullptr || r.slab == small));
+		small = r.slab;
+		std::memset(r.contents, 0xa5, r.size);
+		drain();
+		slabs.give(r);
+		if (i % 2 == 0)
+			settle();
+		g_testNowMs += 60;
+	}
+	settle();
+	RgfxSlabs::Churn c = slabs.churn();
+	CHECK(c.classMade == 1 && c.classMadeBytes == 128 * 1024 && c.emptied == kRounds);
+	CHECK(c.refilled == kRounds - 1 && c.emptyLetGo == 0);
+	CHECK(pool.takes().taken == 1 && pool.takes().given == 0 && log.size() == 1);
+	// kCacheIdleMs after the last free, the slab goes: its heap destroyed, its block given back.
+	g_testNowMs += RgfxSlabs::kCacheIdleMs;
+	settle();
+	CHECK(slabs.churn().emptyLetGo == 1 && slabs.stats().slabs == 0 && kext.blocks.empty());
+	CHECK(log.size() == 3 && log[2] == "give 131072" && pool.takes().given == 1);
+	constexpr int kLargeRounds = 20;
+	const void *large = nullptr;
+	for (int i = 0; i < kLargeRounds; i++) {
+		RgfxSlabs::Range r;
+		RgfxSlabSource::Made made;
+		CHECK(slabs.take(5 * kMiB, kShared, 0, &r) && slabs.makeBuffer(r, 5 * kMiB, kShared, &made));
+		CHECK(allBytes(r.contents, r.size, 0) && (large == nullptr || r.slab == large));
+		large = r.slab;
+		std::memset(r.contents, 0xa5, r.size);
+		drain();
+		slabs.give(r);
+		if (i % 2 == 0)
+			settle();
+		g_testNowMs += 60;
+	}
+	settle();
+	c = slabs.churn();
+	CHECK(c.dedicatedMade == 1 && c.dedicatedReused == kLargeRounds - 1);
+	CHECK(c.dedicatedReusedBytes == (kLargeRounds - 1) * 5 * kMiB);
+	CHECK(pool.takes().taken == 2 && pool.takes().given == 1);
+	CHECK(log.size() == 4 && log[3] == "take 5242880" && slabs.stats().cachedSlabs == 1);
+	g_testNowMs += RgfxSlabs::kCacheIdleMs;
+	settle();
+	CHECK(slabs.stats().slabs == 0 && kext.blocks.empty());
+	CHECK(log.size() == 6 && log[5] == "give 5242880");
+	CHECK(pool.takes().taken == 2 && pool.takes().given == 2 && pool.takes().refused == 0);
+	drain();
+}
+
+// A class left with no slab, none holding a buffer and none kept, grows from its first size again
+// (THE SIZES): a buffer that comes once its class's slabs went takes a slab of 128 KiB, not of the
+// largest size the class grew to. While the class keeps an empty slab, a new one goes on at the
+// size it grew to. Over the test's own source, and over the Shared pool's.
+void test_slab_class_starts_again_once_empty()
+{
+	Source source(64 * kMiB);
+	RgfxSlabs slabs(source);
+	auto lastTake = [&]() -> std::string {
+		for (auto it = source.log.rbegin(); it != source.log.rend(); ++it) {
+			if (it->rfind("take ", 0) == 0)
+				return *it;
+		}
+		return "";
+	};
+	// Slabs of 128 KiB, 256, 512, 1 MiB, then 2 MiB; all emptied, the first two kept.
+	std::vector<RgfxSlabs::Range> held;
+	while (source.takes < 7) {
+		RgfxSlabs::Range r;
+		CHECK(slabs.take(0x10000, kShared, 0, &r));
+		held.push_back(r);
+	}
+	CHECK(lastTake() == "take 2097152");
+	for (auto &r : held)
+		slabs.give(r);
+	CHECK(slabs.stats().emptySlabs == 2 && slabs.stats().slabs == 2);
+	// A buffer neither kept slab holds takes a new slab of 2 MiB, the size the class grew to; a
+	// third empty slab, it goes with its buffer.
+	RgfxSlabs::Range wide;
+	CHECK(slabs.take(0x60000, kShared, 0, &wide) && lastTake() == "take 2097152");
+	CHECK(source.takes == 8);
+	slabs.give(wide);
+	CHECK(slabs.stats().slabs == 2);
+	// Once the kept slabs go too, the class starts again at 128 KiB, and grows from there.
+	CHECK(slabs.reclaim() && slabs.stats().slabs == 0);
+	RgfxSlabs::Range again, more;
+	CHECK(slabs.take(0x1000, kShared, 0, &again) && lastTake() == "take 131072");
+	CHECK(slabs.take(0x20000, kShared, 0, &more) && lastTake() == "take 262144");
+	CHECK(source.takes == 10);
+	slabs.give(again);
+	slabs.give(more);
+
+	// The pool's: a 4 MiB buffer's slab of 8 MiB, kept once empty and taken from again; once it
+	// went, a buffer of a page takes a block of 128 KiB, not of 16 MiB.
+	using Pool = RgfxPoolSlabSource;
+	std::vector<uint8_t> mem(RGFX_ALLOCATIONS_OFFSET + 16 * kMiB, 0xee);
+	TestRing ring(0x10000);
+	RgfxRingWriter writer(ring.base(), ring.dataSize, RGFX_CONTROL_RING_ID, TestRing::doorbell,
+	                      nullptr);
+	RgfxIdSpace ids;
+	RgfxSerializer ser(writer, ids);
+	RgfxRegion region(mem.data(), mem.size());
+	std::vector<std::string> log;
+	PoolKext kext(64 * kMiB, &log, &ring);
+	RgfxPoolMemory calls;
+	calls.context = &kext;
+	calls.take = &PoolKext::take;
+	calls.give = &PoolKext::give;
+	Pool pool(region, ser, calls, kPoolCapacity);
+	RgfxSlabs poolSlabs(pool);
+	RgfxSlabs::Range big, after, small;
+	CHECK(poolSlabs.take(4 * kMiB, kShared, 0, &big) && log.back() == "take 8388608");
+	poolSlabs.give(big);
+	CHECK(poolSlabs.take(0x1000, kShared, 0, &after) && after.slab == big.slab && log.size() == 1);
+	poolSlabs.give(after);
+	CHECK(poolSlabs.reclaim() && kext.blocks.empty() && log.back() == "give 8388608");
+	CHECK(poolSlabs.take(0x1000, kShared, 0, &small) && log.back() == "take 131072");
+	poolSlabs.give(small);
+	CHECK(poolSlabs.reclaim() && kext.blocks.empty());
+	RgfxMsgHeader h = {};
+	std::vector<uint8_t> bytes;
 	while (ring.next(&h, &bytes)) {
 	}
 }
@@ -1365,15 +2287,24 @@ void rgfxSlabTests()
 	test_slab_zeroing();
 	test_slab_empty_slabs_go();
 	test_slab_idle_empty_slabs_go();
+	test_slab_churn_counts();
 	test_slab_dedicated_cache();
 	test_slab_fallbacks();
 	test_slab_first_source();
 	test_slab_thread();
 	test_slab_take_waits_for_slabs_given_back();
+	test_slab_take_gives_back_slabs_let_go_while_it_waited();
 	test_region_slab_source();
+	test_region_slab_source_zeroed_blocks();
 	test_region_reclaims_slabs();
 	test_region_reclaim_waits_for_slabs_given_back();
 	test_pages_slab_source();
 	test_pages_slab_source_chunks();
+	test_chunked_slabs_grow();
 	test_managed_buffers_over_shared_copies();
+	test_pool_slab_source();
+	test_pool_slab_source_at_host_addresses();
+	test_pool_managed_buffers_at_their_copies();
+	test_pool_slab_churn_is_bounded();
+	test_slab_class_starts_again_once_empty();
 }

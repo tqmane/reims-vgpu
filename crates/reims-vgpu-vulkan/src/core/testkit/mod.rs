@@ -21,16 +21,19 @@ pub mod faults;
 pub mod guest_ram;
 pub mod impls;
 pub mod logs;
-pub mod metal_answers;
 pub mod objects;
 pub mod platform;
 pub mod script;
+pub mod stages;
 pub mod threads;
 pub mod vm;
 
 pub use calllog::{Arg, Call, CallLog};
 pub use clock::VirtualClock;
 pub use guest_ram::GuestRam;
-pub use objects::{CompleteOn, Fk, World, kind};
+pub use objects::{
+    CompleteOn, DeallocatorWatch, FakeVariant, Finished, Fk, Prepared, PreparedGrid, World, kind,
+};
 pub use platform::FakePlatform;
 pub use script::{HeldCall, Policy, Script, Step};
+pub use stages::FakeStages;

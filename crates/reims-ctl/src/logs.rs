@@ -1,25 +1,61 @@
-//! Bug reports: a zip of a VM's logs, its settings, the exact QEMU command and what the host
-//! is, in the downloads folder, for someone to attach to a report.
+//! Bug reports: a zip of a VM's logs, its settings, the exact QEMU command, what the host is
+//! and vulkaninfo's whole report of it, in the downloads folder, for someone to attach to a
+//! report. A running VM's library is asked first for its degradation counts as they are then
+//! ([`ask_counts`]), so its QEMU log in the zip ends with them.
 
+use crate::gpu::GpuInfo;
 use crate::host::{Host, Os};
 use crate::runtime;
 use crate::vm::Vm;
 use anyhow::{Context, Result};
+use serde_json::json;
 use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::process::Command;
+use std::sync::{Arc, Mutex, mpsc};
+use std::time::{Duration, Instant};
 
-/// The most of one log a report takes: its end.
+/// The most of one log a report takes: its end. The most of each of a tool's streams it takes:
+/// their start.
 const LOG_CAP: u64 = 64 << 20;
+
+/// How long one run of vulkaninfo may take: a GPU driver that hangs can hold it forever, and
+/// the report goes on without the rest of its output.
+pub const VULKANINFO_LIMIT: Duration = Duration::from_secs(30);
+
+/// How long the ask for a Windows host's display adapters may take: WMI, which answers it, can
+/// be slow or hang, and the report goes on without it.
+const ADAPTERS_LIMIT: Duration = Duration::from_secs(30);
+
+/// What Windows PowerShell runs for system.txt's display adapters ([`display_adapters`]): a line
+/// an adapter, its name, PnP device ID and driver version as Windows' `Win32_VideoController`
+/// gives them. Progress records are off, so none reaches stderr as CLIXML.
+const ADAPTERS_QUERY: &str = "$ProgressPreference = 'SilentlyContinue'; \
+    Get-CimInstance Win32_VideoController | ForEach-Object { \
+    '{0}  [{1}]  driver {2}' -f $_.Name, $_.PNPDeviceID, $_.DriverVersion }";
+
+/// How long the ask for a running VM's counts waits for QMP's greeting and its answer: QMP takes
+/// one client at a time, so the ask waits while another holds it (reims-ctl's viewer).
+const COUNTS_WAIT: Duration = Duration::from_secs(3);
+
+/// The QOM path of a VM's display device, which qemu.rs names `gfx`.
+const DISPLAY_PATH: &str = "/machine/peripheral/gfx";
+
+/// The property of reims-graphics-pci whose set to true has the library write its degradation
+/// counts into QEMU's log before QMP answers (vendor/qemu hw/display/reims-graphics-pci.c).
+const COUNTS_PROPERTY: &str = "x-write-counts";
 
 pub fn bundle(vm: &Vm, host: Host) -> Result<PathBuf> {
     let stamp = runtime::now_stamp("%Y%m%d-%H%M%S");
     let out = crate::paths::downloads_dir().join(format!("reims-ctl-{}-{stamp}.zip", vm.name()));
     let mut zip = Zip::create(&out)?;
     let prefix = format!("reims-ctl-{}-{stamp}", vm.name());
+    let vulkaninfo = run_limited(Command::new("vulkaninfo"), VULKANINFO_LIMIT);
+    let system = system_info(host, &runtime::warnings(vm, host), &vulkaninfo.end);
+    zip.add(&format!("{prefix}/system.txt"), system.as_bytes())?;
     zip.add(
-        &format!("{prefix}/system.txt"),
-        system_info(host, &runtime::warnings(vm, host)).as_bytes(),
+        &format!("{prefix}/vulkaninfo.txt"),
+        vulkaninfo.report("vulkaninfo").as_bytes(),
     )?;
     if let Ok(t) = std::fs::read(vm.dir.join(crate::vm::CONFIG_FILE)) {
         zip.add(&format!("{prefix}/vm.toml"), &t)?;
@@ -31,8 +67,9 @@ pub fn bundle(vm: &Vm, host: Host) -> Result<PathBuf> {
                 .as_bytes(),
         )?;
     }
+    // Before the logs are read, so that QEMU's ends with the counts as of the report.
     let state = match runtime::pid(vm) {
-        Some(p) => format!("running, pid {p}\n"),
+        Some(p) => format!("running, pid {p}\n{}\n", ask_counts(&vm.qmp_socket())),
         None => "stopped\n".to_string(),
     };
     zip.add(&format!("{prefix}/state.txt"), state.as_bytes())?;
@@ -53,6 +90,22 @@ pub fn bundle(vm: &Vm, host: Host) -> Result<PathBuf> {
     }
     zip.finish()?;
     Ok(out)
+}
+
+/// Asks the VM on QMP's `socket` to write its library's degradation counts into its QEMU log now
+/// (reims-graphics-pci's [`COUNTS_PROPERTY`]): state.txt's line that says whether it did. A VM
+/// on VMware SVGA has no such property, and QMP says so.
+fn ask_counts(socket: &Path) -> String {
+    let asked = crate::qmp::Qmp::connect(socket, COUNTS_WAIT).and_then(|mut qmp| {
+        let set = json!({ "path": DISPLAY_PATH, "property": COUNTS_PROPERTY, "value": true });
+        qmp.execute("qom-set", Some(set))
+    });
+    match asked {
+        Ok(_) => "degradation counts: the library wrote them into logs/qemu.log for this report, \
+                  where it had counted any"
+            .to_string(),
+        Err(e) => format!("degradation counts: not written for this report: {e:#}"),
+    }
 }
 
 fn read_tail(p: &Path, cap: u64) -> Result<Vec<u8>> {
@@ -80,10 +133,238 @@ fn run(cmd: &str, args: &[&str]) -> String {
     }
 }
 
+/// A tool's run under a time limit ([`run_limited`]): what it wrote to each stream, and how it
+/// ended.
+struct Limited {
+    stdout: Vec<u8>,
+    stderr: Vec<u8>,
+    end: End,
+}
+
+/// How a run under a time limit ended.
+#[derive(Debug)]
+enum End {
+    /// It exited, with this status.
+    Exited(std::process::ExitStatus),
+    /// It still ran at its limit, this long, and was killed.
+    TimedOut(Duration),
+    /// It did not start, or could not be waited for: `NotFound` from its start where the tool
+    /// is not installed.
+    Failed(std::io::Error),
+}
+
+impl End {
+    /// One line that says how `tool`'s run ended.
+    fn says(&self, tool: &str) -> String {
+        match self {
+            End::Exited(status) => format!("{tool} ended with {status}"),
+            End::TimedOut(limit) => {
+                format!(
+                    "{tool} timed out after {} s and was stopped",
+                    limit.as_secs()
+                )
+            }
+            End::Failed(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                format!("{tool} is not installed on this host")
+            }
+            End::Failed(e) => format!("{tool} did not run: {e}"),
+        }
+    }
+}
+
+impl Limited {
+    /// The run's file in a report, as `vulkaninfo.txt` holds vulkaninfo's: the line that says
+    /// how it ended, then what it wrote to stdout and to stderr, each under its title, unless
+    /// it failed with nothing written.
+    fn report(&self, tool: &str) -> String {
+        let mut s = format!("{}\n", self.end.says(tool));
+        if matches!(self.end, End::Failed(_)) && self.stdout.is_empty() && self.stderr.is_empty() {
+            return s;
+        }
+        for (title, out) in [("stdout", &self.stdout), ("stderr", &self.stderr)] {
+            s.push_str(&format!("\n== {title}\n{}", String::from_utf8_lossy(out)));
+        }
+        s
+    }
+}
+
+/// Runs `cmd`, with no input, for at most `limit`, keeping what it writes to stdout and to
+/// stderr (the first [`LOG_CAP`] bytes of each). A run still going at its limit is killed, and
+/// what it wrote until then is kept: a GPU driver that hangs can hold a tool forever, and the
+/// report goes on without it. The killed process is waited for on a thread of its own, which
+/// nothing joins, since a process stuck in a driver can outlive its kill; its streams' readers
+/// get a second more.
+fn run_limited(mut cmd: Command, limit: Duration) -> Limited {
+    use std::process::Stdio;
+    let child = cmd
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn();
+    let mut child = match child {
+        Ok(c) => c,
+        Err(e) => {
+            return Limited {
+                stdout: Vec::new(),
+                stderr: Vec::new(),
+                end: End::Failed(e),
+            };
+        }
+    };
+    let (done, drained) = mpsc::channel();
+    let stdout = drain(child.stdout.take(), done.clone());
+    let stderr = drain(child.stderr.take(), done);
+    let deadline = Instant::now() + limit;
+    let end = loop {
+        match child.try_wait() {
+            Ok(Some(status)) => break End::Exited(status),
+            Ok(None) if Instant::now() < deadline => std::thread::sleep(Duration::from_millis(20)),
+            waited => {
+                let _ = child.kill();
+                std::thread::spawn(move || {
+                    let _ = child.wait();
+                });
+                break match waited {
+                    Err(e) => End::Failed(e),
+                    _ => End::TimedOut(limit),
+                };
+            }
+        }
+    };
+    // Its streams end with it, unless a process it started holds them open: their readers get
+    // a second more.
+    let by = Instant::now() + Duration::from_secs(1);
+    for _ in 0..2 {
+        if drained
+            .recv_timeout(by.saturating_duration_since(Instant::now()))
+            .is_err()
+        {
+            break;
+        }
+    }
+    let take =
+        |b: &Arc<Mutex<Vec<u8>>>| std::mem::take(&mut *b.lock().unwrap_or_else(|e| e.into_inner()));
+    Limited {
+        stdout: take(&stdout),
+        stderr: take(&stderr),
+        end,
+    }
+}
+
+/// Reads `pipe` to its end on a thread of its own, into the buffer it returns, which keeps its
+/// first [`LOG_CAP`] bytes, and then tells `done`.
+fn drain(
+    pipe: Option<impl std::io::Read + Send + 'static>,
+    done: mpsc::Sender<()>,
+) -> Arc<Mutex<Vec<u8>>> {
+    let buf = Arc::new(Mutex::new(Vec::new()));
+    let Some(mut pipe) = pipe else {
+        let _ = done.send(());
+        return buf;
+    };
+    let kept = Arc::clone(&buf);
+    std::thread::spawn(move || {
+        let mut chunk = vec![0u8; 64 << 10];
+        loop {
+            match pipe.read(&mut chunk) {
+                Ok(0) => break,
+                Ok(n) => {
+                    let mut b = kept.lock().unwrap_or_else(|e| e.into_inner());
+                    let room = (LOG_CAP as usize).saturating_sub(b.len());
+                    b.extend_from_slice(&chunk[..n.min(room)]);
+                }
+                Err(e) if e.kind() == std::io::ErrorKind::Interrupted => {}
+                Err(_) => break,
+            }
+        }
+        let _ = done.send(());
+    });
+    buf
+}
+
+/// system.txt's `vulkaninfo --summary`: the first 80 lines it writes, stdout then stderr, and
+/// how it ended where it did not exit with success. It runs only where `whole`, the run of the
+/// whole report, exited: where vulkaninfo is not installed, or that run timed out or failed,
+/// the section says so instead, and holds the report up no longer.
+fn vulkan_summary(whole: &End) -> String {
+    match whole {
+        End::Exited(_) => {}
+        End::Failed(e) if e.kind() == std::io::ErrorKind::NotFound => {
+            return whole.says("vulkaninfo");
+        }
+        _ => return format!("not run: {} (vulkaninfo.txt)", whole.says("vulkaninfo")),
+    }
+    let mut cmd = Command::new("vulkaninfo");
+    cmd.arg("--summary");
+    first_lines(run_limited(cmd, VULKANINFO_LIMIT), "vulkaninfo --summary")
+}
+
+/// A tool's run as a section of system.txt: the first 80 lines it wrote, stdout then stderr,
+/// and how it ended where it did not exit with success.
+fn first_lines(run: Limited, tool: &str) -> String {
+    let out = [run.stdout, run.stderr].concat();
+    let mut s = String::from_utf8_lossy(&out)
+        .lines()
+        .take(80)
+        .collect::<Vec<_>>()
+        .join("\n");
+    if !matches!(run.end, End::Exited(status) if status.success()) {
+        if !s.is_empty() {
+            s.push('\n');
+        }
+        s.push_str(&run.end.says(tool));
+    }
+    s
+}
+
+/// system.txt's display adapters on a Windows host: each one Windows has, its name, its PnP
+/// device ID (`PCI\VEN_10DE&DEV_2204&...`, its vendor and device IDs among it) and its driver
+/// package's version, from Windows PowerShell, which every Windows has, under
+/// [`ADAPTERS_LIMIT`]. It names a GPU whose Vulkan driver is broken or absent, which the
+/// section of Vulkan GPUs cannot: a manifest's probe finds only what its driver answers.
+fn display_adapters() -> String {
+    let root =
+        std::env::var_os("SystemRoot").map_or_else(|| PathBuf::from(r"C:\Windows"), PathBuf::from);
+    let mut cmd = Command::new(root.join(r"System32\WindowsPowerShell\v1.0\powershell.exe"));
+    cmd.args(["-NoProfile", "-NonInteractive", "-Command", ADAPTERS_QUERY]);
+    first_lines(run_limited(cmd, ADAPTERS_LIMIT), "powershell")
+}
+
+/// system.txt's Vulkan GPUs, those of `gpus` ([`crate::gpu::list`]): each on a line, its label,
+/// IDs and driver manifest, and below it its driver's version as Vulkan gives it, raw
+/// (`driverVersion`, which each vendor encodes its own way), with the driver's own name and
+/// version text where the driver says them (Vulkan 1.2); `none` where no probe found one.
+fn vulkan_gpus(gpus: &[GpuInfo]) -> String {
+    if gpus.is_empty() {
+        return "none".into();
+    }
+    gpus.iter()
+        .map(|g| {
+            let mut s = format!(
+                "{}  [{:04x}:{:04x}] {}\n    driverVersion {:#010x}",
+                g.label(),
+                g.vendor_id,
+                g.device_id,
+                g.driver_file.display(),
+                g.driver_version
+            );
+            if !g.driver_name.is_empty() || !g.driver_info.is_empty() {
+                s.push_str(&format!(
+                    ", driverName {:?}, driverInfo {:?}",
+                    g.driver_name, g.driver_info
+                ));
+            }
+            s
+        })
+        .collect::<Vec<_>>()
+        .join("\n")
+}
+
 /// What the host is: the parts a report about a guest's graphics needs.
 /// What the host is, and `warnings`, the ones reims-ctl gives the VM as the report is made: what
-/// its user was shown.
-pub fn system_info(host: Host, warnings: &[String]) -> String {
+/// its user was shown. `vulkaninfo` is how the run of vulkaninfo's whole report ended
+/// ([`vulkan_summary`]).
+fn system_info(host: Host, warnings: &[String], vulkaninfo: &End) -> String {
     let mut s = String::new();
     let mut section = |title: &str, body: String| {
         s.push_str(&format!("== {title}\n{body}\n\n"));
@@ -156,29 +437,8 @@ pub fn system_info(host: Host, warnings: &[String]) -> String {
                     ],
                 ),
             );
-            let gpus = crate::gpu::list()
-                .iter()
-                .map(|g| {
-                    format!(
-                        "{}  [{:04x}:{:04x}] {}",
-                        g.label(),
-                        g.vendor_id,
-                        g.device_id,
-                        g.driver_file.display()
-                    )
-                })
-                .collect::<Vec<_>>();
-            section("vulkan gpus", gpus.join("\n"));
-            section(
-                "vulkaninfo --summary",
-                run(
-                    "sh",
-                    &[
-                        "-c",
-                        "command -v vulkaninfo >/dev/null && vulkaninfo --summary 2>&1 | head -80",
-                    ],
-                ),
-            );
+            section("vulkan gpus", vulkan_gpus(&crate::gpu::list()));
+            section("vulkaninfo --summary", vulkan_summary(vulkaninfo));
             section(
                 "nvidia",
                 run(
@@ -210,7 +470,11 @@ pub fn system_info(host: Host, warnings: &[String]) -> String {
                 ),
             );
         }
-        Os::Windows | Os::Other => {}
+        Os::Windows => {
+            section("display adapters", display_adapters());
+            section("vulkan gpus", vulkan_gpus(&crate::gpu::list()));
+        }
+        Os::Other => {}
     }
     s
 }
@@ -330,10 +594,234 @@ fn dos_now() -> (u16, u16) {
 mod tests {
     use super::*;
 
+    /// A QMP server at `sock` that greets, answers each command with `answer`, and records each
+    /// command but qmp_capabilities, whole.
+    fn fake_qmp(sock: &Path, answer: &'static str) -> Arc<Mutex<Vec<serde_json::Value>>> {
+        use std::io::BufRead;
+        let listener = crate::os::UnixListener::bind(sock).unwrap();
+        let seen = Arc::new(Mutex::new(Vec::new()));
+        let record = seen.clone();
+        std::thread::spawn(move || {
+            for mut conn in listener.incoming().map_while(Result::ok) {
+                let _ = conn.write_all(b"{\"QMP\": {}}\n");
+                let reader = std::io::BufReader::new(conn.try_clone().unwrap());
+                for line in reader.lines().map_while(Result::ok) {
+                    let v: serde_json::Value = serde_json::from_str(&line).unwrap();
+                    let reply = if v["execute"] == "qmp_capabilities" {
+                        "{\"return\": {}}"
+                    } else {
+                        record.lock().unwrap().push(v);
+                        answer
+                    };
+                    let _ = conn.write_all(format!("{reply}\n").as_bytes());
+                }
+            }
+        });
+        seen
+    }
+
+    /// A running VM is asked to write its library's degradation counts with a qom-set of its
+    /// display device's x-write-counts property, and state.txt's line says whether it did: a
+    /// refusal, as a VM on VMware SVGA answers, and a socket nothing listens on say why not
+    #[test]
+    fn a_running_vm_is_asked_to_write_its_counts() {
+        let env = crate::testenv::Env::new("report-counts");
+        // As a VM's own (`vm::qmp_socket_in`): a temporary directory's path can be past a
+        // socket's.
+        let socket = |name: &str| {
+            let runtime = crate::paths::runtime_dir();
+            let short = crate::paths::short_runtime_dir();
+            let name = format!("report-counts-{name}-{}", std::process::id());
+            let s = crate::vm::qmp_socket_in(&env.root.join(&name), &name, &runtime, &short);
+            std::fs::create_dir_all(s.parent().unwrap()).unwrap();
+            let _ = std::fs::remove_file(&s);
+            s
+        };
+        let (written, refused) = (socket("written"), socket("refused"));
+        let asked = fake_qmp(&written, "{\"return\": {}}");
+        let no = "{\"error\": {\"class\": \"GenericError\", \
+                  \"desc\": \"Property 'vmware-svga.x-write-counts' not found\"}}";
+        let _ = fake_qmp(&refused, no);
+        let wrote = ask_counts(&written);
+        let not = ask_counts(&refused);
+        let none = ask_counts(&socket("none"));
+        for s in [&written, &refused] {
+            let _ = std::fs::remove_file(s);
+        }
+        let set = json!({
+            "execute": "qom-set",
+            "arguments": {
+                "path": "/machine/peripheral/gfx",
+                "property": "x-write-counts",
+                "value": true,
+            },
+        });
+        assert_eq!(*asked.lock().unwrap(), [set]);
+        assert_eq!(
+            wrote,
+            "degradation counts: the library wrote them into logs/qemu.log for this report, where \
+             it had counted any"
+        );
+        assert_eq!(
+            not,
+            "degradation counts: not written for this report: QMP qom-set: Property \
+             'vmware-svga.x-write-counts' not found"
+        );
+        assert!(
+            none.starts_with("degradation counts: not written for this report: connect to "),
+            "{none}"
+        );
+    }
+
+    /// system.txt's Vulkan GPUs: each GPU's label, IDs and manifest on a line, and below it its
+    /// driver's version raw, with the driver's own name and text where it says them, as a
+    /// Vulkan 1.2 driver does; `none` where no probe found a GPU.
+    #[test]
+    fn vulkan_gpus_name_each_gpu_and_its_driver() {
+        let gpu = |name: &str, ids: (u32, u32), file: &str, version: u32| GpuInfo {
+            name: name.into(),
+            vendor_id: ids.0,
+            device_id: ids.1,
+            kind: "integrated".into(),
+            driver_file: file.into(),
+            shares_driver: false,
+            shares_ids: false,
+            driver_id: 0,
+            past_manifest: false,
+            driver_version: version,
+            driver_name: String::new(),
+            driver_info: String::new(),
+        };
+        let uhd = GpuInfo {
+            driver_id: 5,
+            driver_name: "Intel Corporation".into(),
+            driver_info: "Intel driver".into(),
+            ..gpu(
+                "Intel(R) UHD Graphics 630",
+                (0x8086, 0x3e9b),
+                "C:/Windows/System32/DriverStore/FileRepository/iigd_dch.inf_amd64/igvk64.json",
+                0x0019_484f,
+            )
+        };
+        let older = gpu(
+            "A Vulkan 1.1 GPU",
+            (0x1af4, 0x50),
+            "/icd/old.json",
+            0x0040_2000,
+        );
+        assert_eq!(
+            vulkan_gpus(&[uhd, older]),
+            "Intel(R) UHD Graphics 630 (integrated, igvk64.json)  [8086:3e9b] \
+             C:/Windows/System32/DriverStore/FileRepository/iigd_dch.inf_amd64/igvk64.json\n    \
+             driverVersion 0x0019484f, driverName \"Intel Corporation\", \
+             driverInfo \"Intel driver\"\n\
+             A Vulkan 1.1 GPU (integrated, old.json)  [1af4:0050] /icd/old.json\n    \
+             driverVersion 0x00402000"
+        );
+        assert_eq!(vulkan_gpus(&[]), "none");
+    }
+
     #[test]
     fn warnings_list_one_a_line_or_none() {
         assert_eq!(warnings_list(&[]), "none");
         assert_eq!(warnings_list(&["one".into(), "two".into()]), "- one\n- two");
+    }
+
+    /// What the run tests run as a tool: this test binary, which, where `REIMS_CTL_TEST_TOOL` is
+    /// `write`, writes more than a pipe holds to stdout and a line to stderr and exits with 3,
+    /// and where it is `hang`, writes a line and sleeps past the limit the test gives it.
+    #[test]
+    fn a_tool() {
+        let mut out = std::io::stdout();
+        match std::env::var("REIMS_CTL_TEST_TOOL").as_deref() {
+            Ok("write") => {
+                for i in 0..20_000 {
+                    writeln!(out, "line {i} of the tool's report").unwrap();
+                }
+                out.flush().unwrap();
+                std::io::stderr().write_all(b"a warning\n").unwrap();
+                std::process::exit(3);
+            }
+            Ok("hang") => {
+                out.write_all(b"before the hang\n").unwrap();
+                out.flush().unwrap();
+                std::thread::sleep(Duration::from_secs(60));
+            }
+            _ => {}
+        }
+    }
+
+    /// This test binary as a tool that does what `mode` names ([`a_tool`]).
+    fn tool(mode: &str) -> Command {
+        let mut c = Command::new(std::env::current_exe().unwrap());
+        c.args(["--exact", "logs::tests::a_tool", "--nocapture"])
+            .env("REIMS_CTL_TEST_TOOL", mode);
+        c
+    }
+
+    /// A tool that exits is kept whole, past what a pipe holds, each of its streams under its
+    /// title, below a first line that says how it exited.
+    #[test]
+    fn a_tool_that_exits_is_kept_whole_below_its_exit_status() {
+        let run = run_limited(tool("write"), Duration::from_secs(60));
+        assert!(
+            matches!(run.end, End::Exited(s) if s.code() == Some(3)),
+            "{:?}",
+            run.end
+        );
+        let report = run.report("vulkaninfo");
+        let (first, rest) = report.split_once('\n').unwrap();
+        assert!(
+            first.starts_with("vulkaninfo ended with ") && first.ends_with('3'),
+            "{first}"
+        );
+        let (stdout, stderr) = rest.split_once("\n== stderr\n").unwrap();
+        assert!(stdout.starts_with("\n== stdout\n"), "{stdout:.300}");
+        assert!(stdout.contains("line 0 of the tool's report\n"));
+        assert!(stdout.ends_with("\nline 19999 of the tool's report\n"));
+        assert!(stderr.contains("a warning\n"), "{stderr}");
+    }
+
+    /// A tool still running at its limit is stopped there, and its file keeps what it wrote
+    /// until then, below a first line that says it timed out; system.txt's summary does not run
+    /// it again.
+    #[test]
+    fn a_tool_past_its_limit_is_stopped_and_what_it_wrote_kept() {
+        let started = Instant::now();
+        let run = run_limited(tool("hang"), Duration::from_secs(3));
+        assert!(
+            started.elapsed() < Duration::from_secs(10),
+            "{:?}",
+            started.elapsed()
+        );
+        let report = run.report("vulkaninfo");
+        assert!(
+            report.starts_with("vulkaninfo timed out after 3 s and was stopped\n"),
+            "{report}"
+        );
+        assert!(report.contains("before the hang\n"), "{report}");
+        assert_eq!(
+            vulkan_summary(&run.end),
+            "not run: vulkaninfo timed out after 3 s and was stopped (vulkaninfo.txt)"
+        );
+    }
+
+    /// A tool that is not installed is said to be, in one line, in its file and in system.txt's
+    /// summary.
+    #[test]
+    fn a_tool_not_installed_says_so_in_one_line() {
+        let run = run_limited(
+            Command::new("reims-ctl-test-no-such-tool"),
+            Duration::from_secs(10),
+        );
+        assert_eq!(
+            run.report("vulkaninfo"),
+            "vulkaninfo is not installed on this host\n"
+        );
+        assert_eq!(
+            vulkan_summary(&run.end),
+            "vulkaninfo is not installed on this host"
+        );
     }
 
     #[test]

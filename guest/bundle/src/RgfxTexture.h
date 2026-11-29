@@ -176,6 +176,12 @@ void rgfxEndAtInvalidTextureDescriptor(MTLTextureDescriptor *descriptor, id<MTLD
 /// False for nil.
 bool rgfxAppleGPU(id<MTLDevice> _Nullable device);
 
+/// Whether `device` responds to gpuCoreCount (MTLDeviceSPI): only an Apple GPU's (rgfxAppleGPU)
+/// does, as the M3 Max's answers its 40 cores; the AMD Radeon Pro 5300M's and the Intel UHD 630's
+/// devices do not respond to it (measured: macOS 26.7.1, oracle_caps), so neither does an x86-64
+/// guest's. False for nil.
+bool rgfxAnswersGpuCoreCount(id<MTLDevice> _Nullable device);
+
 /// Ends the process, with the M3 Max's words, at a texture of a depth or stencil format over a
 /// buffer's bytes, by the public newTextureWithDescriptor:offset:bytesPerRow: and the linear SPI,
 /// where `device` is an Apple GPU (rgfxAppleGPU): the M3 Max under macOS 27.0.1 with no validation
@@ -233,6 +239,10 @@ void rgfxEndAtHeapStorageMismatch(MTLTextureDescriptor *descriptor, MTLStorageMo
 /// 209, 221 and 227) with the compressed words, at 651 and 652 too with the depth/stencil words,
 /// and at every other value as Invalid (rgfxLinearAlignmentAnswer).
 void rgfxEndAtUnalignableLinearFormat(MTLPixelFormat format, id<MTLDevice> _Nullable device = nil);
+
+/// The device's queue for the CPU's copies into and out of its textures, made at the first one
+/// and kept with the device; nil for a nil device.
+id<MTLCommandQueue> _Nullable rgfxCopyQueue(id<MTLDevice> _Nullable device);
 
 /// What minimumLinearTextureAlignmentForPixelFormat: does at `format` on `device`
 /// (rgfxEndAtUnalignableLinearFormat): answers it, or ends the process as at a compressed format,

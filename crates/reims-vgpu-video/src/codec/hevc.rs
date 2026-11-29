@@ -23,12 +23,12 @@ pub mod scaling;
 pub mod slice;
 pub mod sps;
 #[cfg(test)]
-mod tests;
+pub(crate) mod tests;
 
 pub use crate::codec::h264::{NalFormat, OutputOrder};
 pub use decoder::{
     Accelerator, Decoder, MIN_TILE_COLUMN_WIDTH, Output, PictureParams, ReferencePicture,
-    RpsMembership, SliceParams, check_supported,
+    RpsMembership, SliceParams, check_supported, is_range_extensions,
 };
 
 /// Why a stream could not be read or decoded.
@@ -162,6 +162,26 @@ impl std::fmt::Display for Error {
             Self::BadReferenceList => write!(f, "a reference list past its bounds"),
             Self::OverlappingSliceSegments => write!(f, "two slice segments at one address"),
         }
+    }
+}
+
+impl Error {
+    /// Whether the error is one picture's of the stream, after which the
+    /// decoder goes on: the picture's bytes do not decode as the standard
+    /// reads them, it predicts from a picture the decoder does not hold
+    /// ([`Self::MissingReference`], [`Self::Unrecovered`]), or it is a
+    /// leading picture the stream's random access skips
+    /// ([`Self::SkippedLeadingPicture`]). The decoder takes the next sample
+    /// as it would any, decoding again from the next IRAP picture
+    /// ([`Decoder::decode`]), as a Mac's hardware decoder answers such a
+    /// picture alone and decodes on. Not one picture's: what this decoder
+    /// does not take ([`Self::Unsupported`]), and an `hvcC` record's
+    /// errors, which are no picture's.
+    pub fn is_picture_error(&self) -> bool {
+        !matches!(
+            self,
+            Self::Unsupported(_) | Self::HvccTruncated | Self::HvccVersion | Self::HvccArrayPastEnd
+        )
     }
 }
 

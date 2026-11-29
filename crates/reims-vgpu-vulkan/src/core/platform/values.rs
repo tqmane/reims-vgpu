@@ -49,13 +49,75 @@ pub struct ArgumentDesc {
     pub constant_block_alignment: u64,
 }
 
+/// How a pages block's process maps the pages of the block, as its `SURFACE_PAGES` says
+/// (`RGFX_SURFACE_PAGES_READ_ONLY`, `RGFX_SURFACE_PAGES_UNCHANGING`), for a platform's import of
+/// the block's view: what the import does with the GPU's writes to them, and whether it need read
+/// them again once made.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum PagesAccess {
+    /// Mapped read and write: the import keeps the GPU's writes.
+    Writable,
+    /// Mapped read-only: the import drops the GPU's writes, as Metal's GPU drops them, and reads
+    /// the pages again for the work that uses them, since their memory may be another process's,
+    /// which it writes.
+    ReadOnly,
+    /// Mapped read-only, with no write in the mapping's maximum protection, and the pages are a
+    /// file's bytes on a volume mounted read-only, anonymous memory with a copy pending, or
+    /// anonymous memory its process's mapping alone holds, which no one writes while the block
+    /// lives (`RGFX_SURFACE_PAGES_UNCHANGING`, the guest's word): the import drops the GPU's writes
+    /// and reads the pages once, as it is made. `copy_on_write` where the process maps the file, or
+    /// the anonymous memory, private and copy-on-write (`RGFX_SURFACE_PAGES_COPY_ON_WRITE`): the
+    /// block's pages are then the process's copy of the bytes, which the guest's wire of them made.
+    Unchanging {
+        /// The process maps the bytes private and copy-on-write.
+        copy_on_write: bool,
+    },
+}
+
+impl PagesAccess {
+    /// Whether the process maps the pages read-only: the import drops the GPU's writes.
+    #[must_use]
+    pub fn read_only(self) -> bool {
+        self != PagesAccess::Writable
+    }
+}
+
+thread_local! {
+    /// The guest's why for the pages of the import made on the thread ([`pages_why_as`]).
+    static PAGES_WHY: std::cell::Cell<u8> = const { std::cell::Cell::new(0) };
+}
+
+/// Runs `import` with `why` as the guest's why the pages it imports are not unchanging, as a
+/// read-only pages block's `SURFACE_PAGES` gives it (`RGFX_SURFACE_PAGES_WHY_SHIFT`): a
+/// diagnostic, which a platform's import of such memory made on the thread counts its copies by
+/// ([`pages_why`]), and does nothing else with.
+pub fn pages_why_as<T>(why: u8, import: impl FnOnce() -> T) -> T {
+    /// Puts back the why that was set before, however `import` returns.
+    struct Restore(u8);
+    impl Drop for Restore {
+        fn drop(&mut self) {
+            PAGES_WHY.with(|w| w.set(self.0));
+        }
+    }
+    let _restore = Restore(PAGES_WHY.with(|w| w.replace(why)));
+    import()
+}
+
+/// The guest's why for the pages of the import made on this thread ([`pages_why_as`]); 0, the
+/// guest's "unsaid", where none is set.
+#[must_use]
+pub fn pages_why() -> u8 {
+    PAGES_WHY.with(std::cell::Cell::get)
+}
+
 /// The block Metal calls once, with the contents and the length, when a buffer made from a
 /// [`BufferDesc`] is released.
 pub type BufferDeallocator = Box<dyn FnOnce(HostPtr, u64) + Send>;
 
 /// The private `MTLBufferDescriptor`, as a value. Order: `setLength:`; the options in list order
 /// (`ResourceOptionsOr` reads `resourceOptions` first; a hazard-tracking mode is not sent);
-/// `setPinnedGPUAddress:`; `setContents:`; `setNoCopy:`; `setDeallocator:`.
+/// `setPinnedGPUAddress:`; `setContents:`; `setNoCopy:`; `setDeallocator:`. `zero_from` is no
+/// setter of Metal's.
 pub struct BufferDesc<'a> {
     /// `setLength:`.
     pub length: u64,
@@ -70,6 +132,13 @@ pub struct BufferDesc<'a> {
     pub no_copy: bool,
     /// `setDeallocator:`, when set.
     pub deallocator: Option<BufferDeallocator>,
+    /// Where set, the caller's word that a no-copy buffer's contents read zero from this byte to
+    /// the length as the buffer is made: a buffer the guest made with no bytes, or with fewer than
+    /// its length. A platform that keeps a GPU copy of a `Managed` buffer may start that copy with
+    /// zeros there rather than read them, so a write there that no `didModifyRange:` names is not
+    /// seen by the GPU, as a Metal GPU copy made at the buffer's making does not see it. No
+    /// setter of Metal's; a buffer that is not no-copy takes no such word.
+    pub zero_from: Option<u64>,
 }
 
 impl fmt::Debug for BufferDesc<'_> {
@@ -81,6 +150,7 @@ impl fmt::Debug for BufferDesc<'_> {
             .field("contents", &self.contents)
             .field("no_copy", &self.no_copy)
             .field("deallocator", &self.deallocator.is_some())
+            .field("zero_from", &self.zero_from)
             .finish()
     }
 }
@@ -427,7 +497,8 @@ impl<P: Platform> fmt::Debug for DynamicLibrariesDesc<P> {
 /// attachments at their indices, the depth and stencil formats, the raster sample count,
 /// alpha-to-coverage, alpha-to-one, rasterization, the input primitive topology, the maximum
 /// vertex amplification count, indirect command buffer support, the vertex and fragment stages'
-/// linked functions where they link any, then the private state where the guest gave it.
+/// linked functions where they link any, the private state where the guest gave it, then the
+/// tessellation state and the vertex and fragment call stack depths.
 pub struct FullRenderPipelineDesc<'a, P: Platform> {
     /// `setLabel:`, when set.
     pub label: Option<&'a str>,
@@ -466,6 +537,47 @@ pub struct FullRenderPipelineDesc<'a, P: Platform> {
     ///
     /// [`takes_private_render_state`]: super::device::GpuDevice::takes_private_render_state
     pub private_state: Option<PrivateRenderDesc>,
+    /// The tessellation state a post-tessellation vertex function draws its patches with.
+    pub tessellation: TessellationDesc,
+    /// `setMaxVertexCallStackDepth:`.
+    pub max_vertex_call_stack_depth: u64,
+    /// `setMaxFragmentCallStackDepth:`.
+    pub max_fragment_call_stack_depth: u64,
+}
+
+/// The tessellation state of an `MTLRenderPipelineDescriptor`, as a value: each field its
+/// setter's argument, Metal's raw value. Order: `setTessellationPartitionMode:`,
+/// `setMaxTessellationFactor:`, `setTessellationFactorScaleEnabled:`,
+/// `setTessellationFactorFormat:`, `setTessellationControlPointIndexType:`,
+/// `setTessellationFactorStepFunction:`, then `setTessellationOutputWindingOrder:`. [`Default`]
+/// gives Metal's defaults.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[allow(missing_docs)] // each field is its setter's argument, named after it
+pub struct TessellationDesc {
+    pub partition_mode: u64,
+    pub max_factor: u64,
+    pub factor_scale_enabled: bool,
+    pub factor_format: u64,
+    pub control_point_index_type: u64,
+    pub factor_step_function: u64,
+    pub output_winding: u64,
+}
+
+impl Default for TessellationDesc {
+    /// Metal's defaults: `MTLTessellationPartitionModePow2`, a maximum factor of 16, no factor
+    /// scale, `MTLTessellationFactorFormatHalf`, `MTLTessellationControlPointIndexTypeNone`,
+    /// `MTLTessellationFactorStepFunctionConstant` and `MTLWindingClockwise`.
+    fn default() -> Self {
+        TessellationDesc {
+            partition_mode: 0,
+            max_factor: 16,
+            factor_scale_enabled: false,
+            factor_format: 0,
+            control_point_index_type: 0,
+            factor_step_function: 0,
+            output_winding: 0,
+        }
+    }
 }
 
 /// The private state (Apple SPI) of an `MTLRenderPipelineDescriptor` that Apple's OpenGL renderer
@@ -503,7 +615,8 @@ impl<'a, P: Platform> FullRenderPipelineDesc<'a, P> {
     /// The value of `vertex` and `fragment` with Metal's defaults elsewhere: no label, no vertex
     /// descriptor, no colour attachment, no depth or stencil format, one sample, rasterization
     /// on, an unspecified topology class, an amplification count of one, no indirect command
-    /// buffer support, no linked functions and Metal's private state.
+    /// buffer support, no linked functions, Metal's private state, Metal's tessellation state and
+    /// call stack depths of one.
     pub fn new(vertex: &'a P::Function, fragment: Option<&'a P::Function>) -> Self {
         FullRenderPipelineDesc {
             label: None,
@@ -523,6 +636,9 @@ impl<'a, P: Platform> FullRenderPipelineDesc<'a, P> {
             vertex_linked: LinkedFunctionsDesc::default(),
             fragment_linked: LinkedFunctionsDesc::default(),
             private_state: None,
+            tessellation: TessellationDesc::default(),
+            max_vertex_call_stack_depth: 1,
+            max_fragment_call_stack_depth: 1,
         }
     }
 }
@@ -553,6 +669,15 @@ impl<P: Platform> fmt::Debug for FullRenderPipelineDesc<'_, P> {
             .field("vertex_linked", &self.vertex_linked)
             .field("fragment_linked", &self.fragment_linked)
             .field("private_state", &self.private_state)
+            .field("tessellation", &self.tessellation)
+            .field(
+                "max_vertex_call_stack_depth",
+                &self.max_vertex_call_stack_depth,
+            )
+            .field(
+                "max_fragment_call_stack_depth",
+                &self.max_fragment_call_stack_depth,
+            )
             .finish()
     }
 }
@@ -1098,6 +1223,16 @@ mod tests {
         p.call_log().sels_since(m)
     }
 
+    /// An import's why is set for the call alone, an inner call's for its own, and put back as
+    /// each returns; with none set it is 0, the guest's "unsaid".
+    #[test]
+    fn a_pages_why_holds_for_its_call_alone() {
+        assert_eq!(pages_why(), 0);
+        let inner = pages_why_as(5, || (pages_why(), pages_why_as(4, pages_why), pages_why()));
+        assert_eq!(inner, (5, 4, 5));
+        assert_eq!(pages_why(), 0);
+    }
+
     /// A texture value's ordered setters (the pixel format, which Metal checks, and the resource
     /// options, which alias the storage mode) are logged; the descriptor holds every field
     #[test]
@@ -1240,6 +1375,7 @@ mod tests {
                 contents: Some(HostRange::of_slice(&bytes)),
                 no_copy: true,
                 deallocator: None,
+                zero_from: None,
             })
             .unwrap()
             .unwrap();

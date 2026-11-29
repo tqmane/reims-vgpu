@@ -4,6 +4,7 @@
  */
 
 #include "RgfxSerializer.hpp"
+#include "RgfxLog.hpp"
 #include "RgfxLogOnce.hpp"
 
 #include "RgfxIcbSlotTable.hpp"
@@ -32,9 +33,110 @@ uint64_t roundUp8(uint64_t n)
 
 } // namespace
 
+uint64_t RgfxRetireGate::committed()
+{
+	std::lock_guard<std::mutex> hold(m_lock);
+	const uint64_t serial = ++m_last;
+	m_inFlight.insert(serial);
+	return serial;
+}
+
+void RgfxRetireGate::completed(uint64_t serial)
+{
+	std::vector<std::function<void()>> run;
+	{
+		std::lock_guard<std::mutex> hold(m_lock);
+		m_inFlight.erase(serial);
+		// Each give-back stamped below the oldest buffer still in flight waited for none of it.
+		const uint64_t oldest = m_inFlight.empty() ? UINT64_MAX : *m_inFlight.begin();
+		auto end = m_held.lower_bound(oldest);
+		for (auto it = m_held.begin(); it != end; ++it)
+			run.push_back(std::move(it->second));
+		m_held.erase(m_held.begin(), end);
+	}
+	// Out of the lock: what a give-back lets go of may destroy more objects, whose give-backs
+	// come here.
+	for (auto &after : run)
+		after();
+}
+
+uint64_t RgfxRetireGate::stamp() const
+{
+	std::lock_guard<std::mutex> hold(m_lock);
+	return m_last;
+}
+
+void RgfxRetireGate::release(uint64_t stamp, std::function<void()> after)
+{
+	bool waits = false;
+	size_t logPeak = 0;
+	{
+		std::lock_guard<std::mutex> hold(m_lock);
+		waits = !m_closed && !m_inFlight.empty() && *m_inFlight.begin() <= stamp;
+		if (waits) {
+			m_held.emplace(stamp, std::move(after));
+			if (m_held.size() > m_peak) {
+				m_peak = m_held.size();
+				// The context ends only with its process: each power of two from 64 the peak
+				// reaches is logged then, as well as the peak at the end.
+				if (m_peak >= 64 && (m_peak & (m_peak - 1)) == 0)
+					logPeak = m_peak;
+			}
+		}
+	}
+	if (!waits) {
+		if (after)
+			after();
+		return;
+	}
+	if (logPeak != 0)
+		os_log(rgfxLog(),
+		       "RGFX: %zu destroys' give-backs wait at once for the command buffers committed "
+		       "before them",
+		       logPeak);
+}
+
+void RgfxRetireGate::close()
+{
+	std::multimap<uint64_t, std::function<void()>> run;
+	size_t peak = 0;
+	{
+		std::lock_guard<std::mutex> hold(m_lock);
+		if (m_closed)
+			return;
+		m_closed = true;
+		run.swap(m_held);
+		peak = m_peak;
+	}
+	for (auto &held : run)
+		held.second();
+	if (peak != 0)
+		os_log(rgfxLog(),
+		       "RGFX: the context's end: at most %zu destroys' give-backs waited at once for the "
+		       "command buffers committed before them",
+		       peak);
+}
+
+size_t RgfxRetireGate::held() const
+{
+	std::lock_guard<std::mutex> hold(m_lock);
+	return m_held.size();
+}
+
+size_t RgfxRetireGate::peak() const
+{
+	std::lock_guard<std::mutex> hold(m_lock);
+	return m_peak;
+}
+
 RgfxSerializer::RgfxSerializer(RgfxRingWriter &control, RgfxIdSpace &ids)
     : m_control(control), m_ids(ids)
 {
+}
+
+RgfxSerializer::~RgfxSerializer()
+{
+	m_retires.close();
 }
 
 RgfxCreated RgfxSerializer::createQueue(uint64_t submit_offset, uint64_t complete_offset,
@@ -242,8 +344,10 @@ RgfxCreated RgfxSerializer::createHeap(uint64_t size_bytes, uint32_t options, in
                                        uint64_t align)
 {
 	RgfxCreated out = {};
-	// No address left for it: no object, as Metal answers one it cannot place.
-	out.gpu_address = m_ids.allocAddress(size_bytes, align);
+	// In a Private block where the context takes them (a heap that is not Shared is the GPU's
+	// alone), at a multiple of kHeapAddressAlign from the block's first byte. No address left
+	// for it: no object, as Metal answers one it cannot place.
+	out.gpu_address = m_ids.allocPrivateAddress(size_bytes, align, kHeapAddressAlign);
 	if (out.gpu_address == 0)
 		return out;
 	out.obj_id = m_ids.allocObjId();
@@ -304,11 +408,44 @@ RgfxCreated RgfxSerializer::createHeapOverPages(uint64_t size_bytes, uint32_t op
 	return out;
 }
 
+RgfxCreated RgfxSerializer::createHeapOverPool(uint64_t size_bytes, uint32_t options,
+                                               int32_t heap_type, uint64_t pool_offset,
+                                               uint64_t align)
+{
+	RgfxCreated out = {};
+	// No address left for it: no object, as for a heap over host memory.
+	const uint64_t gpu_address = m_ids.allocAddress(size_bytes, align);
+	if (gpu_address == 0)
+		return out;
+	return createHeapOverPoolAt(size_bytes, options, heap_type, pool_offset, gpu_address);
+}
+
+RgfxCreated RgfxSerializer::createHeapOverPoolAt(uint64_t size_bytes, uint32_t options,
+                                                 int32_t heap_type, uint64_t pool_offset,
+                                                 uint64_t gpu_address)
+{
+	RgfxCreated out = {};
+	out.gpu_address = gpu_address;
+	out.obj_id = m_ids.allocObjId();
+
+	// HEAP_OVER_HOST_MEMORY's message, its region_offset the block's offset in the pool.
+	RgfxHeapOverHostMemory msg = {};
+	msg.obj_id = out.obj_id;
+	msg.gpu_address = out.gpu_address;
+	msg.region_offset = pool_offset;
+	msg.size_bytes = size_bytes;
+	msg.options = RgfxHostResourceOptions(options);
+	msg.heap_type = heap_type;
+	out.posted = m_control.tryPost(RGFX_CMD_HEAP_OVER_POOL, &msg, sizeof(msg), &out.seqno);
+	return out;
+}
+
 RgfxCreated RgfxSerializer::createBuffer(uint64_t length, uint32_t options, uint64_t align)
 {
 	RgfxCreated out = {};
-	// No address left for it: no object, as Metal answers one it cannot place.
-	out.gpu_address = m_ids.allocAddress(length, align);
+	// In a Private block where the context takes them (a buffer the device makes is the GPU's
+	// alone). No address left for it: no object, as Metal answers one it cannot place.
+	out.gpu_address = m_ids.allocPrivateAddress(length, align);
 	if (out.gpu_address == 0)
 		return out;
 	out.obj_id = m_ids.allocObjId();
@@ -366,9 +503,9 @@ RgfxCreated RgfxSerializer::createBufferManagedAtOffset(RgfxObjId heap, uint64_t
                                                         uint64_t align)
 {
 	RgfxCreated out = {};
-	// The GPU copy's address; no address left for it: no object, as for a buffer over host
-	// memory.
-	out.gpu_address = m_ids.allocAddress(length, align);
+	// The GPU copy's address, in a Private block where the context takes them; no address left
+	// for it: no object, as for a buffer over host memory.
+	out.gpu_address = m_ids.allocPrivateAddress(length, align);
 	if (out.gpu_address == 0)
 		return out;
 	out.obj_id = m_ids.allocObjId();
@@ -386,24 +523,36 @@ RgfxCreated RgfxSerializer::createBufferManagedAtOffset(RgfxObjId heap, uint64_t
 }
 
 RgfxCreated RgfxSerializer::createManagedBuffer(RgfxObjId cpu_buffer, uint64_t length,
-                                                uint32_t options, uint64_t align, uint64_t offset)
+                                                uint32_t options, uint64_t zeroFrom,
+                                                uint64_t align, uint64_t offset,
+                                                uint64_t copy_address)
 {
 	RgfxCreated out = {};
-	// The GPU copy's address, the pick holding the span from `offset` before it; no address left
-	// for it: no object, as for a buffer over host memory.
 	if (length > UINT64_MAX - offset)
 		return out;
-	out.gpu_address = m_ids.allocAddress(length + offset, align);
-	if (out.gpu_address == 0)
-		return out;
+	if (m_managedAtCopy) {
+		// Its bytes are its CPU copy's, at the copy's address: no pick of its own.
+		if (copy_address == 0 || copy_address < offset)
+			return out;
+		out.gpu_address = copy_address - offset;
+		out.sharesAddress = true;
+	} else {
+		// The GPU copy's address, in a Private block where the context takes them, the pick
+		// holding the span from `offset` before it; no address left for it: no object, as for
+		// a buffer over host memory.
+		out.gpu_address = m_ids.allocPrivateAddress(length + offset, align);
+		if (out.gpu_address == 0)
+			return out;
+	}
 	out.obj_id = m_ids.allocObjId();
 
-	RgfxManagedBufferCreate msg = {};
-	msg.obj_id = out.obj_id;
-	msg.gpu_address = out.gpu_address + offset;
-	msg.cpu_buffer_obj_id = cpu_buffer;
-	msg.length = length;
-	msg.options = RgfxHostResourceOptions(options);
+	RgfxManagedBufferCreateWhole msg = {};
+	msg.create.obj_id = out.obj_id;
+	msg.create.gpu_address = out.gpu_address + offset;
+	msg.create.cpu_buffer_obj_id = cpu_buffer;
+	msg.create.length = length;
+	msg.create.options = RgfxHostResourceOptions(options);
+	msg.zero.zero_from = zeroFrom < length ? zeroFrom : length;
 	out.posted = postUnwaited(RGFX_CMD_MANAGED_BUFFER_CREATE, &msg, sizeof(msg), &out.seqno);
 	return out;
 }
@@ -421,17 +570,67 @@ RgfxCreated RgfxSerializer::createBufferOverPages(uint64_t length, uint32_t opti
 	if (out.gpu_address == 0)
 		return out;
 	out.obj_id = m_ids.allocObjId();
+	postBufferOverPages(out, length, options, block_offset, block_size, offset);
+	return out;
+}
 
+RgfxCreated RgfxSerializer::createBufferOverPagesAt(uint64_t length, uint32_t options,
+                                                    uint64_t block_offset, uint64_t block_size,
+                                                    uint64_t offset, uint64_t gpu_address)
+{
+	RgfxCreated out = {};
+	if (gpu_address == 0 || length > UINT64_MAX - offset ||
+	    gpu_address > UINT64_MAX - (length + offset))
+		return out;
+	out.gpu_address = gpu_address;
+	out.obj_id = m_ids.allocObjId();
+	postBufferOverPages(out, length, options, block_offset, block_size, offset);
+	return out;
+}
+
+RgfxCreated RgfxSerializer::createBufferOverPagesLater(uint64_t length, uint32_t options,
+                                                       uint64_t block_offset,
+                                                       uint64_t block_size, uint64_t offset)
+{
+	RgfxCreated out = {};
+	if (length > UINT64_MAX - offset)
+		return out;
+	out.obj_id = m_ids.allocObjId();
+	postBufferOverPages(out, length, options, block_offset, block_size, offset);
+	return out;
+}
+
+uint64_t RgfxSerializer::pagesBufferAddress(RgfxObjId buffer)
+{
+	if (m_ask == nullptr)
+		return 0;
+	RgfxPagesBufferAddress msg = {};
+	msg.header.type = RGFX_CMD_PAGES_BUFFER_ADDRESS;
+	msg.header.size = sizeof(msg);
+	msg.obj_id = buffer;
+	RgfxPagesAnswer answer = {};
+	uint32_t length = 0;
+	if (!m_ask(m_askContext, &msg, sizeof(msg), &answer, sizeof(answer), &length) ||
+	    length < sizeof(answer) || answer.header.type != RGFX_EVT_COMPLETE ||
+	    answer.status != RGFX_STATUS_OK)
+		return 0;
+	return answer.gpu_address;
+}
+
+void RgfxSerializer::postBufferOverPages(RgfxCreated &out, uint64_t length, uint32_t options,
+                                         uint64_t block_offset, uint64_t block_size,
+                                         uint64_t offset)
+{
 	RgfxBufferOverPages msg = {};
 	msg.obj_id = out.obj_id;
-	msg.gpu_address = out.gpu_address + offset;
+	// 0, the host's address, where the create picked none (createBufferOverPagesLater).
+	msg.gpu_address = out.gpu_address != 0 ? out.gpu_address + offset : 0;
 	msg.block_offset = block_offset;
 	msg.block_size = block_size;
 	msg.offset = offset;
 	msg.length = length;
 	msg.options = RgfxHostResourceOptions(options);
 	out.posted = m_control.tryPost(RGFX_CMD_BUFFER_OVER_PAGES, &msg, sizeof(msg), &out.seqno);
-	return out;
 }
 
 RgfxCreated RgfxSerializer::createBufferAtOffset(RgfxObjId heap, uint64_t offset, uint64_t length,
@@ -473,7 +672,8 @@ bool RgfxSerializer::refused(const RgfxCreated &created)
 {
 	if (created.posted)
 		return false;
-	m_ids.freeAddress(created.gpu_address);
+	if (!created.sharesAddress)
+		m_ids.freeAddress(created.gpu_address);
 	m_ids.freeResourceId(created.resource_id);
 	return true;
 }
@@ -527,6 +727,17 @@ bool RgfxSerializer::textureDidModifyData(RgfxObjId texture)
 	msg.obj_id = texture;
 	uint64_t seqno = 0;
 	return m_control.tryPost(RGFX_CMD_TEXTURE_DID_MODIFY_DATA, &msg, sizeof(msg), &seqno);
+}
+
+bool RgfxSerializer::bufferEscaped(RgfxObjId buffer, uint32_t kind)
+{
+	if (!m_bufferEscaped)
+		return false;
+	RgfxBufferEscaped msg = {};
+	msg.obj_id = buffer;
+	msg.kind = kind;
+	uint64_t seqno = 0;
+	return postUnwaited(RGFX_CMD_BUFFER_ESCAPED, &msg, sizeof(msg), &seqno);
 }
 
 RgfxCreated RgfxSerializer::createManagedTexture(const RgfxTextureDescriptor &desc,
@@ -1267,6 +1478,14 @@ RgfxCreated RgfxSerializer::createRenderPipeline(const RgfxRenderPipelineParams 
 	            (m_sharesPipelines ? RGFX_RENDER_PIPELINE_ANSWER_KEY : 0);
 	msg.input_primitive_topology = p.input_primitive_topology;
 	msg.max_vertex_amplification_count = p.max_vertex_amplification_count;
+	msg.tessellation_partition_mode = p.tessellation_partition_mode;
+	msg.max_tessellation_factor = p.max_tessellation_factor;
+	msg.tessellation_factor_format = p.tessellation_factor_format;
+	msg.tessellation_control_point_index_type = p.tessellation_control_point_index_type;
+	msg.tessellation_factor_step_function = p.tessellation_factor_step_function;
+	msg.tessellation_output_winding_order = p.tessellation_output_winding_order;
+	msg.max_vertex_call_stack_depth = p.max_vertex_call_stack_depth;
+	msg.max_fragment_call_stack_depth = p.max_fragment_call_stack_depth;
 
 	uint64_t total = roundUp8(head + tail.size());
 	if (total > m_control.dataSize() || total > UINT32_MAX) {
@@ -1612,6 +1831,14 @@ bool RgfxSerializer::postDestroy(RgfxObjId obj_id)
 
 bool RgfxSerializer::destroy(RgfxObjId obj_id, std::function<void()> after, bool atOnce)
 {
+	// What it gives back waits, once the destroy is on the ring or held to go, for the command
+	// buffers committed before now (RgfxRetireGate).
+	if (after) {
+		const uint64_t stamp = m_retires.stamp();
+		after = [this, stamp, after = std::move(after)]() mutable {
+			m_retires.release(stamp, std::move(after));
+		};
+	}
 	{
 		std::lock_guard<std::mutex> hold(m_libraryKeysLock);
 		m_libraryKeys.erase(obj_id);
@@ -1630,7 +1857,7 @@ bool RgfxSerializer::destroy(RgfxObjId obj_id, std::function<void()> after, bool
 			             static_cast<unsigned long long>(obj_id));
 	};
 	// Held to go with others, before anything the process posts after it: what it lay over goes
-	// back now, as anything that takes it again is posted after the destroy. Behind the destroys
+	// to the gate now, as anything that takes it again is posted after the destroy. Behind the destroys
 	// refused before, which go first; refused (they or the held before it were), it waits behind
 	// them.
 	if (m_control.batches()) {
@@ -1675,7 +1902,7 @@ bool RgfxSerializer::destroy(RgfxObjId obj_id, std::function<void()> after, bool
 
 bool RgfxSerializer::postHeldCreates()
 {
-	return m_control.flushLater() || !m_control.holdsBut(RGFX_CMD_OBJECT_DESTROY);
+	return !m_control.flushLeavesBut(RGFX_CMD_OBJECT_DESTROY);
 }
 
 bool RgfxSerializer::postWaitingDestroys()

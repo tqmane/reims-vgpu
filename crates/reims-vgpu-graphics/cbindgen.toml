@@ -25,8 +25,9 @@ parse_deps = false
 [export]
 prefix = ""
 item_types = ["constants", "structs"]
-# The host side's constants, which the guest reads from the registers instead.
-exclude = ["MAX_DOORBELL_ROUTES", "REGION_SIZE", "RgfxOpSetDepthCleared", "RgfxOpSetStencilCleared"]
+# The host side's constants, which the guest reads from the registers instead or never sees (SLOW_ANSWER_NS, the
+# host's mark for a slow answer). One line: tests/header.rs reads the list from it.
+exclude = ["MAX_DOORBELL_ROUTES", "REGION_SIZE", "RgfxOpSetDepthCleared", "RgfxOpSetStencilCleared", "SLOW_ANSWER_NS"]
 # The records, which no function names, listed so that cbindgen writes them.
 include = [
     "RgfxArgumentDescriptor",
@@ -66,6 +67,7 @@ include = [
     "RgfxBufferBinding",
     "RgfxBufferCreate",
     "RgfxBufferDidModifyRange",
+    "RgfxBufferEscaped",
     "RgfxBufferManagedAtOffset",
     "RgfxBufferOverHostMemory",
     "RgfxBufferOverPages",
@@ -120,8 +122,11 @@ include = [
     "RgfxComputeTextureBinding",
     "RgfxComputeVisibleFunctionTableBinding",
     "RgfxContextClose",
+    "RgfxCursorColor",
+    "RgfxCursorCurve",
     "RgfxDepthStencilCreate",
     "RgfxDeviceInfo",
+    "RgfxDisplayBounds",
     "RgfxDisplayChanged",
     "RgfxDisplayColor",
     "RgfxDisplayEntry",
@@ -168,6 +173,7 @@ include = [
     "RgfxLinearTextureFromBuffer",
     "RgfxLinkedFunction",
     "RgfxManagedBufferCreate",
+    "RgfxManagedBufferZero",
     "RgfxManagedTextureCreate",
     "RgfxMeshPipelineReflection",
     "RgfxMeshRenderPipelineCreate",
@@ -275,9 +281,19 @@ include = [
     "RgfxOpVideoPass",
     "RgfxOpWaitForFence",
     "RgfxPageRun",
+    "RgfxPagesAnswer",
+    "RgfxPagesBufferAddress",
     "RgfxPipelineAnswersQuery",
     "RgfxPipelineLibrary",
     "RgfxPipelineReflection",
+    "RgfxPointerMotion",
+    "RgfxPointerOver",
+    "RgfxPoolBlock",
+    "RgfxPoolGive",
+    "RgfxPoolTake",
+    "RgfxPrivateBlock",
+    "RgfxPrivateGive",
+    "RgfxPrivateTake",
     "RgfxPresentSurface",
     "RgfxPresentSurfaceGen",
     "RgfxQueueCreate",
@@ -306,6 +322,8 @@ include = [
     "RgfxSamplerState",
     "RgfxScheduledAsk",
     "RgfxScissorRectElem",
+    "RgfxScroll",
+    "RgfxScrollDevices",
     "RgfxSetCursor",
     "RgfxSetDisplayPower",
     "RgfxSetScanout",
@@ -335,6 +353,7 @@ include = [
     "RgfxTextureFromIOSurface",
     "RgfxTextureReplaceRegion",
     "RgfxTextureView",
+    "RgfxUploadWritten",
     "RgfxVblank",
     "RgfxVertexAttribute",
     "RgfxVertexBufferLayout",
@@ -349,6 +368,12 @@ include = [
     "RgfxVideoSessionCreate",
     "RgfxViewMapping",
     "RgfxViewportElem",
+    "RgfxVtHostMessage",
+    "RgfxVtMessage",
+    "RgfxVtRing",
+    "RgfxVtStatus",
+    "RgfxVtSurface",
+    "RgfxVtSurfacePlane",
 ]
 
 [struct]

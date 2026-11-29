@@ -45,6 +45,7 @@ use std::path::Path;
 
 use super::display::Display;
 use super::frame::Frame;
+#[cfg(unix)]
 use super::host_memory::HostMemory;
 use super::target::{Target, TargetFormat, TargetPlane, TargetShape};
 use super::{Entrypoint, H264Decoder, HevcDecoder, Profile};
@@ -126,11 +127,23 @@ impl TargetChecks {
         TargetChecks { answers }
     }
 
+    /// The answers `answers`, each a codec, a format and whether it passed, as a stand-in
+    /// driver's check would give them: for a host's tests of what it makes of them. A codec and
+    /// format left out was not checked.
+    pub fn of_answers(answers: Vec<(TargetCodec, TargetFormat, Result<(), String>)>) -> Self {
+        TargetChecks { answers }
+    }
+
     /// Whether decodes of `codec` into `format` may be handed targets: `Err` with why not.
     pub fn passed(&self, codec: TargetCodec, format: TargetFormat) -> Result<(), String> {
         (self.answers.iter())
             .find(|(c, f, _)| *c == codec && *f == format)
             .map_or_else(|| Err("not checked".to_owned()), |(_, _, a)| a.clone())
+    }
+
+    /// Whether decodes of `codec` into any format may be handed targets.
+    pub fn passed_any(&self, codec: TargetCodec) -> bool {
+        (self.answers.iter()).any(|(c, _, answer)| *c == codec && answer.is_ok())
     }
 
     /// The answers in one line, for the log.
@@ -215,12 +228,14 @@ fn write(file: &Path, key: &str, checks: &TargetChecks) -> std::io::Result<()> {
 
 /// Memory of the check's own for a target of `shape`, laid out as the module docs say, every byte
 /// [`UNWRITTEN`].
+#[cfg(unix)]
 struct Laid {
     memory: HostMemory,
     planes: [TargetPlane; 2],
     shape: TargetShape,
 }
 
+#[cfg(unix)]
 impl Laid {
     fn new(shape: TargetShape) -> Result<Laid, String> {
         let (width, height) = shape.coded;
@@ -371,8 +386,9 @@ impl Decoder {
     /// Decodes `unit` into `target`, and answers its one frame, decoded, which must be in it.
     fn decode(&mut self, unit: &[u8], id: u64, target: Target) -> Result<Frame, String> {
         let shape = target.shape();
+        // Every picture, a reference too: the check is of how the driver reads references.
         let target_for: super::target::TargetFor =
-            Box::new(move |asked| (asked == shape).then_some(target));
+            Box::new(move |asked, _role| (asked == shape).then_some(target));
         let decoded = match self {
             Decoder::H264(decoder) => decoder.decode_into(unit, id, Some(target_for)),
             Decoder::Hevc(decoder) => decoder.decode_into(unit, id, Some(target_for)),
@@ -388,10 +404,30 @@ impl Decoder {
         frame.sync().map_err(|e| format!("picture {id}: {e}"))?;
         Ok(frame)
     }
+
+    /// How many surfaces of its own the decoder's session made, once it has started a picture.
+    #[cfg(test)]
+    fn surfaces_made(&self) -> Option<usize> {
+        match self {
+            Decoder::H264(decoder) => decoder.surfaces_made(),
+            Decoder::Hevc(decoder) => decoder.surfaces_made(),
+        }
+    }
 }
 
 /// The check of `codec` into `format` (module docs) on `display`: `Err` with why it failed, or
 /// why it was not run.
+/// Refused on Windows, which makes no dma-buf: no decode is handed a target there.
+#[cfg(windows)]
+fn check_kind(
+    _display: &Display,
+    _codec: TargetCodec,
+    _format: TargetFormat,
+) -> Result<(), String> {
+    Err("this host makes no dma-buf to decode into".to_owned())
+}
+
+#[cfg(unix)]
 fn check_kind(display: &Display, codec: TargetCodec, format: TargetFormat) -> Result<(), String> {
     let profile = match (codec, format) {
         (TargetCodec::H264, TargetFormat::Nv12) => Profile::H264_CONSTRAINED_BASELINE,
@@ -462,6 +498,7 @@ fn check_kind(display: &Display, codec: TargetCodec, format: TargetFormat) -> Re
 }
 
 #[cfg(test)]
+#[cfg(unix)]
 mod tests {
     use super::*;
     use crate::codec::encode::{EncoderSettings, InputFrame, Plane, Profile as Encoded};
@@ -566,13 +603,14 @@ mod tests {
     }
 
     /// Each picture's crop as decoded into targets over three memories in turn, each a new import,
-    /// each scribbled over once read, while the decoder may still reference its picture.
+    /// each scribbled over once read, while the decoder may still reference its picture; and how
+    /// many surfaces of its own the decoder made.
     fn into_targets(
         display: &Display,
         codec: TargetCodec,
         record: &[u8],
         samples: &[Vec<u8>],
-    ) -> Vec<Vec<u8>> {
+    ) -> (Vec<Vec<u8>>, Option<usize>) {
         let mut decoder = decoder(display, codec, record);
         let shape = TargetShape {
             format: TargetFormat::Nv12,
@@ -596,8 +634,9 @@ mod tests {
             drop(frame);
             laid.scribble();
         }
+        let made = decoder.surfaces_made();
         drop(decoder);
-        out
+        (out, made)
     }
 
     /// Where the check passes a codec, a stream of the driver's own encoder (with motion and
@@ -622,7 +661,7 @@ mod tests {
                 continue;
             };
             let reference = read_back(&display, codec, &record, &samples);
-            let targets = into_targets(&display, codec, &record, &samples);
+            let (targets, _) = into_targets(&display, codec, &record, &samples);
             assert_eq!(reference.len(), targets.len(), "{codec:?}: the pictures");
             for (n, (r, t)) in reference.iter().zip(&targets).enumerate() {
                 assert!(
@@ -635,6 +674,38 @@ mod tests {
                 targets.len()
             );
         }
+    }
+
+    /// A decoder whose every picture is decoded into a target over the caller's memory makes no
+    /// surface of its own (`super::super::surface`), where the check passes the codec.
+    #[test]
+    #[ignore = "needs a VA-API GPU: run on the VA-API host"]
+    fn a_decoder_whose_every_picture_goes_into_a_target_makes_no_surface() {
+        let display = display();
+        let checks = TargetChecks::check(&display);
+        let mut compared = 0;
+        for (codec, profile) in [
+            (TargetCodec::H264, Encoded::H264High),
+            (TargetCodec::Hevc, Encoded::HevcMain),
+        ] {
+            if let Err(why) = checks.passed(codec, TargetFormat::Nv12) {
+                eprintln!("{codec:?}: not run: the check answered {why}");
+                continue;
+            }
+            let Some((record, samples)) = encoded(&display, profile) else {
+                eprintln!("{codec:?}: not run: the driver encodes no {profile:?}");
+                continue;
+            };
+            let (pictures, made) = into_targets(&display, codec, &record, &samples);
+            assert!(!pictures.is_empty(), "{codec:?}: no picture");
+            assert_eq!(made, Some(0), "{codec:?}: surfaces of the decoder's own");
+            eprintln!(
+                "{codec:?}: {} pictures into targets, no surface of the decoder's own",
+                pictures.len()
+            );
+            compared += 1;
+        }
+        eprintln!("{compared} codecs run");
     }
 
     /// The check's streams decode to their samples on the driver's own surfaces, read back by the
@@ -761,5 +832,17 @@ mod tests {
         );
         assert!(read(&file, "another key").is_none());
         std::fs::remove_dir_all(&dir).expect("removed");
+    }
+
+    #[test]
+    fn a_codec_passes_where_any_of_its_formats_passed() {
+        let checks = TargetChecks::of_answers(vec![
+            (TargetCodec::H264, TargetFormat::Nv12, Err("tiled".into())),
+            (TargetCodec::Hevc, TargetFormat::Nv12, Err("tiled".into())),
+            (TargetCodec::Hevc, TargetFormat::P010, Ok(())),
+        ]);
+        assert!(!checks.passed_any(TargetCodec::H264));
+        assert!(checks.passed_any(TargetCodec::Hevc));
+        assert!(!TargetChecks::of_answers(Vec::new()).passed_any(TargetCodec::Hevc));
     }
 }

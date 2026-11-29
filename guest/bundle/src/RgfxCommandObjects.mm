@@ -27,13 +27,22 @@
  * stages, all resources). The order is the order the encoders were made in, which is the
  * queue's where its command buffers are committed in the order they were encoded.
  *
- * NOT MAPPED HERE (no RgfxEncoder op yet — follow-ups, no wire invented): the render SPI-only
- * ops that have no public selector (provoking-vertex, alpha-test ref, line width, point size,
- * viewport-transform, primitive-restart, depth/stencil "cleared", resolve textures,
- * tile-dispatch in-region, vertex-amplification mode); the compute indirect-command-encoding
- * ops (encodeStartIf/While/Else/DoWhile, compressed-texture flush) and
- * computeDispatchThreadsIndirect; the blit fill-texture, fill-buffer-pattern4 and
- * invalidate-compressed ops. The public members of features the device does not support
+ * The render SPI-only ops with no public selector (provoking-vertex, alpha-test ref, line width,
+ * point size, viewport-transform, primitive-restart, depth/stencil "cleared", resolve textures,
+ * tile-dispatch in-region, vertex-amplification mode), the compute encoder's GPU-side
+ * conditionals and loops (encodeStartIf/While/Else/DoWhile), its compressed-texture flush and
+ * computeDispatchThreadsIndirect, and the blit fill-texture, fill-buffer-pattern4 and
+ * invalidate-compressed ops each have an RgfxEncoder op, which the host decodes. These classes
+ * send three of them: line width, provoking vertex and primitive restart. They send none of the
+ * rest: the depth/stencil "cleared" hints do nothing, as Metal's base encoders do; tile
+ * dispatches over a region, vertex-amplification modes and GPU-side control flow are refused and
+ * logged (RgfxUnsupported.h); the blit fills and the invalidations raise an unrecognized
+ * selector, as Metal's x86 encoders do; and the others are absent, as from the x86 Macs'
+ * encoders (tests/protocol_members.txt). Of the ops, rt builds the alpha-test reference value, a
+ * line width of 1, an enabled primitive restart and viewport transform, no resolve texture, and a
+ * buffer fill of one byte value; the compressed-texture flush and the invalidations do nothing;
+ * the rest are Unbuilt (crates/reims-vgpu-vulkan's rt_platform render.rs, compute.rs and
+ * blit.rs). The public members of features the device does not support
  * (function tables, acceleration structures, mesh and object stages, counters, tensors,
  * depth bounds, colour attachment maps, depth store-action options) do nothing on the wire
  * and are logged (RgfxUnsupported.h).
@@ -75,6 +84,7 @@
 #include "RgfxRingWriter.hpp"
 #include "RgfxSerializer.hpp"
 #include "reims_graphics_wire.h"
+#include "RgfxLog.hpp"
 
 namespace {
 
@@ -136,9 +146,9 @@ bool rgfxPutBytes(RgfxUploadArena *uploads, RgfxUploadCursor &cursor, const void
 	}
 	uint64_t n = 0;
 	if (logEventOp(g_bytesDropped, &n)) {
-		NSLog(@"RGFX: %lu inline bytes have no upload chunk (no region room): their binding is "
-		      @"not made, and the command buffer fails",
-		      (unsigned long)length);
+		rgfxLogLine(@"RGFX: %lu inline bytes have no upload chunk (no region room): their binding is "
+		            @"not made, and the command buffer fails",
+		            (unsigned long)length);
 	}
 	return false;
 }
@@ -353,8 +363,8 @@ void rgfxNoteIcbFlush(const RgfxIcbFlush &flush)
 	                                                std::memory_order_relaxed))) {
 	}
 	if (logged.fetch_add(1, std::memory_order_relaxed) < 16 || longer) {
-		NSLog(@"RGFX: ICB_WRITE flush: %u messages, %llu bytes, %llu us", flush.messages,
-		      (unsigned long long)flush.bytes, (unsigned long long)(flush.nanoseconds / 1000));
+		rgfxLogLine(@"RGFX: ICB_WRITE flush: %u messages, %llu bytes, %llu us", flush.messages,
+		            (unsigned long long)flush.bytes, (unsigned long long)(flush.nanoseconds / 1000));
 	}
 }
 
@@ -479,9 +489,9 @@ bool rgfxTakesSamplePositions(id<MTLDevice> device, const RgfxRenderPassSamplePo
 		return true;
 	static std::atomic<bool> logged{false};
 	if (!logged.exchange(true))
-		NSLog(@"RGFX: a render pass of %u sample positions, a sample count the device does not "
-		      @"make: answered no encoder",
-		      p.count);
+		rgfxLogLine(@"RGFX: a render pass of %u sample positions, a sample count the device does not "
+		            @"make: answered no encoder",
+		            p.count);
 	return false;
 }
 
@@ -649,6 +659,12 @@ constexpr uint32_t kRgfxBarrierFences = 8;
 /// The quality of service of a queue no descriptor names (qosLevel).
 constexpr NSUInteger kRgfxDefaultQosLevel = 2;
 
+/// The GPU priority and the background GPU priority a new queue reads back (getGPUPriority,
+/// getBackgroundGPUPriority), as a new queue of the AMD 5300M's and the Intel 630's reads them
+/// (measured, macOS 26.7.1, docs/graphics-kext/dgpu-oracle.md Q50).
+constexpr NSUInteger kRgfxDefaultGpuPriority = 1;
+constexpr NSUInteger kRgfxDefaultBackgroundGpuPriority = 2;
+
 /// An encoder's place among its queue's barrier fences: the fences, the one it takes, and how
 /// many of them encoders before it took. All fences 0 where the queue has none (no route).
 struct RgfxBarrierSlot {
@@ -705,7 +721,26 @@ struct RgfxBarrierSlot {
 - (dispatch_group_t)rgfxCommittedGroup;
 /// Whether its command buffers profile from their start (setProfilingEnabled:, MTLCommandQueueSPI).
 - (BOOL)isProfilingEnabled;
+/// The residency sets it holds (addResidencySet:), once each, as they are now: nil where none,
+/// as on the x86 device, which makes none (RgfxMakesResidencySets).
+- (nullable NSArray *)rgfxResidencySets;
 @end
+
+#if RgfxMakesResidencySets
+// The counted set's NSInvalidArgumentException at a nil residency set, which Metal's queue and
+// buffer raise (addObject:'s "attempt to insert nil", removeObject:'s "attempt to remove nil"),
+// raised by a counted set of its own, so no lock of the queue's or the buffer's is held while the
+// app's handler of it runs.
+static void rgfxRaiseAtNilSet(BOOL adding)
+{
+	NSCountedSet *scratch = [NSCountedSet set];
+	id none = nil;
+	if (adding)
+		[scratch addObject:none];
+	else
+		[scratch removeObject:none];
+}
+#endif
 
 @implementation RgfxCommandQueue {
 	RgfxRingWriter *_submitRing;   // borrowed: the queue's submission ring
@@ -745,9 +780,10 @@ struct RgfxBarrierSlot {
 	// The blocks of its command buffers too large for its ring (RgfxUploads.h), made with the
 	// first such buffer, over the queue's region.
 	std::shared_ptr<RgfxBodyPool> _bodyPool;
-	// The barrier fences (QUEUE BARRIERS), made with the queue, and the encoders made.
+	// The barrier fences (QUEUE BARRIERS), made with the queue and never changed, and the encoders
+	// made, counted by any thread.
 	NSArray<RgfxFence *> *_barrierFences;
-	uint64_t _encodersMade;
+	std::atomic<uint64_t> _encodersMade;
 	uint64_t _traceId; // globalTraceObjectID
 	// rgfxMessageReserve's bytes. Command buffers commit on any thread; a lost update only
 	// sizes one message's first allocation.
@@ -794,8 +830,14 @@ struct RgfxBarrierSlot {
 	// completed (RgfxCmdBuffer's commit and rgfxDeliverCompletion:).
 	dispatch_group_t _committedGroup;
 	// The residency sets it is given, each as many times as it was added (RESIDENCY SETS, below),
-	// under @synchronized(self): made with the queue on the arm64 device, none on the x86 one.
+	// under `_stateLock`: made with the queue on the arm64 device, none on the x86 one.
 	NSCountedSet *_residencySets;
+	// The lock of `_bodyPool`, `_uploadPool` and `_residencySets`. The queue's own, never the
+	// object's: an app may hold @synchronized(queue) while it waits for work another thread does
+	// with the queue (AN APP'S LOCKS, tests/queue_tests.mm). A plain mutex, as nothing done under
+	// it takes it again: it is held over no block, handler, release or raise, and over no message
+	// but the counted set's.
+	std::mutex _stateLock;
 }
 
 + (instancetype)queueWithSubmitRing:(RgfxRingWriter *)submitRing
@@ -856,6 +898,10 @@ struct RgfxBarrierSlot {
 		// a queue no descriptor names, 2 (measured: the AMD 5300M's and the Intel 630's queues
 		// of newCommandQueue, macOS 26.7.1).
 		q->_qosLevel = kRgfxDefaultQosLevel;
+		// Its priorities as those Macs' new queues read them back (Q50). Their getters read no
+		// offset back, so what a new queue's offsets are is not measured: they start at 0.
+		q->_gpuPriority = kRgfxDefaultGpuPriority;
+		q->_backgroundGpuPriority = kRgfxDefaultBackgroundGpuPriority;
 		q->_backgroundTrackingPID = getpid();
 		q->_executionEnabled = YES;
 		q->_committedGroup = dispatch_group_create();
@@ -1011,39 +1057,39 @@ struct RgfxBarrierSlot {
 // The queue's pool of message blocks, made over its region on first use.
 - (std::shared_ptr<RgfxBodyPool>)rgfxBodyPool
 {
-	@synchronized(self) {
-		if (_bodyPool == nullptr && self.region != nullptr) {
-			_bodyPool = std::make_shared<RgfxBodyPool>(self.region);
-		}
-		return _bodyPool;
-	}
+	RgfxRegion *region = self.region;
+	std::lock_guard<std::mutex> hold(_stateLock);
+	if (_bodyPool == nullptr && region != nullptr)
+		_bodyPool = std::make_shared<RgfxBodyPool>(region);
+	return _bodyPool;
 }
 
 // The queue's upload pool, made over its region on first use.
 - (std::shared_ptr<RgfxUploadPool>)rgfxUploadPool
 {
-	@synchronized(self) {
-		if (_uploadPool == nullptr) {
-			_uploadPool = std::make_shared<RgfxUploadPool>(self.region, [self serializer],
-			                                               self.device, self.slabs);
-		}
-		return _uploadPool;
-	}
+	RgfxRegion *region = self.region;
+	RgfxSerializer *serializer = [self serializer];
+	id<MTLDevice> device = self.device;
+	RgfxSlabs *slabs = self.slabs;
+	const bool managed = self.uploadsManaged;
+	std::lock_guard<std::mutex> hold(_stateLock);
+	if (_uploadPool == nullptr)
+		_uploadPool = std::make_shared<RgfxUploadPool>(region, serializer, device, slabs, managed);
+	return _uploadPool;
 }
 
+// No lock: the fences never change after the queue is made, and the count is atomic.
 - (RgfxBarrierSlot)rgfxTakeBarrierSlot
 {
 	RgfxBarrierSlot b;
-	@synchronized(self) {
-		if (_barrierFences.count != kRgfxBarrierFences)
-			return b;
-		for (uint32_t i = 0; i < kRgfxBarrierFences; i++)
-			b.fences[i] = [_barrierFences[i] rgfxObjId];
-		const uint64_t n = _encodersMade++;
-		b.slot = static_cast<uint32_t>(n % kRgfxBarrierFences);
-		b.earlier = static_cast<uint32_t>(n < kRgfxBarrierFences ? n : kRgfxBarrierFences);
-		b.waitOwn = n >= kRgfxBarrierFences;
-	}
+	if (_barrierFences.count != kRgfxBarrierFences)
+		return b;
+	for (uint32_t i = 0; i < kRgfxBarrierFences; i++)
+		b.fences[i] = [_barrierFences[i] rgfxObjId];
+	const uint64_t n = _encodersMade.fetch_add(1);
+	b.slot = static_cast<uint32_t>(n % kRgfxBarrierFences);
+	b.earlier = static_cast<uint32_t>(n < kRgfxBarrierFences ? n : kRgfxBarrierFences);
+	b.waitOwn = n >= kRgfxBarrierFences;
 	return b;
 }
 
@@ -1199,7 +1245,8 @@ struct RgfxBarrierSlot {
 // The arm64 device's queue holds the sets it is given, each as many times as it was added, and
 // lets one go once it is removed as many times, as Metal's queue counts them in an NSCountedSet
 // (measured: the M3 Max, macOS 27.0.1, tools/oracle/oracle_residency's queue, retain and hold
-// cases): the device keeps every allocation resident, so holding them is all a queue does. The
+// cases): the device keeps every allocation resident, so holding them is all a queue does, but
+// that each buffer committed to it names the IOSurfaces they hold (rgfxNoteResidentSurfaces). The
 // M3's queue lets a set go a moment after its last removal, on a thread of its own (held right
 // after it, gone 100 ms later, with no buffer made); this one lets it go at that removal, as no
 // correct use can depend on what a moment decides. A nil set
@@ -1210,9 +1257,12 @@ struct RgfxBarrierSlot {
 - (void)addResidencySet:(id<MTLResidencySet>)residencySet
 {
 #if RgfxMakesResidencySets
-	@synchronized(self) {
-		[_residencySets addObject:residencySet];
+	if (residencySet == nil) {
+		rgfxRaiseAtNilSet(YES);
+		return;
 	}
+	std::lock_guard<std::mutex> hold(_stateLock);
+	[_residencySets addObject:residencySet];
 #else
 	if (residencySet != nil)
 		RGFX_UNSUPPORTED("residency sets");
@@ -1222,10 +1272,14 @@ struct RgfxBarrierSlot {
                    count:(NSUInteger)count
 {
 #if RgfxMakesResidencySets
-	@synchronized(self) {
-		for (NSUInteger i = 0; i < count; i++)
+	NSUInteger i = 0;
+	{
+		std::lock_guard<std::mutex> hold(_stateLock);
+		for (; i < count && residencySets[i] != nil; i++)
 			[_residencySets addObject:residencySets[i]];
 	}
+	if (i < count)
+		rgfxRaiseAtNilSet(YES); // the sets before the nil one are added, as before it
 #else
 	if (count != 0)
 		RGFX_UNSUPPORTED("residency sets");
@@ -1234,7 +1288,14 @@ struct RgfxBarrierSlot {
 - (void)removeResidencySet:(id<MTLResidencySet>)residencySet
 {
 #if RgfxMakesResidencySets
-	@synchronized(self) {
+	if (residencySet == nil) {
+		rgfxRaiseAtNilSet(NO);
+		return;
+	}
+	// Kept past the lock: a set the queue held last goes after it.
+	NS_VALID_UNTIL_END_OF_SCOPE id<MTLResidencySet> kept = residencySet;
+	{
+		std::lock_guard<std::mutex> hold(_stateLock);
 		[_residencySets removeObject:residencySet];
 	}
 #else
@@ -1246,13 +1307,29 @@ struct RgfxBarrierSlot {
                       count:(NSUInteger)count
 {
 #if RgfxMakesResidencySets
-	@synchronized(self) {
-		for (NSUInteger i = 0; i < count; i++)
+	// Kept past the lock: the sets the queue held last go after it.
+	std::vector<id> kept(residencySets, residencySets + count);
+	NSUInteger i = 0;
+	{
+		std::lock_guard<std::mutex> hold(_stateLock);
+		for (; i < count && residencySets[i] != nil; i++)
 			[_residencySets removeObject:residencySets[i]];
 	}
+	if (i < count)
+		rgfxRaiseAtNilSet(NO); // the sets before the nil one are removed, as before it
 #else
 	if (count != 0)
 		RGFX_UNSUPPORTED("residency sets");
+#endif
+}
+
+- (NSArray *)rgfxResidencySets
+{
+#if RgfxMakesResidencySets
+	std::lock_guard<std::mutex> hold(_stateLock);
+	return _residencySets.count != 0 ? _residencySets.allObjects : nil;
+#else
+	return nil;
 #endif
 }
 
@@ -1329,7 +1406,10 @@ struct RgfxBarrierSlot {
 }
 
 // RenderBox reads the priority back as it sets up its queue (`Q16@0:8`), and the background
-// priority with it; the rest of the family is the runtime's too (MTLCommandQueueSPI).
+// priority with it; the rest of the family is the runtime's too (MTLCommandQueueSPI). A new queue
+// reads 1 and 2 (kRgfxDefaultGpuPriority), and a GPU priority set reads back, with no offset, as
+// on the AMD 5300M and the Intel 630 (measured, macOS 26.7.1, dgpu-oracle.md Q50). A background
+// priority set reads back here too; Q50 set only 2, a new queue's own.
 - (NSUInteger)getGPUPriority
 {
 	return _gpuPriority;
@@ -1759,9 +1839,15 @@ enum RgfxStage : unsigned {
 	std::atomic<MTLCommandBufferStatus> _status;
 	NSString *_cbLabel;
 	NSMutableDictionary *_userDictionary; // userDictionary, made when first asked
-	// The residency sets it uses, each as many times as it was used, under @synchronized(self):
-	// made at the first use, let go once it completes (useResidencySet:).
+	// The residency sets it uses, each as many times as it was used, under `_stateLock`: made at
+	// the first use, let go once it completes (useResidencySet:).
 	NSCountedSet *_residencySets;
+	// The lock of `_residencySets` and `_userDictionary`. The buffer's own, never the object's: an
+	// app may hold @synchronized(buffer) across its commit and waitUntilCompleted while the
+	// completion thread delivers the buffer's completion (AN APP'S LOCKS, tests/queue_tests.mm). A
+	// plain mutex, as nothing done under it takes it again: it is held over no block, handler or
+	// release, and no message but to the counted set and the dictionary's class.
+	std::mutex _stateLock;
 	// What the client asked of the buffer's content protection (setProtectionOptions:).
 	uint64_t _protectionOptions;
 	// The error options its descriptor asked for (commandBufferWithDescriptor:).
@@ -1792,6 +1878,12 @@ enum RgfxStage : unsigned {
 	std::atomic<bool> _left;
 	// Its queue's group finish waits on (rgfxCommittedGroup), entered and left with `_done`.
 	dispatch_group_t _queueCommitted;
+	// Its serial among the process's command buffers in flight
+	// (RgfxSerializer::commandBufferCommitted), taken at its commit with a reader, 0 for none;
+	// `_flightLeft` says it was given back, at its completion or, where none came, at dealloc
+	// (rgfxLeaveFlight).
+	uint64_t _flightSerial;
+	std::atomic<bool> _flightLeft;
 	// Entered at commit with a reader, as `_done` is: `_submitted` is left once the buffer is
 	// submitted, `_scheduled` once its scheduled handlers have run, which is what
 	// commitAndWaitUntilSubmitted and waitUntilScheduled wait on. The buffer is submitted at its
@@ -1963,6 +2055,7 @@ enum RgfxStage : unsigned {
 	// what it kept go with it, out of flight.
 	_kept.land();
 	[self rgfxGiveSlotBack];
+	[self rgfxLeaveFlight];
 	// And the block its message lay in, as its completion would have: a buffer posted with a
 	// completion to come is kept until it comes (the reader holds it), so the host has read the
 	// message from any block given back here, or will never read it.
@@ -1971,6 +2064,15 @@ enum RgfxStage : unsigned {
 		_bodyPool = nullptr;
 	}
 	delete _encoder;
+}
+
+// Out of the process's command buffers in flight, once: the destroys' give-backs that waited
+// for it and no buffer still in flight go back (RgfxRetireGate).
+- (void)rgfxLeaveFlight
+{
+	RgfxSerializer *serializer = [self serializer];
+	if (_flightSerial != 0 && serializer != nullptr && !_flightLeft.exchange(true))
+		serializer->commandBufferDone(_flightSerial);
 }
 
 - (void)rgfxHoldSlot:(dispatch_semaphore_t)slots
@@ -2082,6 +2184,25 @@ enum RgfxStage : unsigned {
 	_encoder->endEncoder();
 }
 
+- (void)rgfxEncodeVideoSession:(uint64_t)session
+                         codec:(uint32_t)codec
+                        encode:(RgfxVideoOpEncode)body
+                      settings:(const RgfxVideoEncodeSettings *)settings
+                          luma:(id<MTLTexture>)luma
+                        chroma:(id<MTLTexture>)chroma
+                        output:(id<MTLBuffer>)output
+{
+	_encoder->beginVideoPass(session);
+	body.source_luma_texture_obj_id = rgfxReads(_encoder, luma);
+	body.source_chroma_texture_obj_id = rgfxReads(_encoder, chroma);
+	body.bitstream_buffer_obj_id = rgfxWrites(_encoder, output);
+	body.result_buffer_obj_id = body.bitstream_buffer_obj_id;
+	_encoder->videoEncode(codec == RGFX_VIDEO_CODEC_HEVC ? RGFX_OP_VIDEO_ENCODE_H265
+	                                                     : RGFX_OP_VIDEO_ENCODE_H264,
+	                      body, settings);
+	_encoder->endEncoder();
+}
+
 - (nullable id<MTLBlitCommandEncoder>)blitCommandEncoder
 {
 	_encoder->beginBlitPass();
@@ -2168,6 +2289,12 @@ enum RgfxStage : unsigned {
 
 - (void)commit
 {
+	// A no-copy buffer's escape note that an act on this thread found gone (RgfxEscapes, a
+	// relaxed load) goes before this buffer: the fence pairs with the release store that cleared
+	// the buffer's flag after the note was posted on the control ring or held in the serialiser,
+	// so whichever thread posts this buffer (rgfxPost, after _readyToPost's release) posts the
+	// held first (RgfxSerializer::postHeldCreates, publishVia).
+	std::atomic_thread_fence(std::memory_order_acquire);
 	// Its commit's time, where its stream carries the guest's times: on entry.
 	if (_encoder->stampsGuestTimes())
 		_encoder->noteCommitted(rgfxGuestClockNs());
@@ -2185,6 +2312,11 @@ enum RgfxStage : unsigned {
 	[_queue rgfxEnqueue:self];
 	_kernelStart.store(rgfxHostTime());
 	[self rgfxNoteStage:kRgfxStageCommit];
+#if RgfxMakesResidencySets
+	// The IOSurfaces its residency sets and its queue's hold are among those it uses, with the
+	// sets' members as their last commits left them.
+	[self rgfxNoteResidentSurfaces];
+#endif
 	// The IOSurface copies the CPU changed since they last synced take the surfaces'
 	// pages before the GPU reads them; the copies this buffer writes go back at its
 	// completion.
@@ -2201,6 +2333,18 @@ enum RgfxStage : unsigned {
 	_writesInPlace = writesRegion != nullptr && rgfxIOSurfaceWritesInPlace(_surfaceWrites);
 	// So do the copies of app memory it uses, which take the bytes the CPU wrote since.
 	_shadowWrites = rgfxShadowsSyncIn(_encoder->takeShadowUses());
+	// Its encoders' inline bytes reach the GPU's copy of their chunks before it runs, where the
+	// chunks are Managed: named in its own stream, where its queue's device carries that out, else
+	// in range messages on the control ring ahead of it (RgfxUploads.h).
+	if (_uploads != nullptr) {
+		if ([_queue uploadsWritten]) {
+			std::vector<RgfxUploadWritten> written;
+			_uploads->tellWritten(&written);
+			_encoder->prependUploadsWritten(written.data(), written.size());
+		} else {
+			_uploads->tellWritten();
+		}
+	}
 	// With no handler to run and nothing to write back, its records run on the thread that takes
 	// them off the ring, where nothing of the queue's waits on the completion queue: no handler
 	// can be added after the commit, so the lists are final here.
@@ -2235,6 +2379,10 @@ enum RgfxStage : unsigned {
 	RgfxCommandQueue *queue = _queue;
 	_reader = queue.replyReader;
 	if (_reader != nullptr) {
+		// In flight from here to its completion: a destroy asked for from now waits for it
+		// before what its object lay over goes back (RgfxRetireGate).
+		if (RgfxSerializer *serializer = [self serializer])
+			_flightSerial = serializer->commandBufferCommitted();
 		_readerHold = [queue sharedReplyReader];
 		_done = dispatch_group_create();
 		dispatch_group_enter(_done);
@@ -2440,13 +2588,13 @@ enum RgfxStage : unsigned {
 		// thread.
 		static char site, heldSite;
 		if (!heldPosted && rgfxLogFirst(&heldSite))
-			NSLog(@"RGFX: command buffer 0x%llx: an object made before it never reached the "
-			      @"device: it fails with MTLCommandBufferErrorInternal",
-			      (unsigned long long)[self rgfxObjId]);
+			rgfxLogLine(@"RGFX: command buffer 0x%llx: an object made before it never reached the "
+			            @"device: it fails with MTLCommandBufferErrorInternal",
+			            (unsigned long long)[self rgfxObjId]);
 		else if (heldPosted && rgfxLogFirst(&site))
-			NSLog(@"RGFX: command buffer 0x%llx: no region block for its %llu bytes: it fails "
-			      @"with MTLCommandBufferErrorOutOfMemory",
-			      (unsigned long long)[self rgfxObjId], (unsigned long long)messageBytes);
+			rgfxLogLine(@"RGFX: command buffer 0x%llx: no region block for its %llu bytes: it fails "
+			            @"with MTLCommandBufferErrorOutOfMemory",
+			            (unsigned long long)[self rgfxObjId], (unsigned long long)messageBytes);
 		RgfxCbComplete failed = {};
 		failed.header.type = RGFX_EVT_CB_COMPLETE;
 		failed.cb_obj_id = [self rgfxObjId];
@@ -2711,6 +2859,9 @@ static NSError *rgfxInvalidInputError()
 		_kept.land();
 	[self rgfxGiveSlotBack];
 	[self rgfxNoteGPUTimes:msg];
+	// The host is done with it, a failure included: what destroys asked for while it was in
+	// flight lay over may go to new objects.
+	[self rgfxLeaveFlight];
 }
 
 // On the queue's write-back queue, behind the buffers taken before it there: writes back the
@@ -2744,9 +2895,7 @@ static NSError *rgfxInvalidInputError()
 {
 	rgfxIOSurfaceWriteBack(_surfaceWrites);
 	_surfaceWrites.clear();
-	for (const std::shared_ptr<RgfxMemoryShadow> &shadow : _shadowWrites)
-		shadow->writeBack();
-	_shadowWrites.clear();
+	rgfxShadowsWriteBack(_shadowWrites);
 	_kept.land();
 }
 
@@ -2778,9 +2927,7 @@ static NSError *rgfxInvalidInputError()
 		_namedGone = true;
 	}
 	// So does the app memory it may have written under no-copy buffers.
-	for (const std::shared_ptr<RgfxMemoryShadow> &shadow : _shadowWrites)
-		shadow->writeBack();
-	_shadowWrites.clear();
+	rgfxShadowsWriteBack(_shadowWrites);
 	// The resources it kept are out of flight before it is seen complete, where its take did
 	// not do it.
 	_kept.land();
@@ -2796,8 +2943,8 @@ static NSError *rgfxInvalidInputError()
 		// It ran without some of its bindings, so it fails as Metal's does when memory runs out.
 		static char site;
 		if (rgfxLogFirst(&site))
-			NSLog(@"RGFX: a command buffer's inline bytes (set*Bytes:) found no room in the "
-			      @"device's memory; it fails as out of memory");
+			rgfxLogLine(@"RGFX: a command buffer's inline bytes (set*Bytes:) found no room in the "
+			            @"device's memory; it fails as out of memory");
 		_cbError = rgfxCommandBufferError(MTLCommandBufferErrorOutOfMemory);
 		_status.store(MTLCommandBufferStatusError);
 	} else if (msg->status == RGFX_CB_OK) {
@@ -3029,9 +3176,9 @@ static NSError *rgfxInvalidInputError()
 		return rgfxNamed(_encoder, event);
 	uint64_t n = 0;
 	if (logEventOp(g_foreignEvents, &n)) {
-		NSLog(@"RGFX: command buffer 0x%llx: %s an event %@ that no device of ours made, value "
-		      @"%llu: not carried",
-		      (unsigned long long)[self rgfxObjId], op, event, (unsigned long long)value);
+		rgfxLogLine(@"RGFX: command buffer 0x%llx: %s an event %@ that no device of ours made, value "
+		            @"%llu: not carried",
+		            (unsigned long long)[self rgfxObjId], op, event, (unsigned long long)value);
 	}
 	return 0;
 }
@@ -3194,9 +3341,9 @@ static NSError *rgfxInvalidInputError()
 	_protectionOptions = options;
 	static std::atomic<bool> logged{false};
 	if (options != 0 && !logged.exchange(true)) {
-		NSLog(@"RGFX: a command buffer asks for protection options 0x%llx; the device protects "
-		      @"no content",
-		      static_cast<unsigned long long>(options));
+		rgfxLogLine(@"RGFX: a command buffer asks for protection options 0x%llx; the device protects "
+		            @"no content",
+		            static_cast<unsigned long long>(options));
 	}
 }
 
@@ -3237,17 +3384,21 @@ static NSError *rgfxInvalidInputError()
 // from the use until it completes, as Metal's buffer counts them in an NSCountedSet and lets
 // them go at its completion (measured: the M3 Max, macOS 27.0.1, tools/oracle/oracle_residency's
 // cb, retain and hold cases): the device keeps every allocation resident, so holding them is all
-// a buffer does. A nil set raises the counted set's NSInvalidArgumentException, as Metal's
+// a buffer does, but that it names at its commit the IOSurfaces they hold
+// (rgfxNoteResidentSurfaces). A nil set raises the counted set's NSInvalidArgumentException, as Metal's
 // buffer does, and a use after the commit is taken. The x86 device makes no set
 // (RgfxMakesResidencySets), and its buffer logs one it is given.
 - (void)useResidencySet:(id<MTLResidencySet>)residencySet
 {
 #if RgfxMakesResidencySets
-	@synchronized(self) {
-		if (_residencySets == nil)
-			_residencySets = [NSCountedSet set];
-		[_residencySets addObject:residencySet];
+	if (residencySet == nil) {
+		rgfxRaiseAtNilSet(YES);
+		return;
 	}
+	std::lock_guard<std::mutex> hold(_stateLock);
+	if (_residencySets == nil)
+		_residencySets = [NSCountedSet set];
+	[_residencySets addObject:residencySet];
 #else
 	if (residencySet != nil)
 		RGFX_UNSUPPORTED("residency sets");
@@ -3257,23 +3408,55 @@ static NSError *rgfxInvalidInputError()
                    count:(NSUInteger)count
 {
 #if RgfxMakesResidencySets
-	@synchronized(self) {
+	NSUInteger i = 0;
+	{
+		std::lock_guard<std::mutex> hold(_stateLock);
 		if (_residencySets == nil)
 			_residencySets = [NSCountedSet set];
-		for (NSUInteger i = 0; i < count; i++)
+		for (; i < count && residencySets[i] != nil; i++)
 			[_residencySets addObject:residencySets[i]];
 	}
+	if (i < count)
+		rgfxRaiseAtNilSet(YES); // the sets before the nil one are used, as before it
 #else
 	if (count != 0)
 		RGFX_UNSUPPORTED("residency sets");
 #endif
 }
 
+#if RgfxMakesResidencySets
+// At its commit: names each texture over an IOSurface, or view of one, committed to a residency
+// set it uses or its queue holds (RgfxResidencySet's rgfxSurfaces), as a resource it uses
+// (rgfxIOSurfaceNoteUse): a cached surface is named to the host, and a copy synced, where the GPU
+// may read it through the set with nothing it encodes naming it. As read only: a set says nothing
+// of how the GPU uses its members.
+- (void)rgfxNoteResidentSurfaces
+{
+	auto note = [enc = _encoder](NSArray *sets) {
+		for (id set in sets) {
+			if ([set isKindOfClass:[RgfxResidencySet class]]) {
+				for (id surface in [(RgfxResidencySet *)set rgfxSurfaces])
+					rgfxIOSurfaceNoteUse(enc, surface);
+			}
+		}
+	};
+	note([_queue rgfxResidencySets]);
+	NSArray *own = nil;
+	{
+		std::lock_guard<std::mutex> hold(_stateLock);
+		if (_residencySets.count != 0)
+			own = _residencySets.allObjects;
+	}
+	note(own);
+}
+#endif
+
 // At its completion: the residency sets it used go, after the lock.
 - (void)rgfxLetResidencySetsGo
 {
 	NS_VALID_UNTIL_END_OF_SCOPE NSCountedSet *used = nil;
-	@synchronized(self) {
+	{
+		std::lock_guard<std::mutex> hold(_stateLock);
 		used = _residencySets;
 		_residencySets = nil;
 	}
@@ -3285,11 +3468,10 @@ static NSError *rgfxInvalidInputError()
 // A mutable dictionary of the caller's, the same one each time.
 - (NSMutableDictionary *)userDictionary
 {
-	@synchronized(self) {
-		if (_userDictionary == nil)
-			_userDictionary = [NSMutableDictionary dictionary];
-		return _userDictionary;
-	}
+	std::lock_guard<std::mutex> hold(_stateLock);
+	if (_userDictionary == nil)
+		_userDictionary = [NSMutableDictionary dictionary];
+	return _userDictionary;
 }
 
 // Metal signals the event for every agent mask tried (0, 1, 2, all ones): as
@@ -3314,7 +3496,7 @@ static NSError *rgfxInvalidInputError()
 - (void)encodeSignalEventScheduled:(id<MTLEvent>)event value:(uint64_t)value
 {
 	if ([(id)event isKindOfClass:[RgfxEvent class]]) {
-		NSLog(@"MTLEvent passed to API expecting MTLSharedEvent");
+		rgfxLogDeathLine(@"MTLEvent passed to API expecting MTLSharedEvent");
 		abort();
 	}
 	if (event == nil && _retained)
@@ -5343,7 +5525,10 @@ RGFX_LOG_UNRECOGNIZED
 	_enc->renderSetProvokingVertexMode(mode);
 }
 
-// A tile dispatch over part of the tiles: none on the wire (nor any tile pipeline to run).
+// A tile dispatch over part of the tiles. The wire has its op
+// (DISPATCH_THREADS_PER_TILE_IN_REGION), but the bundle makes no tile pipeline to run one (a tile
+// pipeline create is refused: the wire has none), and the host's runtime has no tile dispatch, so
+// the bundle refuses it and sends nothing.
 - (void)dispatchThreadsPerTile:(MTLSize)threadsPerTile inRegion:(MTLRegion)region
 {
 	(void)threadsPerTile;
@@ -5848,8 +6033,10 @@ RGFX_LOG_UNRECOGNIZED
 #endif
 }
 
-// A loop the GPU runs while a value in `buffer` compares true: none on the wire, so it is
-// refused, and the encoder's work after it runs once.
+// A loop the GPU runs while a value in `buffer` compares true. The wire has its op
+// (ENCODE_START_WHILE), but the host's runtime has no command predication (the Vulkan platform
+// encodes none of the ENCODE_START_* ops), so the bundle refuses it and sends nothing, and the
+// encoder's work after it runs once.
 - (void)encodeStartWhile:(id<MTLBuffer>)buffer
                   offset:(NSUInteger)offset
               comparison:(MTLCompareFunction)comparison
@@ -5859,7 +6046,7 @@ RGFX_LOG_UNRECOGNIZED
 	(void)offset;
 	(void)comparison;
 	(void)referenceValue;
-	RGFX_UNSUPPORTED("GPU-side loops (none on the wire)");
+	RGFX_UNSUPPORTED("GPU-side loops (the host's runtime has no command predication)");
 }
 
 // Metal answers YES closing a loop encodeStartWhile: opened, and NO with none open; no loop is
@@ -5874,8 +6061,10 @@ RGFX_LOG_UNRECOGNIZED
 // both answer (measured with respondsToSelector:, macOS 26.7.1, tools/oracle/oracle_spi_members.m).
 
 // A conditional the GPU evaluates on a value in `buffer`, and a loop that runs again while one
-// compares true: none on the wire, so they are refused, as encodeStartWhile: is; the work of both
-// branches runs, and a loop's once.
+// compares true: the bundle refuses them and sends nothing, as for encodeStartWhile:, since the
+// host's runtime has no command predication. The wire has ENCODE_START_IF, ENCODE_START_ELSE and
+// ENCODE_START_DO_WHILE, and no op for a conditional's or a loop's end. The work of both branches
+// runs, and a loop's once.
 - (void)encodeStartIf:(id<MTLBuffer>)buffer
                 offset:(NSUInteger)offset
             comparison:(MTLCompareFunction)comparison
@@ -5885,15 +6074,15 @@ RGFX_LOG_UNRECOGNIZED
 	(void)offset;
 	(void)comparison;
 	(void)referenceValue;
-	RGFX_UNSUPPORTED("GPU-side conditionals (none on the wire)");
+	RGFX_UNSUPPORTED("GPU-side conditionals (the host's runtime has no command predication)");
 }
 - (void)encodeStartElse
 {
-	RGFX_UNSUPPORTED("GPU-side conditionals (none on the wire)");
+	RGFX_UNSUPPORTED("GPU-side conditionals (the host's runtime has no command predication)");
 }
 - (void)encodeStartDoWhile
 {
-	RGFX_UNSUPPORTED("GPU-side loops (none on the wire)");
+	RGFX_UNSUPPORTED("GPU-side loops (the host's runtime has no command predication)");
 }
 - (BOOL)encodeEndDoWhile:(id<MTLBuffer>)buffer
                   offset:(NSUInteger)offset
@@ -5904,7 +6093,7 @@ RGFX_LOG_UNRECOGNIZED
 	(void)offset;
 	(void)comparison;
 	(void)referenceValue;
-	RGFX_UNSUPPORTED("GPU-side loops (none on the wire)");
+	RGFX_UNSUPPORTED("GPU-side loops (the host's runtime has no command predication)");
 	return NO;
 }
 // NO, as for encodeEndWhile: no conditional is ever open here.

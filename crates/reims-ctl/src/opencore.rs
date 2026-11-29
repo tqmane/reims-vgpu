@@ -2,8 +2,9 @@
 //!
 //! reims-util makes a VM's image when the VM is made (reims_util.rs). A VM on reims-vgpu's own
 //! GPU device needs the guest's kexts this reims-ctl carries ([`crate::prebuilt`]), which an
-//! image of the user's own, or one an older reims-ctl made, may lack or hold other builds of
-//! ([`missing_guest_kexts`]). [`renew`] replaces a VM's image with one the
+//! image of the user's own may lack ([`missing_guest_kexts`]), and one an older reims-ctl made
+//! holds other builds of, until the VM's next start makes it again
+//! ([`holds_other_guest_kexts`]). [`renew`] replaces a VM's image with one the
 //! installed reims-util makes for the VM's graphics, presenting the same Mac, so macOS sees no
 //! new machine. reims-ctl keeps no copy of that identity: it is read from the old image's
 //! config.plist.
@@ -16,8 +17,11 @@ use crate::prebuilt::Kext;
 use crate::vm::{Graphics, ImageFormat, Vm};
 use crate::{paths, prebuilt, reims_util, runtime};
 use anyhow::{Context, Result, bail, ensure};
+use std::collections::BTreeMap;
 use std::fs::File;
-use std::path::Path;
+use std::path::{Path, PathBuf};
+use std::sync::{Mutex, PoisonError};
+use std::time::{Duration, SystemTime};
 
 /// Lilu, the old graphics loader and its two shims, which the guest's set loaded through before
 /// Graft: an image reims-ctl makes lists none of them (migrate.rs, Migration 4).
@@ -138,7 +142,7 @@ pub fn shows_picker(vm: &Vm) -> Option<bool> {
 }
 
 /// How an image holds the guest's kexts for reims-vgpu's own device.
-#[derive(Debug, PartialEq)]
+#[derive(Clone, Debug, PartialEq)]
 enum GuestKexts {
     /// Each, in the set's order, with the executable reims-ctl carries.
     Held,
@@ -148,12 +152,12 @@ enum GuestKexts {
     Other(Vec<&'static str>),
 }
 
-/// How an image whose OpenCore loads `loaded`, in its order, holds `set`; `executable` reads a
-/// kext's executable from it, which is compared where the kext has one.
+/// How an image whose OpenCore loads `loaded`, in its order, holds `set`; `same` tells whether
+/// it holds a kext's executable as reims-ctl carries it, which is asked where the kext has one.
 fn guest_kexts(
     set: &'static [Kext],
     loaded: &[&str],
-    executable: &mut dyn FnMut(&Kext) -> Option<Vec<u8>>,
+    same: &mut dyn FnMut(&Kext) -> bool,
 ) -> GuestKexts {
     let at = |k: &Kext| loaded.iter().position(|b| b.eq_ignore_ascii_case(k.bundle));
     let lacks: Vec<_> = set
@@ -171,8 +175,7 @@ fn guest_kexts(
             let i = at(k);
             let in_order = last < i;
             last = i;
-            let other_build =
-                k.executable.is_some() && executable(k).as_deref() != k.executable_bytes();
+            let other_build = k.executable.is_some() && !same(k);
             !in_order || other_build
         })
         .map(|k| k.bundle)
@@ -185,52 +188,157 @@ fn guest_kexts(
 }
 
 /// How a VM's OpenCore image holds the guest's kexts this reims-ctl carries; None where the
-/// image cannot be read, an error where reims-ctl carries no set.
+/// image cannot be read, an error where reims-ctl carries no set. What a read of the image finds
+/// is kept while its file stays as it was ([`KEPT`]): the interface's VM pane asks at each draw,
+/// a few times a second, and a read reads the image's config.plist and the kexts' executables,
+/// megabytes.
 fn image_guest_kexts(vm: &Vm) -> Option<Result<GuestKexts>> {
     let q = vm.config.q35.as_ref()?;
     let image = vm.path(&q.opencore);
-    let config = Config::read(&image, q.opencore_format).ok()?;
-    let set = match prebuilt::set() {
+    let format = q.opencore_format;
+    let now = SystemTime::now();
+    let stamp = Stamp::of(&image);
+    {
+        let mut kept = KEPT.lock().unwrap_or_else(PoisonError::into_inner);
+        if let Some(k) = kept.get(&image)
+            && Some(k.stamp) == stamp
+            && k.format == format
+        {
+            return Some(Ok(k.kexts.clone()));
+        }
+        kept.remove(&image);
+    }
+    let read = guest_kexts_in(&image, format, prebuilt::set);
+    if let (Some(Ok(kexts)), Some(stamp)) = (&read, stamp)
+        && stamp.settled(now)
+    {
+        let kexts = kexts.clone();
+        let mut kept = KEPT.lock().unwrap_or_else(PoisonError::into_inner);
+        kept.insert(
+            image,
+            Kept {
+                format,
+                stamp,
+                kexts,
+            },
+        );
+    }
+    read
+}
+
+/// What a read of an image found of the guest's kexts, and its file as the read found it.
+struct Kept {
+    format: ImageFormat,
+    stamp: Stamp,
+    kexts: GuestKexts,
+}
+
+/// What reads of images found, by the image's path ([`image_guest_kexts`]). A read's answer is
+/// kept only where its file was last written more than [`SETTLED`] before the read began, and
+/// given again only while the file has the stamp it had then ([`Stamp`]): a write after the read
+/// gives the file a later time of last write. Any other stamp drops the answer. A new image
+/// reims-ctl makes ([`renew`]) drops its path's answer whatever its stamp.
+static KEPT: Mutex<BTreeMap<PathBuf, Kept>> = Mutex::new(BTreeMap::new());
+
+/// How long before a read of an image its file must have been last written for the read's answer
+/// to be kept ([`KEPT`]). FAT keeps a file's time of last write to two seconds, coarser than the
+/// other file systems a host may keep a VM on, and a kernel may take that time from a clock some
+/// milliseconds behind: a second more covers it, so a write after the read cannot leave the file
+/// the time it had.
+const SETTLED: Duration = Duration::from_secs(3);
+
+/// An image's file as a read of it found it: its length, when it was last written, and on macOS
+/// and Linux when its inode last changed ([`crate::os::changed`]), which a program that sets the
+/// file's time of last write back, as `cp -p` and `rsync -t` do, moves to the present.
+#[derive(Clone, Copy, PartialEq)]
+struct Stamp {
+    len: u64,
+    modified: SystemTime,
+    changed: Option<SystemTime>,
+}
+
+impl Stamp {
+    fn of(path: &Path) -> Option<Stamp> {
+        let m = std::fs::metadata(path).ok()?;
+        Some(Stamp {
+            len: m.len(),
+            modified: m.modified().ok()?,
+            changed: crate::os::changed(&m),
+        })
+    }
+
+    /// Whether the file was last written more than [`SETTLED`] before `now`.
+    fn settled(&self, now: SystemTime) -> bool {
+        let since = now.duration_since(self.modified);
+        since.is_ok_and(|d| d > SETTLED)
+    }
+}
+
+/// How the image at `image` holds the guest's kexts `set` gives; None where the image cannot be
+/// read, an error where `set` gives one. Each executable is compared whole, however large
+/// ([`Fat32::holds`]).
+fn guest_kexts_in(
+    image: &Path,
+    format: ImageFormat,
+    set: impl FnOnce() -> Result<&'static [Kext]>,
+) -> Option<Result<GuestKexts>> {
+    let disk = Disk::open(image, format).ok()?;
+    let fat = Fat32::open(&disk, esp_start(&disk).ok()?).ok()?;
+    let config = fat.read_file("EFI/OC/config.plist").ok()??;
+    let config = Config::parse(&config).ok()?;
+    let set = match set() {
         Ok(s) => s,
         Err(e) => return Some(Err(e)),
     };
-    let mut executable = |k: &Kext| {
-        let file = format!("EFI/OC/Kexts/{}/{}", k.bundle, k.executable?);
-        read_file(&image, q.opencore_format, &file).ok()?
+    let mut same = |k: &Kext| {
+        let (Some(exe), Some(carried)) = (k.executable, k.executable_bytes()) else {
+            return false;
+        };
+        let file = format!("EFI/OC/Kexts/{}/{exe}", k.bundle);
+        matches!(fat.holds(&file, carried), Ok(Some(true)))
     };
-    Some(Ok(guest_kexts(
-        set,
-        &config.loaded_kexts(),
-        &mut executable,
-    )))
+    Some(Ok(guest_kexts(set, &config.loaded_kexts(), &mut same)))
 }
 
 /// What to tell of a VM on reims-vgpu's own GPU device whose OpenCore image lacks the guest's
-/// kexts this reims-ctl carries, or holds other builds of them; None where it holds them, the VM
-/// is on another device, or the image cannot be read.
+/// kexts this reims-ctl carries, as an image of the user's own may, which no start makes again;
+/// None where it holds them, or holds other builds of them, as the image of a VM an older
+/// reims-ctl made does after an update, which the VM's next start makes again with these
+/// ([`holds_other_guest_kexts`]); None also where the VM is on another device, or the image
+/// cannot be read.
 pub fn missing_guest_kexts(vm: &Vm) -> Option<String> {
     if vm.config.graphics() != Graphics::ReimsVgpu {
         return None;
     }
-    let fix = format!(
-        "To make it a new image that has this reims-ctl's, presenting the same Mac, press U in \
-         reims-ctl or run reims-ctl update-opencore {}.",
-        vm.name()
-    );
     match image_guest_kexts(vm)? {
         Err(e) => Some(format!("{e:#}")),
-        Ok(GuestKexts::Held) => None,
+        Ok(GuestKexts::Held | GuestKexts::Other(_)) => None,
         Ok(GuestKexts::Lacks(b)) => Some(format!(
             "Its OpenCore image lacks reims-vgpu's macOS drivers ({}), without which macOS has \
-             no driver for its GPU device. {fix}",
-            b.join(", ")
-        )),
-        Ok(GuestKexts::Other(b)) => Some(format!(
-            "Its OpenCore image holds other builds of reims-vgpu's macOS drivers ({}) than this \
-             reims-ctl carries, which may not drive its GPU device. {fix}",
-            b.join(", ")
+             no driver for its GPU device. To make it a new image that has this reims-ctl's, \
+             presenting the same Mac, press U in reims-ctl or run reims-ctl update-opencore {}.",
+            b.join(", "),
+            vm.name()
         )),
     }
+}
+
+/// Whether a VM on reims-vgpu's own GPU device has an OpenCore image that does not hold the
+/// guest's kexts this reims-ctl carries as it carries them, lacking them or holding other builds,
+/// or reims-ctl carries none; false where the image cannot be read.
+fn guest_kexts_differ(vm: &Vm) -> bool {
+    vm.config.graphics() == Graphics::ReimsVgpu
+        && matches!(
+            image_guest_kexts(vm),
+            Some(Err(_) | Ok(GuestKexts::Lacks(_) | GuestKexts::Other(_)))
+        )
+}
+
+/// Whether a VM on reims-vgpu's own device has an OpenCore image that holds the guest's kexts this
+/// reims-ctl carries, each in the set's order and of its build.
+pub fn holds_guest_kexts(vm: &Vm) -> bool {
+    vm.config.graphics() == Graphics::ReimsVgpu
+        && matches!(image_guest_kexts(vm), Some(Ok(GuestKexts::Held)))
 }
 
 /// Whether a VM on reims-vgpu's own GPU device has an OpenCore image that loads each of the
@@ -265,11 +373,11 @@ pub fn holds_unused_guest_kexts(vm: &Vm) -> bool {
 }
 
 /// Whether a VM's OpenCore image is made for other graphics than the VM runs: on reims-vgpu,
-/// lacking the guest's kexts or holding other builds ([`missing_guest_kexts`]); on another
+/// lacking the guest's kexts or holding other builds ([`guest_kexts_differ`]); on another
 /// device, loading them ([`holds_unused_guest_kexts`]).
 pub fn made_for_other_graphics(vm: &Vm) -> bool {
     match vm.config.graphics() {
-        Graphics::ReimsVgpu => missing_guest_kexts(vm).is_some(),
+        Graphics::ReimsVgpu => guest_kexts_differ(vm),
         _ => holds_unused_guest_kexts(vm),
     }
 }
@@ -339,6 +447,11 @@ pub fn renew(
         .filter(|(e, dir)| e.starts_with(dir) && *e != dir.join("opencore.qcow2"))
         .map(|(e, _)| e);
     std::fs::rename(&new, &image).with_context(|| format!("replace {}", image.display()))?;
+    // The new image is read at the next ask, whatever its stamp: a file system may keep it with
+    // the old one's length and time of last write, as one keeping times to two seconds may.
+    KEPT.lock()
+        .unwrap_or_else(PoisonError::into_inner)
+        .remove(&image);
     *vm = Vm::load(&vm.dir)?;
     if let Some(q) = vm.config.q35.as_mut() {
         q.opencore = "opencore.qcow2".into();
@@ -355,7 +468,7 @@ pub fn renew(
         id.serial,
         if picker { "on" } else { "off" }
     );
-    if missing_guest_kexts(vm).is_some() {
+    if guest_kexts_differ(vm) {
         s.push_str(
             "; the installed reims-util did not put reims-vgpu's macOS drivers in it as given: \
              run reims-ctl update, which installs the reims-util it needs, and make it again",
@@ -442,6 +555,11 @@ impl Disk {
     }
 
     pub(crate) fn read(&self, offset: u64, buf: &mut [u8]) -> Result<()> {
+        #[cfg(test)]
+        {
+            let (reads, bytes) = tests::READS.get();
+            tests::READS.set((reads + 1, bytes + buf.len() as u64));
+        }
         let size = match self {
             Disk::Raw { size, .. } => *size,
             Disk::Qcow2(q) => q.size,
@@ -539,7 +657,11 @@ impl Qcow2 {
     }
 }
 
-/// The most of a file or directory read: a config.plist is tens of KiB.
+/// The most of a directory, or of a file read whole, reims-ctl reads. The volume is the guest's to
+/// write, and a corrupt or hostile one may give a directory a chain that loops, which only the
+/// FAT's end mark would end, as a directory's entry gives no size, or give a file's entry a size
+/// of up to 4 GiB. The one file read whole is config.plist, of tens of KiB; the guest's kexts are
+/// compared as they are read ([`Fat32::holds`]), and none of this bounds them.
 const MOST: u64 = 16 << 20;
 
 /// A FAT32 volume (Microsoft's FAT specification, 1.03).
@@ -577,9 +699,9 @@ impl<'a> Fat32<'a> {
         })
     }
 
-    /// The file at `path`, `/` between its names, matched without regard to case as FAT
+    /// The entry at `path`, `/` between its names, matched without regard to case as FAT
     /// matches them; None where there is none.
-    fn read_file(&self, path: &str) -> Result<Option<Vec<u8>>> {
+    fn find(&self, path: &str) -> Result<Option<Entry>> {
         let mut dir = self.root;
         let mut names = path.split('/').peekable();
         while let Some(name) = names.next() {
@@ -587,35 +709,84 @@ impl<'a> Fat32<'a> {
             let Some(e) = entries(&bytes).into_iter().find(|e| e.is(name)) else {
                 return Ok(None);
             };
-            if names.peek().is_some() {
-                dir = e.cluster;
-                continue;
+            if names.peek().is_none() {
+                return Ok(Some(e));
             }
-            let bytes = self.read_chain(e.cluster, u64::from(e.size).min(MOST))?;
-            ensure!(
-                bytes.len() as u64 == u64::from(e.size),
-                "{path} is cut short"
-            );
-            return Ok(Some(bytes));
+            dir = e.cluster;
         }
         Ok(None)
+    }
+
+    /// The file at `path` (as [`Fat32::find`] takes it), read whole; None where there is none.
+    fn read_file(&self, path: &str) -> Result<Option<Vec<u8>>> {
+        let Some(e) = self.find(path)? else {
+            return Ok(None);
+        };
+        let size = u64::from(e.size);
+        ensure!(
+            size <= MOST,
+            "{path} is of {size} bytes, more than reims-ctl reads"
+        );
+        let bytes = self.read_chain(e.cluster, size)?;
+        ensure!(bytes.len() as u64 == size, "{path} is cut short");
+        Ok(Some(bytes))
+    }
+
+    /// Whether the file at `path` (as [`Fat32::find`] takes it) holds `bytes`, however many: its
+    /// entry's size first, then its clusters, a cluster at a time, to the first that differs, so
+    /// none of it is read where its size differs, and no more than `bytes` holds where it does;
+    /// None where there is no such file.
+    fn holds(&self, path: &str, bytes: &[u8]) -> Result<Option<bool>> {
+        let Some(e) = self.find(path)? else {
+            return Ok(None);
+        };
+        if u64::from(e.size) != bytes.len() as u64 {
+            return Ok(Some(false));
+        }
+        let mut rest = bytes;
+        self.chain(e.cluster, bytes.len() as u64, &mut |part| {
+            let same = rest.starts_with(part);
+            if same {
+                rest = &rest[part.len()..];
+            }
+            same
+        })?;
+        // A chain that ends before the file's size does not hold the rest.
+        Ok(Some(rest.is_empty()))
     }
 
     /// The bytes of the clusters from `first`, at most `most`.
     fn read_chain(&self, first: u32, most: u64) -> Result<Vec<u8>> {
         let mut out = Vec::new();
+        self.chain(first, most, &mut |part| {
+            out.extend_from_slice(part);
+            true
+        })?;
+        Ok(out)
+    }
+
+    /// Gives `part` the bytes of the clusters from `first`, a cluster at a time, until the chain
+    /// ends, `most` bytes are given (the last cluster's cut to them), or `part` returns false.
+    fn chain(&self, first: u32, most: u64, part: &mut dyn FnMut(&[u8]) -> bool) -> Result<()> {
+        let mut buf = vec![0u8; self.cluster_size as usize];
         let mut c = first;
-        while (2..0x0fff_fff8).contains(&c) && (out.len() as u64) < most {
-            let at = out.len();
-            out.resize(at + self.cluster_size as usize, 0);
+        let mut given = 0;
+        while (2..0x0fff_fff8).contains(&c) && given < most {
+            let n = (most - given).min(self.cluster_size) as usize;
             let offset = self.data + u64::from(c - 2) * self.cluster_size;
-            self.disk.read(offset, &mut out[at..])?;
+            self.disk.read(offset, &mut buf[..n])?;
+            if !part(&buf[..n]) {
+                break;
+            }
+            given += n as u64;
+            if given == most {
+                break;
+            }
             let mut next = [0u8; 4];
             self.disk.read(self.fat + u64::from(c) * 4, &mut next)?;
             c = u32::from_le_bytes(next) & 0x0fff_ffff;
         }
-        out.truncate(most as usize);
-        Ok(out)
+        Ok(())
     }
 }
 
@@ -703,6 +874,12 @@ fn be64(b: &[u8], o: usize) -> u64 {
 #[cfg(test)]
 pub(crate) mod tests {
     use super::*;
+    use std::cell::Cell;
+
+    thread_local! {
+        /// The reads of images this thread made ([`Disk::read`]), and the bytes they read.
+        pub(crate) static READS: Cell<(u64, u64)> = const { Cell::new((0, 0)) };
+    }
 
     /// A directory entry of `name`, an 8.3 name, with no long name before it.
     fn short(name: &[u8; 11], attr: u8, cluster: u32, size: u32) -> [u8; 32] {
@@ -785,15 +962,84 @@ pub(crate) mod tests {
     /// A raw OpenCore image laid out as reims-util's: a GPT whose one partition, the EFI system
     /// partition, is FAT32, a sector a cluster, holding EFI/OC/`config_plist`.
     pub(crate) fn image(config_plist: &[u8]) -> Vec<u8> {
+        image_of(&[("EFI/OC/config.plist", config_plist)])
+    }
+
+    /// [`image`]'s layout holding `files`, each at its path from the volume's root, `/` between
+    /// its names: each directory and file in a chain of its own, in the order first named.
+    pub(crate) fn image_of(files: &[(&str, &[u8])]) -> Vec<u8> {
+        enum Node {
+            Dir(Vec<(String, usize)>),
+            File(Vec<u8>),
+        }
+        let mut nodes = vec![Node::Dir(Vec::new())];
+        for (path, bytes) in files {
+            let names: Vec<&str> = path.split('/').collect();
+            let mut at = 0;
+            for (i, name) in names.iter().enumerate() {
+                let Node::Dir(children) = &nodes[at] else {
+                    panic!("{path}: a file on its way")
+                };
+                if let Some((_, c)) = children.iter().find(|(n, _)| n == name) {
+                    at = *c;
+                    continue;
+                }
+                nodes.push(if i + 1 == names.len() {
+                    Node::File(bytes.to_vec())
+                } else {
+                    Node::Dir(Vec::new())
+                });
+                let c = nodes.len() - 1;
+                if let Node::Dir(children) = &mut nodes[at] {
+                    children.push((name.to_string(), c));
+                }
+                at = c;
+            }
+        }
+        // A directory's entries: each child's long name, then its 8.3 entry; then the end.
+        let entries_of = |children: &[(String, usize)], first: &[usize]| -> Vec<u8> {
+            let mut d = Vec::new();
+            for (name, c) in children {
+                d.extend(long(name).concat());
+                let short_name: [u8; 11] = format!("N{c:07}   ").into_bytes().try_into().unwrap();
+                let (attr, size) = match &nodes[*c] {
+                    Node::Dir(_) => (0x10, 0),
+                    Node::File(b) => (0x20, b.len() as u32),
+                };
+                d.extend(short(&short_name, attr, first[*c] as u32, size));
+            }
+            d.extend([0u8; 32]);
+            d
+        };
+        // Each node's clusters, 16 entries to a directory's, and its first (0 for an empty
+        // file), the root's 2.
+        let sizes: Vec<usize> = nodes
+            .iter()
+            .map(|n| match n {
+                Node::Dir(children) => (children
+                    .iter()
+                    .map(|(name, _)| long(name).len() + 1)
+                    .sum::<usize>()
+                    + 1)
+                .div_ceil(16),
+                Node::File(b) => b.len().div_ceil(512),
+            })
+            .collect();
+        let mut first = Vec::new();
+        let mut next = 2;
+        for s in &sizes {
+            first.push(if *s == 0 { 0 } else { next });
+            next += s;
+        }
         const ESP: usize = 64 * 512;
         let put = |img: &mut Vec<u8>, at: usize, bytes: &[u8]| {
             img[at..at + bytes.len()].copy_from_slice(bytes)
         };
-        let clusters = config_plist.len().div_ceil(512);
-        // The boot sector, one FAT of a sector, then cluster 2.
-        let data = ESP + 2 * 512;
+        // The boot sector, one FAT, then cluster 2.
+        let fat_sectors = (next * 4).div_ceil(512);
+        let data = ESP + (1 + fat_sectors) * 512;
         let cluster = |c: usize| data + (c - 2) * 512;
-        let mut img = vec![0u8; cluster(5 + clusters)];
+        let mut img = vec![0u8; cluster(next)];
         put(&mut img, 512, b"EFI PART");
         put(&mut img, 512 + 72, &2u64.to_le_bytes());
         put(&mut img, 512 + 80, &1u32.to_le_bytes());
@@ -804,22 +1050,26 @@ pub(crate) mod tests {
         img[ESP + 13] = 1;
         put(&mut img, ESP + 14, &1u16.to_le_bytes());
         img[ESP + 16] = 1;
-        put(&mut img, ESP + 36, &1u32.to_le_bytes());
+        put(&mut img, ESP + 36, &(fat_sectors as u32).to_le_bytes());
         put(&mut img, ESP + 44, &2u32.to_le_bytes());
         put(&mut img, ESP + 510, &[0x55, 0xaa]);
-        // The root, EFI and OC, a cluster each, then config.plist's chain from cluster 5.
-        for c in 2..5 + clusters {
-            let last = c < 5 || c == 4 + clusters;
-            let next = if last { 0x0fff_ffff } else { c as u32 + 1 };
-            put(&mut img, ESP + 512 + c * 4, &next.to_le_bytes());
+        for (n, (at, size)) in nodes.iter().zip(first.iter().zip(&sizes)) {
+            for c in *at..*at + *size {
+                let link = if c + 1 == at + size {
+                    0x0fff_ffff
+                } else {
+                    c as u32 + 1
+                };
+                put(&mut img, ESP + 512 + c * 4, &link.to_le_bytes());
+            }
+            let bytes = match n {
+                Node::Dir(children) => entries_of(children, &first),
+                Node::File(b) => b.clone(),
+            };
+            if *size > 0 {
+                put(&mut img, cluster(*at), &bytes);
+            }
         }
-        put(&mut img, cluster(2), &short(b"EFI        ", 0x10, 3, 0));
-        put(&mut img, cluster(3), &short(b"OC         ", 0x10, 4, 0));
-        let mut oc = long("config.plist").concat();
-        let size = config_plist.len() as u32;
-        oc.extend(short(b"CONFIG~1PLI", 0x20, 5, size));
-        put(&mut img, cluster(4), &oc);
-        put(&mut img, cluster(5), config_plist);
         img
     }
 
@@ -1257,35 +1507,226 @@ pub(crate) mod tests {
         assert!(said.is_empty() && !args.exists(), "{said:?}");
     }
 
+    /// A Kernel > Add entry loading `bundle`.
+    pub(crate) fn enabled(bundle: &str) -> String {
+        format!(
+            "<dict><key>BundlePath</key><string>{bundle}</string><key>Enabled</key><true/></dict>"
+        )
+    }
+
+    /// An image as reims-util makes it with the set the tests carry: config.plist loading A.kext
+    /// then B.kext, and each bundle's files under EFI/OC/Kexts, A's executable `a`; then `more`.
+    fn image_with_set(a: &[u8], more: &[(&str, &[u8])]) -> Vec<u8> {
+        image_loading(&(enabled("A.kext") + &enabled("B.kext")), a, more)
+    }
+
+    /// [`image_with_set`]'s files, its config.plist's Kernel > Add holding `kexts`.
+    pub(crate) fn image_loading(kexts: &str, a: &[u8], more: &[(&str, &[u8])]) -> Vec<u8> {
+        let config = plist(kexts);
+        let mut files: Vec<(&str, &[u8])> = vec![
+            ("EFI/OC/config.plist", config.as_bytes()),
+            (
+                "EFI/OC/Kexts/A.kext/Contents/Info.plist",
+                &b"<plist>a</plist>"[..],
+            ),
+            ("EFI/OC/Kexts/A.kext/Contents/MacOS/A", a),
+            (
+                "EFI/OC/Kexts/B.kext/Contents/Info.plist",
+                &b"<plist>b</plist>"[..],
+            ),
+        ];
+        files.extend(more);
+        image_of(&files)
+    }
+
+    /// A VM on reims-vgpu in `dir` whose OpenCore image is `image`, in `format`.
+    pub(crate) fn on_reims_vgpu(dir: &Path, image: &[u8], format: ImageFormat) -> Vm {
+        let (file, format) = match format {
+            ImageFormat::Raw => ("opencore.img", "raw"),
+            ImageFormat::Qcow2 => ("opencore.qcow2", "qcow2"),
+        };
+        std::fs::write(dir.join(file), image).unwrap();
+        let config = format!(
+            r#"
+            name = "t"
+            profile = "q35-x86_64"
+            cpus = 2
+            memory_mib = 4096
+            disk = "disk.img"
+            disk_format = "raw"
+            graphics = "reims-vgpu"
+            [q35]
+            opencore = "{file}"
+            opencore_format = "{format}"
+            firmware_code = "OVMF_CODE.fd"
+            firmware_vars = "OVMF_VARS.fd"
+            "#
+        );
+        std::fs::write(dir.join(crate::vm::CONFIG_FILE), config).unwrap();
+        Vm::load(dir).unwrap()
+    }
+
+    /// The executable of A.kext the tests carry.
+    pub(crate) fn carried_a() -> &'static [u8] {
+        crate::prebuilt::set().unwrap()[0]
+            .executable_bytes()
+            .unwrap()
+    }
+
+    /// An image reims-util made with the guest's kexts this reims-ctl carries holds them, read
+    /// through qcow2 as through raw, whatever else its volume comes to hold beside them (what
+    /// OpenCore or a guest's macOS may write to it while it runs: a log in its root, a directory
+    /// of its own, a directory of many entries). One whose executable is another build's holds
+    /// other builds, of another size or of the same.
+    #[test]
+    fn an_image_holds_the_guest_kexts_it_was_made_with() {
+        let env = crate::testenv::Env::new("made-with");
+        let dir = env.root.join("vm");
+        std::fs::create_dir_all(&dir).unwrap();
+        let names: Vec<String> = (0..40)
+            .map(|i| format!("a file of a long name {i}"))
+            .collect();
+        let mut more: Vec<(&str, &[u8])> = vec![
+            ("opencore-2026-11-23-120000.txt", &[b'x'; 3000][..]),
+            ("EFI/APPLE/UPDATERS/MULTIUPDATER/flash.bin", &[1u8; 700][..]),
+        ];
+        let paths: Vec<String> = names.iter().map(|n| format!(".fseventsd/{n}")).collect();
+        more.extend(paths.iter().map(|p| (p.as_str(), &b"event"[..])));
+        for format in [ImageFormat::Raw, ImageFormat::Qcow2] {
+            let as_made = |raw: Vec<u8>| match format {
+                ImageFormat::Raw => raw,
+                ImageFormat::Qcow2 => qcow2(&raw),
+            };
+            let v = on_reims_vgpu(&dir, &as_made(image_with_set(carried_a(), &[])), format);
+            assert!(holds_guest_kexts(&v), "{format:?}");
+            let v = on_reims_vgpu(&dir, &as_made(image_with_set(carried_a(), &more)), format);
+            assert!(holds_guest_kexts(&v), "{format:?}");
+            let mut same_size = carried_a().to_vec();
+            *same_size.last_mut().unwrap() ^= 1;
+            for other in [&b"\xcf\xfa\xed\xfe an older a"[..], &same_size[..]] {
+                let v = on_reims_vgpu(&dir, &as_made(image_with_set(other, &more)), format);
+                assert!(
+                    !holds_guest_kexts(&v) && holds_other_guest_kexts(&v),
+                    "{format:?}"
+                );
+            }
+        }
+    }
+
+    /// A kext's executable is compared whole, however large: one of more than 16 MiB, as
+    /// RgfxGate's may come to be with the Metal bundle it embeds, is held where each of its bytes
+    /// is the carried one's, read through qcow2 as through raw, and another build where only its
+    /// last byte differs.
+    #[test]
+    fn an_image_holds_an_executable_of_more_than_16_mib_as_carried() {
+        let big: &'static [u8] =
+            Vec::leak((0..(16 << 20) + 4099u32).map(|i| (i % 251) as u8).collect());
+        let files: &'static [(&'static str, &'static [u8])] =
+            Vec::leak(vec![("Contents/MacOS/Big", big)]);
+        let set: &'static [Kext] = Vec::leak(vec![Kext {
+            bundle: "Big.kext",
+            executable: Some("Contents/MacOS/Big"),
+            min_kernel: None,
+            max_kernel: None,
+            files,
+        }]);
+        let d = std::env::temp_dir().join(format!("reims-ctl-big-kext-{}", std::process::id()));
+        std::fs::create_dir_all(&d).unwrap();
+        let p = d.join("opencore.img");
+        let config = plist(&enabled("Big.kext"));
+        let mut other = big.to_vec();
+        *other.last_mut().unwrap() ^= 1;
+        for format in [ImageFormat::Raw, ImageFormat::Qcow2] {
+            let held = |exe: &[u8]| {
+                let raw = image_of(&[
+                    ("EFI/OC/config.plist", config.as_bytes()),
+                    ("EFI/OC/Kexts/Big.kext/Contents/MacOS/Big", exe),
+                ]);
+                let image = match format {
+                    ImageFormat::Raw => raw,
+                    ImageFormat::Qcow2 => qcow2(&raw),
+                };
+                std::fs::write(&p, image).unwrap();
+                guest_kexts_in(&p, format, || Ok(set)).unwrap().unwrap()
+            };
+            assert_eq!(held(big), GuestKexts::Held, "{format:?}");
+            assert_eq!(
+                held(&other),
+                GuestKexts::Other(vec!["Big.kext"]),
+                "{format:?}"
+            );
+        }
+        std::fs::remove_dir_all(&d).unwrap();
+    }
+
+    /// After an update of reims-ctl, the image of a VM an older reims-ctl made holds other builds
+    /// of the guest's kexts until the VM's next start makes it again with these
+    /// (`runtime::prepare`); a VM running since before the update keeps it, as a macOS install,
+    /// which keeps its VM running for an hour or more, does. Its warnings tell nothing of it, and a
+    /// change of its graphics to reims-vgpu makes it again all the same. An image that lacks them,
+    /// as one of the user's own may, which no start makes again, is warned of.
+    #[test]
+    fn an_image_an_older_reims_ctl_made_is_not_warned_of() {
+        let env = crate::testenv::Env::new("older-build");
+        let dir = env.root.join("vm");
+        std::fs::create_dir_all(&dir).unwrap();
+        let host = crate::host::Host {
+            os: crate::host::Os::Windows,
+            arch: crate::host::Arch::X86_64,
+        };
+        let of_drivers = |v: &Vm| -> Vec<String> {
+            crate::runtime::warnings(v, host)
+                .into_iter()
+                .filter(|w| w.contains("drivers"))
+                .collect()
+        };
+        let older = image_with_set(b"\xcf\xfa\xed\xfe an older a", &[]);
+        let v = on_reims_vgpu(&dir, &qcow2(&older), ImageFormat::Qcow2);
+        assert!(holds_other_guest_kexts(&v) && made_for_other_graphics(&v));
+        assert_eq!(missing_guest_kexts(&v), None);
+        assert_eq!(of_drivers(&v), Vec::<String>::new());
+        // Lacking A.kext, it is warned of, with how to make it again.
+        let lacking = image_of(&[("EFI/OC/config.plist", plist(&enabled("B.kext")).as_bytes())]);
+        let v = on_reims_vgpu(&dir, &qcow2(&lacking), ImageFormat::Qcow2);
+        let said = missing_guest_kexts(&v).unwrap();
+        assert!(
+            said.contains("lacks reims-vgpu's macOS drivers (A.kext)")
+                && said.contains("update-opencore t"),
+            "{said}"
+        );
+        assert_eq!(of_drivers(&v), [said]);
+        assert!(!holds_other_guest_kexts(&v) && made_for_other_graphics(&v));
+    }
+
     /// An image holds the guest's kexts where OpenCore loads each, in the set's order, with
     /// the executable reims-ctl carries; one it does not load is lacking, and one out of order
     /// or of another build is another.
     #[test]
     fn an_image_holds_the_guest_kexts_loaded_in_order_as_carried() {
         let set = crate::prebuilt::set().unwrap();
-        let ours = |k: &Kext| k.executable_bytes().map(<[u8]>::to_vec);
         let held = guest_kexts(
             set,
             &["Lilu.kext", "ReimsVgpu.kext", "a.KEXT", "B.kext"],
-            &mut |k| ours(k),
+            &mut |_| true,
         );
         assert_eq!(held, GuestKexts::Held);
         assert_eq!(
-            guest_kexts(set, &["Lilu.kext", "B.kext"], &mut |k| ours(k)),
+            guest_kexts(set, &["Lilu.kext", "B.kext"], &mut |_| true),
             GuestKexts::Lacks(vec!["A.kext"])
         );
         assert_eq!(
-            guest_kexts(set, &["B.kext", "A.kext"], &mut |k| ours(k)),
+            guest_kexts(set, &["B.kext", "A.kext"], &mut |_| true),
             GuestKexts::Other(vec!["B.kext"])
         );
-        assert_eq!(
-            guest_kexts(set, &["A.kext", "B.kext"], &mut |_| Some(b"older".to_vec())),
-            GuestKexts::Other(vec!["A.kext"])
-        );
-        assert_eq!(
-            guest_kexts(set, &["A.kext", "B.kext"], &mut |_| None),
-            GuestKexts::Other(vec!["A.kext"])
-        );
+        // An executable the image holds otherwise than carried, or not at all.
+        let mut asked = Vec::new();
+        let other = guest_kexts(set, &["A.kext", "B.kext"], &mut |k| {
+            asked.push(k.bundle);
+            false
+        });
+        assert_eq!(other, GuestKexts::Other(vec!["A.kext"]));
+        // B.kext has no executable to compare.
+        assert_eq!(asked, ["A.kext"]);
         let entries = "<dict><key>BundlePath</key><string>A.kext</string><key>Enabled</key><true/></dict>\
              <dict><key>BundlePath</key><string>B.kext</string><key>Enabled</key><false/></dict>";
         assert_eq!(config(entries).loaded_kexts(), ["A.kext"]);

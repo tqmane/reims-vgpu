@@ -5,16 +5,25 @@
 //! getters read the models.
 
 use super::super::calllog::Arg;
-use super::super::objects::{Fk, Model, ResourceCommon, TexDesc, TextureModel, kind};
+use super::super::objects::{
+    FakeVariant, Fk, Kind, Model, Prepared, PreparedGrid, ResourceCommon, TexDesc, TextureModel,
+    World, kind,
+};
 use super::super::platform::FakePlatform;
 use super::{Backing, fatal, new_buffer, new_texture};
 use crate::core::host::HostPtr;
+use crate::core::platform::compute::Dispatch;
 use crate::core::platform::resource::*;
+use crate::core::platform::stage::Site;
 use crate::core::platform::types::{MtlRegion, MtlSize, NsRange, Swizzle};
 use crate::core::platform::values::SurfacePlane;
-use crate::core::platform::{HostRange, Platform};
+use crate::core::platform::{Handle as _, HostRange, ObjId, Platform};
 use crate::core::raise::{OnFault, RaiseResult};
-use crate::core::testkit::script::Policy;
+use crate::core::testkit::script::{Policy, Step};
+
+/// The name the fake logs and scripts [`Buffer::make_memory`] of a deferred buffer whose memory
+/// is not made under: no selector of Metal's names it.
+pub const MAKE_MEMORY: &str = "makeMemory (deferred buffer)";
 
 impl Fk<kind::Buffer> {
     /// `f` of the buffer's model; the default of `T` for a buffer a test made with no model.
@@ -125,6 +134,24 @@ impl Buffer<FakePlatform> for Fk<kind::Buffer> {
 
     fn length(&self) -> u64 {
         self.buffer(|m| m.length)
+    }
+
+    /// A deferred buffer whose memory is not made logs [`MAKE_MEMORY`] and answers its scripted
+    /// value, else `true`, its memory then made; any other answers `true`, unlogged.
+    fn make_memory(&self, _made_for: MemoryFor) -> bool {
+        if self.buffer(|m| m.deferred) != Some(false) {
+            return true;
+        }
+        let made = self.get_logged(MAKE_MEMORY, vec![], || true);
+        if made && let Model::Buffer(m) = &mut self.state().model {
+            m.deferred = Some(true);
+        }
+        made
+    }
+
+    /// `false` for a deferred buffer whose memory is not made ([`Self::make_memory`]).
+    fn memory_made(&self) -> bool {
+        self.buffer(|m| m.deferred) != Some(false)
     }
 
     fn new_linear_texture(
@@ -635,7 +662,106 @@ impl ComputePipeline<FakePlatform> for Fk<kind::ComputePipeline> {
     fn unique_identifier(&self) -> u64 {
         self.unique_id_value()
     }
+
+    /// Logged as [`TEXTURE_SLOT_WRITES`]; the script's answer, else none known.
+    fn texture_slot_writes(&self, index: u64) -> Option<bool> {
+        self.get_logged(TEXTURE_SLOT_WRITES, vec![Arg::U64(index)], || None)
+    }
+
+    /// Noted beside the call log
+    /// ([`World::prepared`](super::super::objects::World::prepared)), and held where the test
+    /// asked; it makes nothing. Where the test had it refuse for a stage
+    /// ([`FakeStages::refuse_next_prepare`](crate::core::testkit::stages::FakeStages::refuse_next_prepare)),
+    /// it hands the stage to the fills, and waits for nothing.
+    fn prepare_dispatch(
+        &self,
+        dispatch: Dispatch,
+        threads: MtlSize,
+        lengths: &[(u64, u64)],
+        imageblock: [u64; 2],
+    ) {
+        let world = self.world();
+        world.note_prepared(prepared(self, dispatch, threads, lengths, imageblock));
+        if let Some(stage) = world.stages().prepare_refusal() {
+            let _ = world.stages().fills().fill(stage, Site::MakeAhead);
+        }
+    }
+
+    /// The world's key of the dispatch
+    /// ([`World::key_dispatches`](super::super::objects::World::key_dispatches)): by default one
+    /// of the state and the dispatch's own, made where the test said so
+    /// ([`World::variants_made`](super::super::objects::World::variants_made)). Not logged, as
+    /// its make ahead is not.
+    fn dispatch_variant(
+        &self,
+        dispatch: Dispatch,
+        threads: MtlSize,
+        lengths: &[(u64, u64)],
+        imageblock: [u64; 2],
+    ) -> Option<(FakeVariant, bool)> {
+        self.world()
+            .dispatch_variant(prepared(self, dispatch, threads, lengths, imageblock))
+    }
+
+    /// Noted beside the call log, then scripted as [`FINISH`] (this module's `finish`).
+    fn finish(&self) -> Result<(), String> {
+        finish(
+            self.world(),
+            self.id(),
+            <kind::ComputePipeline as Kind>::CLASS,
+        )
+    }
 }
+
+/// The fake's name for [`ComputePipeline::finish`] and [`RenderPipeline::finish`] in the script,
+/// which no selector of Metal's is. A finish is not in the call log: it reaches nothing the
+/// guest sees, and the device's compile threads make it at no fixed place among the logged
+/// calls.
+pub const FINISH: &str = "finishPipeline";
+
+/// A pipeline state's finish, `state`'s of class `class`: noted with its thread's name
+/// ([`World::finished`]), then the script's step for [`FINISH`]: a held step holds the thread
+/// until the test lets it go, an error is the finish's failure, its description, and a death
+/// dies here; else it succeeds.
+fn finish(world: &World, state: ObjId, class: &'static str) -> Result<(), String> {
+    world.note_finished(state);
+    let step = world.script.next_for(state, class, FINISH);
+    step.getter(FINISH);
+    match step {
+        Step::Error(error) | Step::Gap(error) => Err(error.description),
+        _ => Ok(()),
+    }
+}
+
+/// A dispatch of `state`, of `threads` threads a threadgroup with the threadgroup memory
+/// `lengths` and the imageblock size `imageblock`, as the world notes its make ahead.
+fn prepared(
+    state: &Fk<kind::ComputePipeline>,
+    dispatch: Dispatch,
+    threads: MtlSize,
+    lengths: &[(u64, u64)],
+    [width, height]: [u64; 2],
+) -> Prepared {
+    let size = |s: MtlSize| (s.width, s.height, s.depth);
+    let dispatch = match dispatch {
+        Dispatch::Threads(s) => PreparedGrid::Threads(s.width, s.height, s.depth),
+        Dispatch::Threadgroups(s) => PreparedGrid::Threadgroups(s.width, s.height, s.depth),
+        Dispatch::ThreadgroupsIndirect => PreparedGrid::ThreadgroupsIndirect,
+    };
+    Prepared {
+        state: state.id(),
+        dispatch,
+        threads: size(threads),
+        lengths: lengths.to_vec(),
+        imageblock: (width, height),
+    }
+}
+
+/// The fake's name for [`ComputePipeline::texture_slot_writes`] and
+/// [`RenderPipeline::texture_slot_writes`] in the call log and the script, which no selector of
+/// Metal's is: a render pipeline's call takes its function's [`RenderFunction`] as its index in
+/// the enum's order, then the slot.
+pub const TEXTURE_SLOT_WRITES: &str = "textureSlotWrites";
 
 impl RenderPipeline for Fk<kind::RenderPipeline> {
     fn gpu_resource_id(&self) -> u64 {
@@ -693,6 +819,28 @@ impl RenderPipeline for Fk<kind::RenderPipeline> {
 
     fn unique_identifier(&self) -> u64 {
         self.unique_id_value()
+    }
+
+    /// Logged as [`TEXTURE_SLOT_WRITES`]; the script's answer, else none known.
+    fn texture_slot_writes(&self, function: RenderFunction, index: u64) -> Option<bool> {
+        let function = match function {
+            RenderFunction::Vertex => 0,
+            RenderFunction::Fragment => 1,
+            RenderFunction::Tile => 2,
+            RenderFunction::Object => 3,
+            RenderFunction::Mesh => 4,
+        };
+        let args = vec![Arg::U64(function), Arg::U64(index)];
+        self.get_logged(TEXTURE_SLOT_WRITES, args, || None)
+    }
+
+    /// Noted beside the call log, then scripted as [`FINISH`] (this module's `finish`).
+    fn finish(&self) -> Result<(), String> {
+        finish(
+            self.world(),
+            self.id(),
+            <kind::RenderPipeline as Kind>::CLASS,
+        )
     }
 }
 

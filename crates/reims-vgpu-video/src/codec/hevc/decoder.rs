@@ -13,13 +13,14 @@ use super::hvcc::DecoderConfiguration;
 use super::nal::{
     NalUnit, is_bla, is_idr, is_irap, is_radl, is_rasl, is_sub_layer_non_reference, nal_type,
 };
-use super::pps::Pps;
+use super::pps::{Pps, PpsRangeExtension};
 use super::scaling::ScalingLists;
 use super::slice::{SliceHeader, SliceType};
 use super::sps::Sps;
 use super::{Error, NalFormat, OutputOrder};
 use crate::codec::h264::ParameterSets;
 use crate::codec::h264::nal::sample_units;
+use crate::codec::{PictureRole, PictureStart};
 
 pub use super::dpb::RpsMembership;
 
@@ -113,8 +114,10 @@ pub trait Accelerator {
     /// sequence's SPS changes what the pictures need.
     fn configure(&mut self, sps: &Sps, dpb_size: usize) -> Result<(), Self::Error>;
 
-    /// Storage for a new picture.
-    fn new_picture(&mut self) -> Result<Self::Picture, Self::Error>;
+    /// Storage for a new picture, which a later picture may predict from
+    /// as `role` says: all but a sub-layer non-reference picture of the
+    /// SPS's highest sub-layer may be a reference.
+    fn new_picture(&mut self, role: PictureRole) -> Result<Self::Picture, Self::Error>;
 
     /// Decodes one picture from all its slice segments into `picture`.
     fn decode_picture(
@@ -130,9 +133,10 @@ pub trait Accelerator {
 /// Main, Main 10 and Main Still Picture streams of the base layer are
 /// decoded: 4:2:0 at 8 or 10 bits, with tiles, wavefront parallel
 /// processing, dependent slice segments, scaling lists, weighted
-/// prediction and long-term references. Other chroma formats and bit
-/// depths, and the range and screen content extensions, are refused with
-/// [`Error::Unsupported`].
+/// prediction and long-term references; and the range extensions' streams
+/// at 4:2:0, 4:2:2 and 4:4:4 and 8, 10 and 12 bits, with their tools but
+/// extended precision. Monochrome, other bit depths, and the screen content
+/// extensions, are refused with [`Error::Unsupported`] ([`check_supported`]).
 ///
 /// Errors follow Apple's HEVC decoder: after a sample that does not
 /// decode, each picture is refused with [`Error::Unrecovered`] until an
@@ -163,6 +167,8 @@ pub struct Decoder<A: Accelerator> {
     /// Whether the sample being decoded held a RASL picture that was
     /// skipped.
     skipped_leading: bool,
+    /// The picture the last sample started ([`Self::last_picture`]).
+    started: Option<PictureStart>,
 }
 
 impl<A: Accelerator> Decoder<A> {
@@ -184,6 +190,7 @@ impl<A: Accelerator> Decoder<A> {
             next_key: 0,
             damaged: false,
             skipped_leading: false,
+            started: None,
         }
     }
 
@@ -226,6 +233,7 @@ impl<A: Accelerator> Decoder<A> {
     /// [`Error::SkippedLeadingPicture`], which is no failure.
     pub fn decode(&mut self, sample: &[u8], id: u64) -> Result<Vec<Output<A::Picture>>, A::Error> {
         self.skipped_leading = false;
+        self.started = None;
         match self.decode_sample(sample, id) {
             Err(error) => {
                 self.damaged = true;
@@ -319,6 +327,15 @@ impl<A: Accelerator> Decoder<A> {
         self.damaged = true;
     }
 
+    /// The picture the last sample decoded started, whether it decoded or
+    /// not: its first slice segment's type, whether it is an IDR picture,
+    /// and its `PicOrderCntVal` where its decode derived one. `None` where
+    /// the sample started no picture: one with no slice segment, or whose
+    /// first slice segment header did not parse.
+    pub fn last_picture(&self) -> Option<PictureStart> {
+        self.started
+    }
+
     /// Emits every picture still waiting for output, in display order.
     /// References are kept, so decoding can go on. In decode order nothing
     /// waits, and nothing comes out.
@@ -407,6 +424,12 @@ impl<A: Accelerator> Decoder<A> {
             return Err(Error::NoFirstSliceSegment.into());
         }
         let unit_type = first.nal_unit_type;
+        self.started = Some(PictureStart {
+            slice_type: first.slice_type.name(),
+            idr: is_idr(unit_type),
+            frame_num: None,
+            poc: None,
+        });
         let irap = is_irap(unit_type);
         if self.damaged && !irap {
             // Apple's HEVC decoder gives no picture after one that failed
@@ -450,6 +473,9 @@ impl<A: Accelerator> Decoder<A> {
             first.slice_pic_order_cnt_lsb,
             sps.max_pic_order_cnt_lsb(),
         )?;
+        if let Some(started) = &mut self.started {
+            started.poc = Some(poc);
+        }
 
         // 8.3.2: the reference picture set, found before anything changes.
         let found = if starts_sequence || is_idr(unit_type) {
@@ -501,7 +527,8 @@ impl<A: Accelerator> Decoder<A> {
 
         // The pictures the accelerator sees, and each slice's lists
         // (8.3.4) as indices into them.
-        let picture = self.accelerator.new_picture()?;
+        let role = role_of(unit_type, first.temporal_id, sps.sps_max_sub_layers_minus1);
+        let picture = self.accelerator.new_picture(role)?;
         {
             let references: Vec<&Entry<_, _>> = self
                 .dpb
@@ -651,6 +678,18 @@ impl<A: Accelerator> Decoder<A> {
     }
 }
 
+/// The role of a picture of NAL unit type `unit_type` and `TemporalId` `temporal_id`, in a stream
+/// whose SPS has `max_sub_layers_minus1`: no later picture predicts from a sub-layer
+/// non-reference picture (7.4.2.2) of the highest sub-layer, since only pictures of higher
+/// sub-layers may predict from one; any other picture may be a reference.
+pub(crate) fn role_of(unit_type: u8, temporal_id: u8, max_sub_layers_minus1: u8) -> PictureRole {
+    if is_sub_layer_non_reference(unit_type) && temporal_id == max_sub_layers_minus1 {
+        PictureRole::NonReference
+    } else {
+        PictureRole::Reference
+    }
+}
+
 /// `PicOrderCntVal` (8.3.1) of a picture with `slice_pic_order_cnt_lsb`
 /// `lsb`, after `prevTid0Pic`'s `previous`; `None` where the picture
 /// starts a coded video sequence. In 64 bits nothing overflows: the
@@ -746,45 +785,105 @@ fn same_but_vui(a: &Sps, b: &Sps) -> bool {
 /// Whether [`Decoder`] takes `sps`'s stream: a profile of the Main family
 /// (Main, Main 10, Main Still Picture, or a stream compatible with one),
 /// 4:2:0 at 8 or 10 bits alike for luma and chroma, without the range or
-/// screen content extensions.
+/// screen content extensions; or a stream of the range extensions' profiles
+/// (A.3.5) at 4:2:0, 4:2:2 or 4:4:4 and 8, 10 or 12 bits alike for luma and
+/// chroma, with their tools but extended precision, and high precision
+/// weighted prediction offsets at 8 bits alone. Whether the host's decoder
+/// takes it is the accelerator's to say, from its driver's answers: this is
+/// what the codec builds for.
 pub fn check_supported(sps: &Sps) -> Result<(), Error> {
     let ptl = &sps.profile_tier_level;
-    if !matches!(ptl.general_profile_idc, 1..=3) && !(1..=3).any(|p| ptl.compatible_with(p)) {
+    let main = matches!(ptl.general_profile_idc, 1..=3) || (1..=3).any(|p| ptl.compatible_with(p));
+    let range_extensions = ptl.general_profile_idc == 4 || ptl.compatible_with(4);
+    if !main && !range_extensions {
         return Err(Error::Unsupported(
-            "profiles outside Main, Main 10 and Main Still Picture",
+            "profiles outside Main, Main 10, Main Still Picture and the range extensions",
         ));
     }
-    // A.3.2 to A.3.4: CTBs of 16 to 64 in the Main profiles; the syntax
-    // also has 8.
+    // A.3.2 to A.3.5: CTBs of 16 to 64 in the Main and range extensions
+    // profiles; the syntax also has 8.
     if !(4..=6).contains(&sps.ctb_log2_size()) {
         return Err(Error::OutOfRange("CtbLog2SizeY"));
-    }
-    if sps.chroma_format_idc != 1 {
-        return Err(Error::Unsupported("chroma formats other than 4:2:0"));
-    }
-    if sps.bit_depth_luma_minus8 > 2 || sps.bit_depth_chroma_minus8 > 2 {
-        return Err(Error::Unsupported("bit depths above 10"));
     }
     if sps.bit_depth_luma_minus8 != sps.bit_depth_chroma_minus8 {
         return Err(Error::Unsupported(
             "luma and chroma of different bit depths",
         ));
     }
+    if sps.sps_scc_extension_flag {
+        return Err(Error::Unsupported("screen content coding"));
+    }
+    if is_range_extensions(sps) {
+        return check_range_extensions(sps);
+    }
+    if sps.chroma_format_idc != 1 {
+        return Err(Error::Unsupported("chroma formats other than 4:2:0"));
+    }
+    if sps.bit_depth_luma_minus8 > 2 {
+        return Err(Error::Unsupported("bit depths above 10"));
+    }
     if sps.sps_range_extension_flag {
         return Err(Error::Unsupported("the range extensions"));
     }
-    if sps.sps_scc_extension_flag {
-        return Err(Error::Unsupported("screen content coding"));
+    Ok(())
+}
+
+/// Whether `sps`'s stream is decoded as the range extensions' ([`check_supported`]): one of
+/// their profiles, but a stream also of the Main family that is 4:2:0 and turns on none of their
+/// tools, which decodes as Main's. A decoder of a range extensions stream takes the range
+/// extensions' parameters (VA-API's range extensions profiles and their structures).
+pub fn is_range_extensions(sps: &Sps) -> bool {
+    let ptl = &sps.profile_tier_level;
+    let main = matches!(ptl.general_profile_idc, 1..=3) || (1..=3).any(|p| ptl.compatible_with(p));
+    let range_extensions = ptl.general_profile_idc == 4 || ptl.compatible_with(4);
+    range_extensions && !(main && sps.chroma_format_idc == 1 && !sps.sps_range_extension_flag)
+}
+
+/// [`check_supported`] for a stream of the range extensions' profiles: 4:2:0,
+/// 4:2:2 or 4:4:4 at 8, 10 or 12 bits, its planes coded together, its SPS
+/// read to its range extensions, and every tool of theirs but extended
+/// precision processing, which A.3.5 allows only in its 16-bit profiles, and
+/// high precision weighted prediction offsets past 8 bits, whose offsets
+/// the slice header's parse holds to 8 bits' range (`slice`'s
+/// `pred_weight_table`).
+fn check_range_extensions(sps: &Sps) -> Result<(), Error> {
+    if sps.chroma_format_idc == 0 {
+        return Err(Error::Unsupported("monochrome"));
+    }
+    if !matches!(sps.bit_depth_luma_minus8, 0 | 2 | 4) {
+        return Err(Error::Unsupported(
+            "range extensions streams of depths other than 8, 10 and 12 bits",
+        ));
+    }
+    if sps.separate_colour_plane_flag {
+        return Err(Error::Unsupported("separate colour planes"));
+    }
+    if sps.extensions_unread {
+        return Err(Error::Unsupported("range extensions an SPS's VUI hides"));
+    }
+    let tools = &sps.range_extension;
+    if tools.extended_precision_processing_flag {
+        return Err(Error::Unsupported("extended precision processing"));
+    }
+    if tools.high_precision_offsets_enabled_flag && sps.bit_depth_luma_minus8 > 0 {
+        return Err(Error::Unsupported(
+            "high precision weighted prediction offsets past 8 bits",
+        ));
     }
     Ok(())
 }
 
 /// Whether [`Decoder`] takes `pps` for pictures of `sps`: without the
-/// range or screen content extensions, and with what the PPS's ranges take
-/// from the SPS within them.
+/// screen content extensions, with the range extensions only for an SPS of
+/// theirs ([`check_supported`]), and with what the PPS's ranges take from
+/// the SPS within them.
 fn check_pps_supported(pps: &Pps, sps: &Sps) -> Result<(), Error> {
     if pps.pps_range_extension_flag {
-        return Err(Error::Unsupported("the range extensions"));
+        // A Main family SPS, which `check_supported` takes without the range extensions.
+        if !is_range_extensions(sps) {
+            return Err(Error::Unsupported("the range extensions"));
+        }
+        check_pps_range_extension(&pps.range_extension, sps)?;
     }
     if pps.pps_scc_extension_flag {
         return Err(Error::Unsupported("screen content coding"));
@@ -818,6 +917,33 @@ fn check_pps_supported(pps: &Pps, sps: &Sps) -> Result<(), Error> {
         }) {
             return Err(Error::OutOfRange("ColumnWidthInLumaSamples"));
         }
+    }
+    Ok(())
+}
+
+/// 7.4.3.3.2's ranges of a PPS's range extensions that the SPS sets.
+fn check_pps_range_extension(extension: &PpsRangeExtension, sps: &Sps) -> Result<(), Error> {
+    // MaxTbLog2SizeY (7-12), less 2, as the PPS's field is.
+    let max_tb_log2_minus2 = (sps.log2_min_luma_transform_block_size_minus2)
+        .saturating_add(sps.log2_diff_max_min_luma_transform_block_size);
+    if extension.log2_max_transform_skip_block_size_minus2 > max_tb_log2_minus2 {
+        return Err(Error::OutOfRange(
+            "log2_max_transform_skip_block_size_minus2",
+        ));
+    }
+    if extension.cross_component_prediction_enabled_flag && sps.chroma_array_type() != 3 {
+        return Err(Error::OutOfRange("cross_component_prediction_enabled_flag"));
+    }
+    if extension.diff_cu_chroma_qp_offset_depth > sps.log2_diff_max_min_luma_coding_block_size {
+        return Err(Error::OutOfRange("diff_cu_chroma_qp_offset_depth"));
+    }
+    // 0 to Max(0, BitDepth - 10).
+    let scale = |minus8: u8| minus8.saturating_sub(2);
+    if extension.log2_sao_offset_scale_luma > scale(sps.bit_depth_luma_minus8) {
+        return Err(Error::OutOfRange("log2_sao_offset_scale_luma"));
+    }
+    if extension.log2_sao_offset_scale_chroma > scale(sps.bit_depth_chroma_minus8) {
+        return Err(Error::OutOfRange("log2_sao_offset_scale_chroma"));
     }
     Ok(())
 }

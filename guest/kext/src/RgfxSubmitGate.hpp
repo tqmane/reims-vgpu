@@ -4,9 +4,9 @@
 //
 // Submit carries a process's creates and destroys of its own objects onto the control ring. It
 // accepts only the types strictly between QUEUE_CREATE and CONTEXT_CLOSE: a queue is made through
-// its own selector (kRgfxAccelMethodQueueCreate, which checks its rings), and CONTEXT_CLOSE and
-// the block grant/share/release messages (>= CONTEXT_CLOSE) are the kext's, never a process's. So
-// a process cannot drive block tracking through submit.
+// its own selector (kRgfxAccelMethodQueueCreate, which checks its rings), and CONTEXT_CLOSE, the
+// block grant/share/release messages and the Shared pool's takes and gives (>= CONTEXT_CLOSE) are
+// the kext's, never a process's. So a process cannot drive block tracking through submit.
 //
 // Of the accepted range, the command queue is the one object the kext tracks (it watches the
 // queue's completion ring and lists it per client), so an OBJECT_DESTROY of a queue must stop the
@@ -17,8 +17,9 @@
 // type that touches kext-tracked state, its entry here (and submit_gate_test) is where it is
 // caught.
 //
-// Submit takes no lock across its post (a pipeline create waits up to a minute for its answer),
-// so a thread in a submit may post its create after another thread's close of the client posted
+// Submit takes no lock across its post (a pipeline create waits for its answer as long as the
+// host's compile takes), so a thread in a submit may post its create after another thread's close
+// of the client posted
 // the context's CONTEXT_CLOSE, which the device answers having dropped every object of the
 // context then. rgfxSubmitDestroysBehind says when the submit follows its create with a destroy.
 //
@@ -59,9 +60,13 @@ inline bool rgfxSubmitRoutesQueueDestroy(uint32_t type)
 // The size of a message of `type` kRgfxAccelMethodSubmitBatch takes, 0 for a type it does not
 // take: an OBJECT_DESTROY; the creates no one waits for that name no block, a BUFFER_AT_OFFSET
 // (the buffer a heap places at an offset), a TEXTURE_CREATE, a TEXTURE_VIEW, a
-// MANAGED_TEXTURE_CREATE and a MANAGED_BUFFER_CREATE; and a BUFFER_DID_MODIFY_RANGE, a write into
-// a Managed buffer the host carries out before any command buffer after it. None is waited for
-// nor names a block (rgfxRegionSpans), and each is of one size, which its header must name. A
+// MANAGED_TEXTURE_CREATE and a MANAGED_BUFFER_CREATE; a BUFFER_DID_MODIFY_RANGE, a write into
+// a Managed buffer the host carries out before any command buffer after it; and a
+// BUFFER_ESCAPED, the note that a no-copy buffer's identity left with no message, which the host
+// carries out before any command buffer after it too. None is waited for
+// nor names a block (rgfxRegionSpans), and each is of one size, which its header must name: a
+// MANAGED_BUFFER_CREATE's is the create with its zero bytes (RgfxManagedBufferZero at
+// RGFX_MANAGED_BUFFER_ZERO_OFFSET), as the bundle sends every one. A
 // TEXTURE_FROM_IOSURFACE is not taken: a present of the surface by any process waits for it on
 // the host, so it goes on the ring as it is made. The caller also checks each obj_id lies in the
 // sender's context, routes a queue's destroy as rgfxSubmitRoutesQueueDestroy says, and follows a
@@ -80,9 +85,11 @@ inline uint32_t rgfxSubmitBatchSize(uint32_t type)
 	case RGFX_CMD_MANAGED_TEXTURE_CREATE:
 		return sizeof(RgfxManagedTextureCreate);
 	case RGFX_CMD_MANAGED_BUFFER_CREATE:
-		return sizeof(RgfxManagedBufferCreate);
+		return RGFX_MANAGED_BUFFER_ZERO_OFFSET + sizeof(RgfxManagedBufferZero);
 	case RGFX_CMD_BUFFER_DID_MODIFY_RANGE:
 		return sizeof(RgfxBufferDidModifyRange);
+	case RGFX_CMD_BUFFER_ESCAPED:
+		return sizeof(RgfxBufferEscaped);
 	default:
 		return 0;
 	}
@@ -101,7 +108,7 @@ inline bool rgfxSubmitIsPipelineCreate(uint32_t type)
 // OBJECT_DESTROY of that id drops. The destroy, the queries (a heap texture's size, an argument
 // layout) and the writes into an object already made (a Managed range or region, a texture's
 // didModifyData, a shared event's value, an indirect command buffer's commands, a visible
-// function table's entries) make none. A
+// function table's entries, a buffer's escape note) make none. A
 // type the wire does not name makes none: the device refuses it.
 inline bool rgfxSubmitMakes(uint32_t type)
 {
@@ -113,6 +120,7 @@ inline bool rgfxSubmitMakes(uint32_t type)
 	case RGFX_CMD_BUFFER_AT_OFFSET:
 	case RGFX_CMD_BUFFER_MANAGED_AT_OFFSET:
 	case RGFX_CMD_HEAP_OVER_PAGES:
+	case RGFX_CMD_HEAP_OVER_POOL:
 	case RGFX_CMD_TEXTURE_CREATE:
 	case RGFX_CMD_TEXTURE_FROM_BUFFER:
 	case RGFX_CMD_TEXTURE_FROM_IOSURFACE:
@@ -147,15 +155,16 @@ inline bool rgfxSubmitMakes(uint32_t type)
 
 // Whether a submitted message of `type`, `posted` on the control ring, must be followed by an
 // OBJECT_DESTROY of its obj_id, so the device keeps nothing of it: where it makes an object
-// (rgfxSubmitMakes) and either its answer did not come in time (`timedOut`: the client takes the
-// create as failed and may make it again under a new id), or the client's context closed between
-// the submit's check and now (`closedSince`): a create posted after its context's CONTEXT_CLOSE
-// is one the device's close never dropped. The destroy follows the create on the ring, which the
-// device carries out in order, and context ids are never reused, so it drops that object alone;
-// where the create came before the close after all, it finds nothing, which is no error.
-inline bool rgfxSubmitDestroysBehind(uint32_t type, bool posted, bool timedOut, bool closedSince)
+// (rgfxSubmitMakes) and either the wait for its answer ended without it (`unanswered`: the
+// submitting thread was aborted, its process ending, and the client takes the create as failed),
+// or the client's context closed between the submit's check and now (`closedSince`): a create
+// posted after its context's CONTEXT_CLOSE is one the device's close never dropped. The destroy
+// follows the create on the ring, which the device carries out in order, and context ids are
+// never reused, so it drops that object alone, cancelling a compile still under way; where the
+// create came before the close after all, it finds nothing, which is no error.
+inline bool rgfxSubmitDestroysBehind(uint32_t type, bool posted, bool unanswered, bool closedSince)
 {
-	return posted && rgfxSubmitMakes(type) && (timedOut || closedSince);
+	return posted && rgfxSubmitMakes(type) && (unanswered || closedSince);
 }
 
 #endif // RGFX_SUBMIT_GATE_HPP_

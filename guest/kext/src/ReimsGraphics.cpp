@@ -11,7 +11,10 @@
 #include "RgfxControlRing.hpp"
 #include "RgfxDisplayPower.hpp"
 #include "RgfxFeatures.hpp"
+#include "RgfxLifecycleAnswers.hpp"
+#include "RgfxPat.hpp"
 #include "RgfxPipeColor.hpp"
+#include "RgfxPointerDevice.hpp"
 #include "RgfxRegionMapping.hpp"
 
 #include <IOKit/IOLib.h>
@@ -25,6 +28,7 @@
 #include <libkern/libkern.h>
 #include <libkern/OSKextLib.h>
 
+#include "RgfxAccelTypes.hpp"
 #include "RgfxDisplayIdentity.hpp"
 #include "RgfxTrace.hpp"
 
@@ -78,7 +82,14 @@ constexpr UInt32 kRingGuestClockBound = __builtin_offsetof(RgfxRingHeader, guest
 constexpr UInt32 kStrideAlign = 256;
 constexpr UInt32 kMaxDimension = kRgfxDisplayMaxDimension;
 
-// How long a command waits for ring space, and then for its answer.
+// How long a command waits for ring space, and then for its answer. Both keep a deadline, as
+// neither waits for the host's work: the ring's room frees as the host's reader takes messages
+// off it into the contexts' lanes, which it does behind no compile, so a ring full for 5 s is a
+// host that stopped reading; and the asks answered within kAnswerTimeoutMs are the display's
+// commands, which the host's display answers on no context's lane, and the kept pipeline
+// answers at the start (seedSharedPipelines), which the host reads from its store before any
+// process runs, a short seed costing only a cold compile later. A wait behind a compile has no
+// deadline (RgfxAnswerWait.hpp).
 constexpr UInt32 kPostTimeoutMs = 5000;
 constexpr UInt32 kAnswerTimeoutMs = 5000;
 // How often the control ring's room line is logged at most, while posts sleep for room: a summary,
@@ -149,7 +160,9 @@ inline UInt32 field32(const volatile UInt8 *payload, UInt32 offset)
 			IOLog("RGFX fb " fmt "\n", ##__VA_ARGS__);                          \
 	} while (0)
 
-// An attribute's call, logged for the first few calls of each (kind, attribute).
+#if defined(__x86_64__)
+// An attribute's call, logged for the first few calls of each (kind, attribute). Its callers, the
+// IOFramebuffer attribute methods, are x86-64's alone.
 void traceAttribute(const char *kind, IOIndex connect, IOSelect attribute, uintptr_t value,
                     IOReturn r)
 {
@@ -181,6 +194,7 @@ void traceAttribute(const char *kind, IOIndex connect, IOSelect attribute, uintp
 	IOLog("RGFX fb %s conn %d '%s' (0x%x) value 0x%lx -> 0x%x\n", kind, static_cast<int>(connect),
 	      cc, attribute, static_cast<unsigned long>(value), r);
 }
+#endif
 #else
 #define FBTRACE(...) do {} while (0)
 #if defined(__x86_64__)
@@ -233,10 +247,13 @@ volatile UInt8 *ReimsGraphics::ring(UInt32 offset) const
 }
 
 // Puts one command on ring 0 if it fits, without blocking: callable with a
-// spin lock held. The doorbell rings only when the host's consumer sleeps.
+// spin lock held. The doorbell rings only when the host's consumer sleeps. A head's
+// commands go on display 0's ring, as do all of the ring's calls below.
 bool ReimsGraphics::tryPost(UInt32 type, const void *message, UInt32 size, UInt64 *seqno,
                             UInt64 *waiterSeqno)
 {
+	if (isHead())
+		return device->tryPost(type, message, size, seqno, waiterSeqno);
 	if (size < kHeaderBytes || size % kMsgAlign || size > kLifecycleMessageMax || !ready)
 		return false;
 	IOSimpleLockLock(submitLock);
@@ -303,6 +320,8 @@ void ReimsGraphics::ringControl()
 IOReturn ReimsGraphics::post(UInt32 type, const void *message, UInt32 size, UInt64 *seqno,
                              UInt64 *waiterSeqno)
 {
+	if (isHead())
+		return device->post(type, message, size, seqno, waiterSeqno);
 	if (size < kHeaderBytes || size % kMsgAlign || size > kLifecycleMessageMax)
 		return kIOReturnBadArgument;
 	uint64_t deadline = 0;
@@ -327,11 +346,13 @@ IOReturn ReimsGraphics::post(UInt32 type, const void *message, UInt32 size, UInt
 
 UInt64 ReimsGraphics::roomMark() const
 {
-	return rgfxRingRoomMark(room);
+	return rgfxRingRoomMark(isHead() ? device->room : room);
 }
 
 bool ReimsGraphics::askForRoom()
 {
+	if (isHead())
+		return device->askForRoom();
 	if (!submitRoom)
 		return false;
 	store32(ring(RGFX_CONTROL_SUBMIT_OFFSET) + kRingProducerWaiting, 1);
@@ -341,6 +362,8 @@ bool ReimsGraphics::askForRoom()
 
 bool ReimsGraphics::waitForRoom(UInt64 mark, uint64_t deadline)
 {
+	if (isHead())
+		return device->waitForRoom(mark, deadline);
 	uint64_t backstop = 0;
 	nanoseconds_to_absolutetime(static_cast<uint64_t>(rgfxRingRoomBackstopUs(submitRoom)) * 1000,
 	                            &backstop);
@@ -374,13 +397,15 @@ bool ReimsGraphics::waitForRoom(UInt64 mark, uint64_t deadline)
 // work loop hands over: thread context only, never on the work loop.
 IOReturn ReimsGraphics::command(UInt32 type, const void *message, UInt32 size)
 {
+	if (isHead())
+		return device->command(type, message, size);
 	uint64_t deadline = 0;
 	clock_interval_to_deadline(kAnswerTimeoutMs, kMillisecondScale, &deadline);
 	// Take a waiter first, so the answer finds this thread by seqno once the message is on the
 	// ring; a free one frees up with the shared array as its event.
 	ControlWaiter *w = nullptr;
 	IOLockLock(stateLock);
-	while (!w) {
+	while (!w && ready) {
 		for (UInt32 i = 0; i < kControlWaiters && !w; i++) {
 			if (!controlWaiters[i].waiting)
 				w = &controlWaiters[i];
@@ -390,7 +415,10 @@ IOReturn ReimsGraphics::command(UInt32 type, const void *message, UInt32 size)
 			break;
 	}
 	if (!w) {
+		const bool up = ready;
 		IOLockUnlock(stateLock);
+		if (!up)
+			return kIOReturnNotReady;
 		IOLog("ReimsGraphics: command %u: every control waiter is taken\n", type);
 		return kIOReturnBusy;
 	}
@@ -404,8 +432,11 @@ IOReturn ReimsGraphics::command(UInt32 type, const void *message, UInt32 size)
 	IOReturn r = post(type, message, size, &s, &w->seqno);
 	IOLockLock(stateLock);
 	while (r == kIOReturnSuccess && !w->done) {
-		if (IOLockSleepDeadline(stateLock, &w->done, deadline, THREAD_UNINT) ==
-		    THREAD_TIMED_OUT && !w->done)
+		if (!ready)
+			r = kIOReturnNotReady;
+		else if (IOLockSleepDeadline(stateLock, &w->done, deadline, THREAD_UNINT) ==
+		             THREAD_TIMED_OUT &&
+		         !w->done)
 			r = kIOReturnTimeout;
 	}
 	UInt32 status = w->status;
@@ -442,24 +473,53 @@ IOReturn ReimsGraphics::postLifecycle(UInt32 type, const void *message, UInt32 s
 		*replyLength = 0;
 	if (!replyType)
 		return post(type, message, size, seqno);
+	// An answer the event handler would drop: no thread waits for it, as none would wake.
+	if (!rgfxLifecycleAnswer(replyType)) {
+		IOLog("ReimsGraphics: lifecycle %u: no event of type %u answers a waiter\n", type,
+		      replyType);
+		return kIOReturnUnsupported;
+	}
 
-	// Take a waiter, so the answer finds this thread once the message is on the ring.
+	// Take a waiter of the ask's kind, so the answer finds this thread once the message is on the
+	// ring. Both waits, for the waiter and for the answer, are in `timeoutMs`'s mode
+	// (RgfxAnswerWait.hpp), and end where the device stops: quiesce wakes them.
 	uint64_t deadline = 0;
-	clock_interval_to_deadline(timeoutMs, kMillisecondScale, &deadline);
+	if (rgfxWaitHasDeadline(timeoutMs))
+		clock_interval_to_deadline(timeoutMs, kMillisecondScale, &deadline);
+	const UInt32 interruptible =
+	    rgfxWaitInterruptible(timeoutMs) ? THREAD_INTERRUPTIBLE : THREAD_UNINT;
+	// Sleeps on `event` under stateLock until woken, or past the deadline where there is one.
+	auto sleepOn = [this, deadline, interruptible](void *event) {
+		const wait_result_t r =
+		    deadline ? IOLockSleepDeadline(stateLock, event, deadline, interruptible)
+		             : IOLockSleep(stateLock, event, interruptible);
+		return r == THREAD_TIMED_OUT     ? kRgfxSleepTimedOut
+		       : r == THREAD_INTERRUPTED ? kRgfxSleepInterrupted
+		                                 : kRgfxSleepWoken;
+	};
+	auto upNow = [this] { return answers(); };
+	const RgfxWaiterKind kind = rgfxWaiterKind(type);
 	LifecycleWaiter *w = nullptr;
 	IOLockLock(stateLock);
-	while (!w) {
-		for (UInt32 i = 0; i < kLifecycleWaiters && !w; i++) {
-			if (lifecycleWaiters[i].replyType == 0)
-				w = &lifecycleWaiters[i];
-		}
-		if (!w && IOLockSleepDeadline(stateLock, lifecycleWaiters, deadline, THREAD_UNINT) ==
-		              THREAD_TIMED_OUT)
-			break;
-	}
-	if (!w) {
+	const RgfxWaitEnd took = rgfxAwait(
+	    [this, kind, &w] {
+		    const int32_t at = rgfxFreeWaiter(
+		        kind, [this](uint32_t i) { return lifecycleWaiters[i].replyType == 0; });
+		    w = at >= 0 ? &lifecycleWaiters[at] : nullptr;
+		    return w != nullptr;
+	    },
+	    upNow, [&sleepOn, this] { return sleepOn(lifecycleWaiters); });
+	// No waiter, the message not posted: kIOReturnBusy where the wait for one ended at its
+	// deadline or at the thread's abort, so the caller never takes it for a message posted and
+	// unanswered (kIOReturnTimeout, kIOReturnAborted below).
+	if (took != kRgfxWaitAnswered) {
 		IOLockUnlock(stateLock);
-		IOLog("ReimsGraphics: lifecycle %u: every waiter is taken\n", type);
+		if (took == kRgfxWaitStopped)
+			return kIOReturnNotReady;
+		static char untaken;
+		if (rgfxFirstCalls(&untaken, (static_cast<UInt64>(type) << 32) | took, 1))
+			IOLog("ReimsGraphics: lifecycle %u: every waiter of its kind is taken, %s\n", type,
+			      took == kRgfxWaitTimedOut ? "past its deadline" : "and its thread aborted");
 		return kIOReturnBusy;
 	}
 	w->seqno = 0;
@@ -479,11 +539,9 @@ IOReturn ReimsGraphics::postLifecycle(UInt32 type, const void *message, UInt32 s
 	// Each waiter sleeps on its own `done`, so an answer wakes only the thread it is for, not
 	// every waiter (which, with many in flight, would herd on stateLock and starve the work loop
 	// that delivers the answers). The free event below stays the shared array, a slot's seekers'.
-	while (r == kIOReturnSuccess && !w->done) {
-		if (IOLockSleepDeadline(stateLock, &w->done, deadline, THREAD_UNINT) ==
-		    THREAD_TIMED_OUT && !w->done)
-			r = kIOReturnTimeout;
-	}
+	if (r == kIOReturnSuccess)
+		r = rgfxWaitReturn(rgfxAwait([w] { return w->done; }, upNow,
+		                             [&sleepOn, w] { return sleepOn(&w->done); }));
 	if (r == kIOReturnSuccess) {
 		UInt32 n = w->length < replyCapacity ? w->length : replyCapacity;
 		memcpy(reply, w->reply, n);
@@ -495,9 +553,15 @@ IOReturn ReimsGraphics::postLifecycle(UInt32 type, const void *message, UInt32 s
 	w->seed = false;
 	IOLockWakeup(stateLock, lifecycleWaiters, false);
 	IOLockUnlock(stateLock);
+	// Once per command type and end a boot (docs/conventions.md).
 	static char unanswered;
-	if (r == kIOReturnTimeout && rgfxFirstCalls(&unanswered, type, 1))
-		IOLog("ReimsGraphics: lifecycle %u (seqno %llu): no answer\n", type, s);
+	if ((r == kIOReturnTimeout || r == kIOReturnAborted || r == kIOReturnNotReady) &&
+	    rgfxFirstCalls(&unanswered, (static_cast<UInt64>(type) << 32) | static_cast<UInt32>(r),
+	                   1))
+		IOLog("ReimsGraphics: lifecycle %u (seqno %llu): no answer: %s\n", type, s,
+		      r == kIOReturnTimeout   ? "its deadline passed"
+		      : r == kIOReturnAborted ? "its thread was aborted"
+		                              : "the device stopped");
 	if (seqno)
 		*seqno = s;
 	return r;
@@ -528,23 +592,37 @@ IOReturn ReimsGraphics::takeDeferred(UInt32 context, UInt64 waitFor, UInt32 time
                                      UInt32 capacity, UInt32 *length, UInt32 *count)
 {
 	uint64_t deadline = 0;
-	clock_interval_to_deadline(timeoutMs, kMillisecondScale, &deadline);
-	IOReturn r = kIOReturnSuccess;
+	if (rgfxWaitHasDeadline(timeoutMs))
+		clock_interval_to_deadline(timeoutMs, kMillisecondScale, &deadline);
+	const UInt32 interruptible =
+	    rgfxWaitInterruptible(timeoutMs) ? THREAD_INTERRUPTIBLE : THREAD_UNINT;
 	IOLockLock(stateLock);
-	while (waitFor != 0 &&
-	       deferredAnswers.state(context, waitFor) == DeferredAnswers::kWaiting) {
-		if (IOLockSleepDeadline(stateLock, &deferredAnswers, deadline, THREAD_UNINT) ==
-		        THREAD_TIMED_OUT &&
-		    deferredAnswers.state(context, waitFor) == DeferredAnswers::kWaiting) {
-			r = kIOReturnTimeout;
-			break;
-		}
-	}
+	const RgfxWaitEnd end = rgfxAwait(
+	    [this, context, waitFor] {
+		    return waitFor == 0 ||
+		           deferredAnswers.state(context, waitFor) != DeferredAnswers::kWaiting;
+	    },
+	    [this] { return answers(); },
+	    [this, deadline, interruptible] {
+		    const wait_result_t r =
+		        deadline
+		            ? IOLockSleepDeadline(stateLock, &deferredAnswers, deadline, interruptible)
+		            : IOLockSleep(stateLock, &deferredAnswers, interruptible);
+		    return r == THREAD_TIMED_OUT     ? kRgfxSleepTimedOut
+		           : r == THREAD_INTERRUPTED ? kRgfxSleepInterrupted
+		                                     : kRgfxSleepWoken;
+	    });
 	*length = deferredAnswers.take(context, out, capacity, count);
 	IOLockUnlock(stateLock);
-	if (r == kIOReturnTimeout)
-		IOLog("ReimsGraphics: context %u: no answer to its deferred create (seqno %llu)\n",
-		      context, waitFor);
+	const IOReturn r = rgfxWaitReturn(end);
+	// Once per end a boot (docs/conventions.md).
+	static char unanswered;
+	if (r != kIOReturnSuccess && rgfxFirstCalls(&unanswered, static_cast<UInt32>(r), 1))
+		IOLog("ReimsGraphics: context %u: no answer to its deferred create (seqno %llu): %s\n",
+		      context, waitFor,
+		      r == kIOReturnTimeout   ? "its deadline passed"
+		      : r == kIOReturnAborted ? "its thread was aborted"
+		                              : "the device stopped");
 	return r;
 }
 
@@ -622,6 +700,10 @@ void ReimsGraphics::seedSharedPipelines()
 
 void ReimsGraphics::kickWorkLoop()
 {
+	if (isHead()) {
+		device->kickWorkLoop();
+		return;
+	}
 	if (kick)
 		kick->interruptOccurred(nullptr, nullptr, 0);
 }
@@ -721,11 +803,18 @@ IOReturn ReimsGraphics::wranglerMessage(void *target, void *, UInt32 type, IOSer
 	return kIOReturnSuccess;
 }
 
+// The wrangler's power is every display's: display 0's framebuffer sets each head's panel too.
 bool ReimsGraphics::wantPanel(bool lit)
 {
 	IOSimpleLockLock(interruptLock);
-	const bool changed = panelWanted != lit;
+	bool changed = panelWanted != lit;
 	panelWanted = lit;
+	for (UInt32 i = 1; i < RGFX_DISPLAYS_MAX; i++) {
+		if (ReimsGraphics *head = heads[i]) {
+			changed = changed || head->panelWanted != lit;
+			head->panelWanted = lit;
+		}
+	}
 	IOSimpleLockUnlock(interruptLock);
 	if (changed)
 		kickWorkLoop();
@@ -737,6 +826,22 @@ bool ReimsGraphics::wantPanel(bool lit)
 void ReimsGraphics::serviceAction(OSObject *owner, IOInterruptEventSource *, int)
 {
 	static_cast<ReimsGraphics *>(owner)->service();
+}
+
+// At primary interrupt context, as each interrupt of the vector arrives, with interrupts disabled:
+// the accelerator looks at its queues' completion rings and wakes their clients' completion
+// threads, which then run beside the work loop's pass instead of after it. Every interrupt still
+// goes on to that pass (true), which runs as it did without the filter.
+bool ReimsGraphics::filterAction(OSObject *owner, IOFilterInterruptEventSource *)
+{
+	ReimsGraphics *self = static_cast<ReimsGraphics *>(owner);
+	if (__atomic_load_n(&self->ready, __ATOMIC_ACQUIRE) && self->queueFilterLock) {
+		IOSimpleLockLock(self->queueFilterLock);
+		if (self->queueFilter)
+			self->queueFilter(self->queueFilterTarget);
+		IOSimpleLockUnlock(self->queueFilterLock);
+	}
+	return true;
 }
 
 // Drains the completion ring, then arms its interrupt and looks again, so an
@@ -768,37 +873,85 @@ void ReimsGraphics::service()
 		queues->release();
 	}
 
+	// Each display's, display 0's first.
+	ReimsGraphics *fbs[RGFX_DISPLAYS_MAX];
+	const UInt32 n = copyDisplays(fbs);
+	for (UInt32 i = 0; i < n; i++)
+		serviceDisplay(fbs[i]);
+	releaseDisplays(fbs, n);
+	if (refreshes.wanted()) {
+		UInt64 seqno = 0;
+		RgfxGetDisplays getDisplays = {};
+		if (tryPost(RGFX_CMD_GET_DISPLAYS, &getDisplays, sizeof(getDisplays), &seqno))
+			refreshes.posted(seqno);
+	}
+}
+
+void ReimsGraphics::serviceDisplay(ReimsGraphics *fb)
+{
 	IOSimpleLockLock(interruptLock);
 	Interrupt late = {};
-	if (displayChange.armed(connect.enabled && connect.proc))
-		late = connect;
-	bool want = vblankWanted || pipes.anyVblank();
-	const bool panel = panelWanted;
+	if (fb->displayChange.armed(fb->connect.enabled && fb->connect.proc))
+		late = fb->connect;
+	bool want = fb->vblankWanted || fb->pipes.anyVblank();
+	const bool panel = fb->panelWanted;
 	IOSimpleLockUnlock(interruptLock);
 	if (late.proc)
 		late.proc(late.target, late.ref);
-	if (want != vblankSent) {
+	if (want != fb->vblankSent) {
 		RgfxSetVblank v = {};
-		v.display = displayId;
+		v.display = fb->displayId;
 		v.enabled = want ? 1u : 0u;
 		if (tryPost(RGFX_CMD_SET_VBLANK, &v, sizeof(v), nullptr))
-			vblankSent = want;
+			fb->vblankSent = want;
 	}
-	if (rgfxPanelToSend(displayPowerTaken, panel, panelTold)) {
+	if (rgfxPanelToSend(displayPowerTaken, panel, fb->panelTold)) {
 		RgfxSetDisplayPower p = {};
-		p.display = displayId;
+		p.display = fb->displayId;
 		p.on = panel ? 1u : 0u;
 		if (tryPost(RGFX_CMD_SET_DISPLAY_POWER, &p, sizeof(p), nullptr))
-			panelTold = panel;
+			fb->panelTold = panel;
 	}
-	if (refreshWanted) {
-		UInt64 seqno = 0;
-		RgfxGetDisplays getDisplays = {};
-		if (tryPost(RGFX_CMD_GET_DISPLAYS, &getDisplays, sizeof(getDisplays), &seqno)) {
-			refreshWanted = false;
-			refreshSeqno = seqno;
+}
+
+UInt32 ReimsGraphics::copyDisplays(ReimsGraphics **out)
+{
+	UInt32 n = 0;
+	retain();
+	out[n++] = this;
+	IOSimpleLockLock(interruptLock);
+	for (UInt32 i = 1; i < RGFX_DISPLAYS_MAX; i++) {
+		if (ReimsGraphics *head = heads[i]) {
+			head->retain();
+			out[n++] = head;
 		}
 	}
+	IOSimpleLockUnlock(interruptLock);
+	return n;
+}
+
+void ReimsGraphics::releaseDisplays(ReimsGraphics **fbs, UInt32 n)
+{
+	for (UInt32 i = 0; i < n; i++)
+		fbs[i]->release();
+}
+
+ReimsGraphics *ReimsGraphics::copyDisplay(UInt32 display)
+{
+	if (isHead())
+		return device->copyDisplay(display);
+	if (display == 0) {
+		retain();
+		return this;
+	}
+	if (display >= RGFX_DISPLAYS_MAX || !interruptLock)
+		return nullptr;
+	IOSimpleLockLock(interruptLock);
+	ReimsGraphics *head = heads[display];
+	if (head)
+		head->retain();
+	IOSimpleLockUnlock(interruptLock);
+	return head;
 }
 
 // The completion ring drained, then its interrupt armed and the ring looked at again, so an event
@@ -906,7 +1059,6 @@ void ReimsGraphics::drainEvents(UInt64 end)
 
 void ReimsGraphics::handleEvent(UInt32 type, UInt64 seqno, const volatile UInt8 *payload, UInt32 size)
 {
-	Interrupt fire = {};
 	switch (type) {
 	case RGFX_EVT_COMPLETE: {
 		if (answerLifecycle(type, seqno, payload, size))
@@ -926,21 +1078,28 @@ void ReimsGraphics::handleEvent(UInt32 type, UInt64 seqno, const volatile UInt8 
 				return;
 		}
 		answer(seqno, status);
-		// Every pipe client: the one whose transaction this answers takes it, at the time of
-		// the refresh the host answered in.
-		UInt64 shown = clockAbsolute(vblankClock.shownAt(clockNs(mach_absolute_time())));
-		OSObject *clients[kMaxPipeClients];
-		IOSimpleLockLock(interruptLock);
-		UInt32 n = pipes.all(clients);
-		PipePresentHook hook = pipePresentHook;
-		for (UInt32 i = 0; i < n; i++)
-			clients[i]->retain();
-		IOSimpleLockUnlock(interruptLock);
-		for (UInt32 i = 0; i < n; i++) {
-			if (hook)
-				hook(clients[i], seqno, status, shown);
-			clients[i]->release();
+		// Every pipe client of every display: the one whose transaction this answers takes it,
+		// at the time of the refresh of its display the host answered in.
+		const UInt64 nowNs = clockNs(mach_absolute_time());
+		ReimsGraphics *fbs[RGFX_DISPLAYS_MAX];
+		const UInt32 displays = copyDisplays(fbs);
+		for (UInt32 d = 0; d < displays; d++) {
+			ReimsGraphics *fb = fbs[d];
+			UInt64 shown = clockAbsolute(fb->vblankClock.shownAt(nowNs));
+			OSObject *clients[kMaxPipeClients];
+			IOSimpleLockLock(interruptLock);
+			UInt32 n = fb->pipes.all(clients);
+			PipePresentHook hook = fb->pipePresentHook;
+			for (UInt32 i = 0; i < n; i++)
+				clients[i]->retain();
+			IOSimpleLockUnlock(interruptLock);
+			for (UInt32 i = 0; i < n; i++) {
+				if (hook)
+					hook(clients[i], seqno, status, shown);
+				clients[i]->release();
+			}
 		}
+		releaseDisplays(fbs, displays);
 		// The display shows a surface from this answer: the boot screen under it, black, once.
 		if (status == RGFX_STATUS_OK && !bootScreenCleared &&
 		    seqno == __atomic_load_n(&bootScreenSeqno, __ATOMIC_ACQUIRE)) {
@@ -951,49 +1110,67 @@ void ReimsGraphics::handleEvent(UInt32 type, UInt64 seqno, const volatile UInt8 
 	}
 	case RGFX_EVT_DISPLAYS: {
 		answer(seqno, parseDisplays(payload, size));
-		if (seqno != refreshSeqno)
+		const UInt32 refreshed = refreshes.answered(seqno);
+		if (!refreshed)
 			return;
 		// The refresh a DISPLAY_CHANGED asked for: now IOFramebuffer
 		// senses the connection again, or once it has its connect interrupt
-		// registered and on (RgfxDisplayModes.hpp, RgfxConnectChange).
-		refreshSeqno = 0;
+		// registered and on (RgfxDisplayModes.hpp, RgfxConnectChange), on
+		// each display the refresh was for.
 #if defined(__arm64e__)
 		// On arm64 a list that changed the modes is republished, off this work loop, and the
-		// processes told (republishMobileDisplay).
+		// processes told (republishMobileDisplay): display 0's, and each head's while it is in the
+		// table, which its stop takes it out of before it waits for its call (stopHead).
 		if (__atomic_exchange_n(&mobileListChanged, false, __ATOMIC_RELAXED) && mobileChangeCall &&
 		    hasStarted())
 			thread_call_enter(mobileChangeCall);
-#endif
 		IOSimpleLockLock(interruptLock);
-		if (displayChange.changed(connect.enabled && connect.proc))
-			fire = connect;
+		for (UInt32 i = 1; i < RGFX_DISPLAYS_MAX; i++) {
+			ReimsGraphics *head = heads[i];
+			if (head && __atomic_exchange_n(&head->mobileListChanged, false, __ATOMIC_RELAXED) &&
+			    head->mobileChangeCall && head->hasStarted())
+				thread_call_enter(head->mobileChangeCall);
+		}
 		IOSimpleLockUnlock(interruptLock);
-		break;
+#endif
+		ReimsGraphics *fbs[RGFX_DISPLAYS_MAX];
+		const UInt32 displays = copyDisplays(fbs);
+		Interrupt fires[RGFX_DISPLAYS_MAX] = {};
+		IOSimpleLockLock(interruptLock);
+		for (UInt32 d = 0; d < displays; d++) {
+			ReimsGraphics *fb = fbs[d];
+			const UInt32 index = fb == this ? 0 : fb->displayId;
+			if ((refreshed & (1u << index)) &&
+			    fb->displayChange.changed(fb->connect.enabled && fb->connect.proc))
+				fires[d] = fb->connect;
+		}
+		IOSimpleLockUnlock(interruptLock);
+		for (UInt32 d = 0; d < displays; d++) {
+			if (fires[d].enabled && fires[d].proc)
+				fires[d].proc(fires[d].target, fires[d].ref);
+		}
+		releaseDisplays(fbs, displays);
+		return;
 	}
 	case RGFX_EVT_DISPLAY_CHANGED:
-		refreshWanted = true;
+		// A refresh for the display it names (rgfxEventDisplay).
+		refreshes.changed(drivenIndex(rgfxEventDisplay(payload, size)));
 		return;
 	case RGFX_EVT_SUBMIT_ROOM:
 		// The host took from the control ring after a post set its producer_waiting: the pass
 		// that drains this wakes the posts waiting for room (service). Counted for the room line.
 		__atomic_fetch_add(&roomRecords, 1, __ATOMIC_RELAXED);
 		return;
-	case RGFX_EVT_PIPELINE_REFLECTION:
-	case RGFX_EVT_SIZE_AND_ALIGN:
-	case RGFX_EVT_SAMPLER_STATE:
-	case RGFX_EVT_ICB_STATE:
-	case RGFX_EVT_SHARED_EVENT_VALUE:
-	case RGFX_EVT_RATE_MAP_STATE:
-	case RGFX_EVT_RATE_MAP_ANSWER:
-	case RGFX_EVT_FUNCTION_POINTER_STATE:
-		answerLifecycle(type, seqno, payload, size);
-		return;
 	case RGFX_EVT_VBLANK: {
+		// The refresh of the display it names (rgfxEventDisplay): its framebuffer's.
+		ReimsGraphics *fb = copyDisplay(drivenIndex(rgfxEventDisplay(payload, size)));
+		if (!fb)
+			return;
 		OSObject *clients[kMaxPipeClients];
 		IOSimpleLockLock(interruptLock);
-		fire = vblank;
-		UInt32 n = pipes.wantingVblank(clients);
-		PipeVblankHook hook = pipeVblankHook;
+		const Interrupt fire = fb->vblank;
+		UInt32 n = fb->pipes.wantingVblank(clients);
+		PipeVblankHook hook = fb->pipeVblankHook;
 		for (UInt32 i = 0; i < n; i++)
 			clients[i]->retain();
 		IOSimpleLockUnlock(interruptLock);
@@ -1009,38 +1186,156 @@ void ReimsGraphics::handleEvent(UInt32 type, UInt64 seqno, const volatile UInt8 
 			UInt32 lo = readRegister(RGFX_REG_HOST_TIME_LO);
 			UInt64 after = clockNs(mach_absolute_time());
 			UInt32 hiAgain = readRegister(RGFX_REG_HOST_TIME_HI);
-			vblankClock.reading(before, RgfxVblankClock::hostTime(hi, lo, hiAgain), after);
+			fb->vblankClock.reading(before, RgfxVblankClock::hostTime(hi, lo, hiAgain), after);
 			// Where the bundle stamps its command buffers (GUEST_TIMES), the held reading's
 			// offset and bound go in ring 0's header for the host: the offset, then the bound
 			// with release, which the host reads first.
 			int64_t offset = 0;
 			uint64_t bound = 0;
-			if (guestTimes && vblankClock.offsetAt(after, &offset, &bound)) {
+			if (guestTimes && fb->vblankClock.offsetAt(after, &offset, &bound)) {
 				volatile UInt8 *header = ring(RGFX_CONTROL_SUBMIT_OFFSET);
 				store64(header + kRingGuestClockOffset, static_cast<UInt64>(offset));
 				store32(header + kRingGuestClockBound, RgfxVblankClock::headerBound(bound));
 			}
 		}
 		UInt64 time = clockAbsolute(
-		    size >= 24 ? vblankClock.vblank(count,
-		                                    *reinterpret_cast<const volatile UInt64 *>(payload + 16),
-		                                    now)
+		    size >= 24 ? fb->vblankClock.vblank(count,
+		                                        *reinterpret_cast<const volatile UInt64 *>(payload + 16),
+		                                        now)
 		               : now);
-		UInt64 next =
-		    clockAbsolute(size >= 24 ? vblankClock.next() : now + RgfxVblankClock::kDefaultPeriodNs);
+		UInt64 next = clockAbsolute(size >= 24 ? fb->vblankClock.next()
+		                                       : now + RgfxVblankClock::kDefaultPeriodNs);
 		for (UInt32 i = 0; i < n; i++) {
 			if (hook)
 				hook(clients[i], count, time, next);
 			clients[i]->release();
 		}
-		break;
-	}
-	default:
+		if (fire.enabled && fire.proc)
+			fire.proc(fire.target, fire.ref);
+		fb->release();
 		return;
 	}
-	if (fire.enabled && fire.proc)
-		fire.proc(fire.target, fire.ref);
+	case RGFX_EVT_POINTER_MOTION:
+		// The host's pointer drives the guest's own mouse (RgfxPointerDevice.hpp).
+		pointerMotion(payload, size);
+		return;
+#if defined(__x86_64__)
+	case RGFX_EVT_SCROLL:
+		// The host's scrolling scrolls the guest's own mouse (RgfxPointerMotion.hpp).
+		pointerScroll(payload, size);
+		return;
+#endif
+#if defined(__arm64e__)
+	case RGFX_EVT_VT_MESSAGE:
+		// The host's side's message, for the guest's VideoToolbox (RgfxVtService.hpp).
+		vtMessage(payload, size);
+		return;
+	case RGFX_EVT_VT_RING:
+		// The host's side's messages in the VideoToolbox ring, through the count the event
+		// carries, at the event's place among the others (RgfxVtRing.hpp).
+		vtRing(payload, size);
+		return;
+#endif
+	case RGFX_EVT_POINTER_OVER:
+		// The host's pointer is over another display: the cursor goes there
+		// (ReimsGraphicsPointer.cpp).
+		pointerOver(payload, size);
+		return;
+	default:
+		// The creates' and queries' answers, a POOL_TAKE's POOL_BLOCK, a PRIVATE_TAKE's
+		// PRIVATE_BLOCK, and on arm64e a VT_MESSAGE's VT_STATUS (RgfxVtService.hpp): each for the
+		// thread that waits for it (RgfxLifecycleAnswers.hpp).
+		if (rgfxLifecycleAnswer(type))
+			answerLifecycle(type, seqno, payload, size);
+		return;
+	}
 }
+
+// Display 0's, once its start is done: the guest's own mouse, where the host took
+// POINTER_MOTION and none is up yet (a start after a reset keeps the one it has).
+void ReimsGraphics::startPointerDevice()
+{
+	if (!pointerMotionTaken || __atomic_load_n(&pointerDevice, __ATOMIC_ACQUIRE))
+		return;
+#if defined(__x86_64__)
+	RgfxPointerDevice *made = RgfxPointerDevice::withProvider(this, false);
+#else
+	RgfxPointerDevice *made = RgfxPointerDevice::withProvider(this);
+#endif
+	if (!made) {
+		IOLog("ReimsGraphics: the guest's mouse for POINTER_MOTION did not start\n");
+		return;
+	}
+	__atomic_store_n(&pointerDevice, made, __ATOMIC_RELEASE);
+	IOLog("ReimsGraphics: the guest's mouse for POINTER_MOTION is up\n");
+#if defined(__x86_64__)
+	// The host's scrolling goes to it from here, sideways included, until the next reset: a
+	// wheel's notches to the mouse, and a touchpad's distance to the scroller where it is up, as
+	// the mouse's notches where it is not.
+	RgfxPointerDevice *scroller = RgfxPointerDevice::withProvider(this, true);
+	if (!scroller)
+		IOLog("ReimsGraphics: the guest's scroller did not start: the mouse takes its scrolling\n");
+	__atomic_store_n(&scrollerDevice, scroller, __ATOMIC_RELEASE);
+	RgfxScrollDevices devices = {};
+	devices.devices = RGFX_SCROLL_DEVICE_WHEEL | (scroller ? RGFX_SCROLL_DEVICE_PRECISE : 0);
+	if (post(RGFX_CMD_SCROLL_DEVICES, &devices, sizeof(devices), nullptr) != kIOReturnSuccess)
+		IOLog("ReimsGraphics: SCROLL_DEVICES was not sent: the tablet keeps the scrolling\n");
+#endif
+}
+
+// Display 0's stop, once the work loop hands the device nothing more: the device stops and goes.
+void ReimsGraphics::stopPointerDevice()
+{
+#if defined(__x86_64__)
+	if (RgfxPointerDevice *scroller =
+	        __atomic_exchange_n(&scrollerDevice, nullptr, __ATOMIC_ACQ_REL)) {
+		scroller->terminate();
+		scroller->release();
+	}
+#endif
+	RgfxPointerDevice *mouse = __atomic_exchange_n(&pointerDevice, nullptr, __ATOMIC_ACQ_REL);
+	if (!mouse)
+		return;
+	mouse->terminate();
+	mouse->release();
+}
+
+// handleEvent's POINTER_MOTION, on the device's work loop: its reports to the guest's mouse.
+void ReimsGraphics::pointerMotion(const volatile UInt8 *payload, UInt32 size)
+{
+	RgfxMotion motion = {};
+	RgfxPointerDevice *mouse = __atomic_load_n(&pointerDevice, __ATOMIC_ACQUIRE);
+	if (!mouse || !rgfxPointerMotionRead(payload, size, &motion)) {
+		static char unread;
+		if (rgfxFirstCalls(&unread, size, 1))
+			IOLog("ReimsGraphics: a POINTER_MOTION of %u bytes moves nothing%s\n", size,
+			      mouse ? "" : " (no mouse is up)");
+		return;
+	}
+	mouse->post(motion);
+}
+
+#if defined(__x86_64__)
+// handleEvent's SCROLL, on the device's work loop: its notches to the guest's mouse, and its
+// distance to the scroller.
+void ReimsGraphics::pointerScroll(const volatile UInt8 *payload, UInt32 size)
+{
+	RgfxScrolled scrolled = {};
+	RgfxPointerDevice *mouse = __atomic_load_n(&pointerDevice, __ATOMIC_ACQUIRE);
+	if (!mouse || !rgfxScrollRead(payload, size, &scrolled)) {
+		static char unread;
+		if (rgfxFirstCalls(&unread, size, 1))
+			IOLog("ReimsGraphics: a SCROLL of %u bytes scrolls nothing%s\n", size,
+			      mouse ? "" : " (no mouse is up)");
+		return;
+	}
+	if (scrolled.notchesUp || scrolled.notchesRight)
+		mouse->scroll(scrolled);
+	RgfxPointerDevice *scroller = __atomic_load_n(&scrollerDevice, __ATOMIC_ACQUIRE);
+	if (scroller && (scrolled.fineUp || scrolled.fineRight))
+		scroller->scrollFine(scrolled);
+}
+#endif
 
 // Hands a lifecycle message's answer to its waiting thread, or keeps a deferred create's for its
 // process: false where neither waits for an answer of this type to `seqno`.
@@ -1132,85 +1427,72 @@ void ReimsGraphics::answer(UInt64 seqno, UInt32 status)
 	IOLockUnlock(stateLock);
 }
 
-// Takes the display's modes from a DISPLAYS answer, and where the host took
-// DISPLAY_SCALE its screen's scale, the record after the display's. The
-// driver's display is the first listed when it starts, and the display of
-// that id after; a list without it leaves the display disconnected with its
-// modes. Modes the scanout space cannot hold are left out. A list that
-// changes the modes or the scale makes the next server connection drop the
-// mode configuration the last one left (newUserClient), and on arm64 the
-// display published again, its density with it. Returns the answer's status.
+// Takes the displays' modes from a DISPLAYS answer (RgfxDisplayTable.hpp, rgfxListDisplays), and
+// where the host took DISPLAY_SCALE each one's host screen's scale, the record after its own, into
+// display 0's framebuffer and each head's (takeListing). Where the framebuffer took MULTI_DISPLAY,
+// the start's first answer fixes how many displays the kext drives. Returns the answer's status.
 UInt32 ReimsGraphics::parseDisplays(const volatile UInt8 *payload, UInt32 size)
 {
-	if (size < sizeof(uint32_t))
+	RgfxListedDisplay listed[RGFX_DISPLAYS_MAX];
+	UInt32 count = 0, stored = 0;
+	if (!rgfxListDisplays(payload, size, displayScaleTaken, listed, RGFX_DISPLAYS_MAX, &count,
+	                      &stored))
 		return kStatusUnreadable;
-	UInt32 count = field32(payload, 0);
-	// The first display record follows count, past the message header.
-	UInt32 offset = RGFX_DISPLAYS_ENTRIES_OFFSET - kHeaderBytes;
-
+	ReimsGraphics *fbs[RGFX_DISPLAYS_MAX];
+	const UInt32 n = copyDisplays(fbs);
 	IOLockLock(stateLock);
-	bool found = false;
-	UInt32 id = 0, isConnected = 0, preferred = 0, listed = 0, listAt = 0, scale = 0;
-	const UInt32 scaleBytes = displayScaleTaken ? sizeof(RgfxDisplayScale) : 0;
-	for (UInt32 i = 0; i < count; i++) {
-		if (size - offset < sizeof(RgfxDisplayEntry) + scaleBytes) {
-			IOLockUnlock(stateLock);
-			return kStatusUnreadable;
-		}
-		UInt32 did = field32(payload, offset);
-		UInt32 n = field32(payload, offset + 12);
-		UInt32 at = offset + sizeof(RgfxDisplayEntry) + scaleBytes;
-		if (static_cast<UInt64>(n) * sizeof(RgfxModeEntry) > size - at) {
-			IOLockUnlock(stateLock);
-			return kStatusUnreadable;
-		}
-		if (!found && (!haveDisplay || did == displayId)) {
-			found = true;
-			id = did;
-			isConnected = field32(payload, offset + 4);
-			preferred = field32(payload, offset + 8);
-			listed = n;
-			listAt = at;
-			if (scaleBytes)
-				scale = field32(payload, offset + sizeof(RgfxDisplayEntry));
-		}
-		offset = at + n * sizeof(RgfxModeEntry);
-	}
-	if (!found) {
-		connected = false;
-		IOLockUnlock(stateLock);
-		return 0;
-	}
+	if (!displayCount)
+		displayCount = rgfxDisplaysDriven(multiDisplayTaken, count);
+	for (UInt32 i = 0; i < n; i++)
+		fbs[i]->takeListing(listed, stored, payload);
+	IOLockUnlock(stateLock);
+	releaseDisplays(fbs, n);
+	return 0;
+}
 
+// This framebuffer's display of those listed: display 0's is the first listed when it starts,
+// and the display of that id after; a head's, its display's id. A list without it leaves the
+// display disconnected with its modes. Modes its scanout room cannot hold are left out. A list
+// that changes the modes or the scale makes the next server connection drop the mode
+// configuration the last one left (newUserClient), and on arm64 the display published again,
+// its density with it.
+void ReimsGraphics::takeListing(const RgfxListedDisplay *listed, UInt32 n,
+                                const volatile UInt8 *payload)
+{
+	const int at = haveDisplay || isHead() ? rgfxFindListed(listed, n, displayId) : (n ? 0 : -1);
+	if (at < 0) {
+		connected = false;
+		return;
+	}
+	const RgfxListedDisplay &d = listed[at];
 	Mode fresh[kMaxModes];
 	UInt32 freshCount = 0, freshPreferred = kMaxModes;
 	UInt64 limit = scanoutLimit();
-	for (UInt32 j = 0; j < listed && freshCount < kMaxModes; j++) {
-		UInt32 at = listAt + j * sizeof(RgfxModeEntry);
-		Mode m = {0, field32(payload, at), field32(payload, at + 4), field32(payload, at + 8)};
+	for (UInt32 j = 0; j < d.modeCount && freshCount < kMaxModes; j++) {
+		UInt32 entry = d.modesAt + j * sizeof(RgfxModeEntry);
+		Mode m = {0, field32(payload, entry), field32(payload, entry + 4),
+		          field32(payload, entry + 8)};
 		if (!m.width || !m.height || m.width > kMaxDimension || m.height > kMaxDimension ||
 		    static_cast<UInt64>(strideFor(m.width)) * m.height > limit) {
 			IOLog("ReimsGraphics: display %u: mode %ux%u left out: the region cannot hold it\n",
-			      id, m.width, m.height);
+			      d.id, m.width, m.height);
 			continue;
 		}
-		if (j == preferred)
+		if (j == d.preferred)
 			freshPreferred = freshCount;
 		fresh[freshCount++] = m;
 	}
 	haveDisplay = true;
-	displayId = id;
-	connected = isConnected != 0;
-	const bool rescaled = scale != displayScale;
-	displayScale = scale;
+	displayId = d.id;
+	connected = d.connected != 0;
+	const bool rescaled = d.scale != displayScale;
+	displayScale = d.scale;
 	const bool changed = modeSet.take(fresh, freshCount, freshPreferred) || rescaled;
 	if (changed)
 		modeConfig.listChanged();
 #if defined(__arm64e__)
 	mobileListChanged = changed;
 #endif
-	IOLockUnlock(stateLock);
-	return 0;
 }
 
 // MARK: - Modes and scanout
@@ -1267,10 +1549,16 @@ UInt32 ReimsGraphics::strideFor(UInt32 width)
 }
 
 // The scanout buffer's room: RGFX_SCANOUT_SPAN at the guest's allocations, before the
-// accelerator's blocks (RgfxScanoutOwner.hpp), so no mode reaches a process's memory.
+// accelerator's blocks (RgfxScanoutOwner.hpp), so no mode reaches a process's memory; with several
+// displays, this framebuffer's display's share of it (RgfxDisplayTable.hpp, rgfxDisplayRoom).
+RgfxRoom ReimsGraphics::scanoutRoom() const
+{
+	return rgfxDisplayRoom(regionSize, kCursorSlot, isHead() ? displayId : 0, drivenDisplays());
+}
+
 UInt64 ReimsGraphics::scanoutLimit() const
 {
-	return rgfxScanoutRoom(regionSize, kCursorSlot);
+	return scanoutRoom().length;
 }
 
 // The boot screen, black: the logo and progress bar the firmware and the kernel's console drew
@@ -1303,17 +1591,46 @@ void ReimsGraphics::clearBootScreen()
 	      displayId, length);
 }
 
+// The display's whole room, as the VRAM range gives it, through a write-back mapping: the mode
+// the processes' windows and the locks map the scanout in, as the accelerator zeroes a block
+// before a window maps it (RgfxBlockZero.hpp). Once per new owner, so its time is logged each
+// time, the mapping's (made and taken down) apart from the stores'.
+bool ReimsGraphics::zeroScanoutRoom()
+{
+	const RgfxRoom own = scanoutRoom();
+	if (!region || !own.length)
+		return true;
+	const UInt64 made = mach_absolute_time();
+	IOMemoryMap *map = region->createMappingInTask(
+	    kernel_task, 0, kIOMapAnywhere | kIOMapCopybackCache, own.offset, own.length);
+	if (!map) {
+		IOLog("ReimsGraphics: display %u: the scanout's room was not zeroed: no mapping of it\n",
+		      displayId);
+		return false;
+	}
+	const UInt64 mapped = mach_absolute_time();
+	bzero(reinterpret_cast<void *>(map->getVirtualAddress()), static_cast<size_t>(own.length));
+	const UInt64 stored = mach_absolute_time();
+	map->release();
+	const UInt64 mapNs = clockNs(mapped - made) + clockNs(mach_absolute_time() - stored);
+	IOLog("ReimsGraphics: display %u: the scanout's room zeroed for its new owner: %llu KiB, "
+	      "%llu us mapping, %llu us stores\n",
+	      displayId, own.length >> 10, mapNs / 1000, clockNs(stored - mapped) / 1000);
+	return true;
+}
+
 IOReturn ReimsGraphics::setScanout(const Mode &mode)
 {
 	UInt32 stride = strideFor(mode.width);
-	if (static_cast<UInt64>(stride) * mode.height > scanoutLimit())
+	const RgfxRoom own = scanoutRoom();
+	if (static_cast<UInt64>(stride) * mode.height > own.length)
 		return kIOReturnNoSpace;
 	RgfxSetScanout s = {};
 	s.display = displayId;
 	s.width = mode.width;
 	s.height = mode.height;
 	s.stride = stride;
-	s.offset = RGFX_ALLOCATIONS_OFFSET;
+	s.offset = own.offset;
 	IOReturn r = command(RGFX_CMD_SET_SCANOUT, &s, sizeof(s));
 	if (r != kIOReturnSuccess)
 		return r;
@@ -1353,7 +1670,7 @@ bool ReimsGraphics::currentScanout(UInt32 *width, UInt32 *height, UInt32 *bytesP
 	*width = m.width;
 	*height = m.height;
 	*bytesPerRow = strideFor(m.width);
-	*offset = RGFX_ALLOCATIONS_OFFSET;
+	*offset = scanoutRoom().offset;
 	return true;
 }
 
@@ -1409,9 +1726,27 @@ IOReturn ReimsGraphics::newUserClient(task_t owningTask, void *securityID, UInt3
 	}
 	IOLockLock(stateLock);
 	const IOUserClient *held = static_cast<const IOUserClient *>(scanoutOwner.client);
-	bool marked = scanoutOwner.beginOpen(owningTask, held && !held->isInactive());
+	bool clear = false;
+	bool marked = scanoutOwner.beginOpen(owningTask, held && !held->isInactive(), &clear);
 	bool stale = modeConfig.serverOpens();
 	IOLockUnlock(stateLock);
+	if (clear) {
+		// A task that is not the scanout's last owner: the room holds what that owner left, which
+		// goes before this task owns it (RgfxScanoutOwner.hpp). Every other task's hold of the
+		// scanout goes first, so none of theirs lands after the zeros. A room the kernel will not
+		// map for the zeros fails the open, as a block's does its grant.
+		scanoutOwnerMoved(owningTask);
+		const bool zeroed = zeroScanoutRoom();
+		const void *oldTask = nullptr, *oldClient = nullptr;
+		IOLockLock(stateLock);
+		if (zeroed)
+			scanoutOwner.endClear();
+		else
+			scanoutOwner.endOpen(owningTask, nullptr, marked, &oldTask, &oldClient);
+		IOLockUnlock(stateLock);
+		if (!zeroed)
+			return kIOReturnNoMemory;
+	}
 	if (stale && getProperty(kIOFBConfigKey)) {
 		// Made from a list the device has changed since (RgfxDisplayModes.hpp).
 		removeProperty(kIOFBConfigKey);
@@ -1460,6 +1795,10 @@ extern "C" void rgfxAssignedGPUVirtualAddressLength()
 
 bool ReimsGraphics::start(IOService *provider)
 {
+	// A head (startHeads) starts on display 0's device.
+	if (isHead())
+		return startHead(provider);
+	device = this;
 	pci = OSDynamicCast(IOPCIDevice, provider);
 	if (!pci)
 		return false;
@@ -1467,9 +1806,12 @@ bool ReimsGraphics::start(IOService *provider)
 	publishBootConsole();
 	submitLock = IOSimpleLockAlloc();
 	interruptLock = IOSimpleLockAlloc();
+	queueFilterLock = IOSimpleLockAlloc();
 	stateLock = IOLockAlloc();
 	presentsLock = IOLockAlloc();
-	if (!submitLock || !interruptLock || !stateLock || !presentsLock)
+	cursorLock = IOLockAlloc();
+	if (!submitLock || !interruptLock || !queueFilterLock || !stateLock || !presentsLock ||
+	    !cursorLock)
 		return false;
 	// The answers kept by pipeline key, empty at each start. Without the table, none is kept and
 	// every create waits.
@@ -1492,6 +1834,18 @@ bool ReimsGraphics::start(IOService *provider)
 	guestTimes = false;
 	displayPowerTaken = false;
 	pipelineAnswersTaken = false;
+	multiDisplayTaken = false;
+	pointerMotionTaken = false;
+#if defined(__arm64e__)
+	cursorColorTaken = false;
+	vtMessagesTaken = false;
+	vtService = nullptr;
+	vtConsumed = 0;
+#endif
+	displayBoundsTaken = false;
+	boundsTold = {};
+	displayCount = 0;
+	refreshes = {};
 	wranglerNotifier = nullptr;
 	wranglerInterest = nullptr;
 	// The device is lit from its reset (design.md, "The display's sleep").
@@ -1540,6 +1894,13 @@ bool ReimsGraphics::start(IOService *provider)
 		      readRegister(RGFX_REG_VERSION), RGFX_VERSION);
 		goto fail;
 	}
+#if defined(__x86_64__)
+	// Before the region's first mapping: the guest PAT's entry 2 to write-back on every CPU, so
+	// that the region's write-back asks are write-back on AMD and Windows hosts, and again at each
+	// wake (RgfxPat.hpp).
+	rgfxPatWriteBackEverywhere("start");
+	rgfxPatWatchWakes();
+#endif
 
 	region = pci->getDeviceMemoryWithRegister(kIOPCIConfigBaseAddress2);
 	if (!region) {
@@ -1597,9 +1958,12 @@ bool ReimsGraphics::start(IOService *provider)
 		IOLog("ReimsGraphics: no MSI-X interrupt\n");
 		goto fail;
 	}
+	// Its filter wakes the queues' completion waiters as an interrupt arrives (filterAction), and
+	// lets each through to the work loop.
 	workLoop = IOWorkLoop::workLoop();
 	if (workLoop) {
-		msix = IOInterruptEventSource::interruptEventSource(this, serviceAction, pci, msixIndex);
+		msix = IOFilterInterruptEventSource::filterInterruptEventSource(this, serviceAction,
+		                                                                filterAction, pci, msixIndex);
 		kick = IOInterruptEventSource::interruptEventSource(this, serviceAction);
 	}
 	if (!msix || !kick || workLoop->addEventSource(msix) != kIOReturnSuccess ||
@@ -1632,7 +1996,15 @@ bool ReimsGraphics::start(IOService *provider)
 			offered = (static_cast<uint64_t>(readRegister(RGFX_REG_FEATURES_HI)) << 32) |
 			          readRegister(RGFX_REG_FEATURES_LO);
 		}
+#if defined(__arm64e__)
+		// MULTI_DISPLAY only where the firmware placed display 1's node as well as display 0's
+		// (RgfxFeatures.hpp): a process expects a service for each node it counts.
+		mobileNodes = countMobileNodes();
+		IOLog("ReimsGraphics: the firmware placed display nodes for %u displays\n", mobileNodes);
+		const uint64_t wanted = rgfxDriverFeatures(offered, mobileNodes);
+#else
 		const uint64_t wanted = rgfxDriverFeatures(offered);
+#endif
 		writeRegister(RGFX_REG_DRIVER_FEATURES_LO, static_cast<UInt32>(wanted));
 		writeRegister(RGFX_REG_DRIVER_FEATURES_HI, static_cast<UInt32>(wanted >> 32));
 		const uint64_t took =
@@ -1654,9 +2026,25 @@ bool ReimsGraphics::start(IOService *provider)
 		pipelineAnswersTaken =
 		    (took & (RGFX_FEATURE_PIPELINE_KEYS | RGFX_FEATURE_PIPELINE_ANSWERS)) ==
 		    (RGFX_FEATURE_PIPELINE_KEYS | RGFX_FEATURE_PIPELINE_ANSWERS);
+		multiDisplayTaken = (took & RGFX_FEATURE_MULTI_DISPLAY) != 0;
+		pointerMotionTaken = (took & RGFX_FEATURE_POINTER_MOTION) != 0;
+#if defined(__arm64e__)
+		vtMessagesTaken = (took & RGFX_FEATURE_VT_MESSAGES) != 0;
+		cursorColorTaken = (took & RGFX_FEATURE_CURSOR_COLOR) != 0;
+#endif
+		constexpr uint64_t kCarriesPast = RGFX_FEATURE_MULTI_DISPLAY | RGFX_FEATURE_POINTER_OVER |
+		                                  RGFX_FEATURE_DISPLAY_BOUNDS;
+		displayBoundsTaken = (took & kCarriesPast) == kCarriesPast;
 	}
 	produced = load64(ring(RGFX_CONTROL_SUBMIT_OFFSET) + kRingProducer);
 	consumed = load64(ring(RGFX_CONTROL_COMPLETE_OFFSET) + kRingConsumer);
+#if defined(__arm64e__)
+	// The VideoToolbox ring lies in the rings' mapping, before the guest's allocations.
+	static_assert(RGFX_VT_RING_OFFSET + RGFX_RING_HEADER_SIZE + RGFX_VT_RING_DATA_SIZE <=
+	                  RGFX_ALLOCATIONS_OFFSET,
+	              "the VideoToolbox ring lies in the rings' mapping");
+	vtConsumed = load64(ring(RGFX_VT_RING_OFFSET) + kRingConsumer);
+#endif
 	armedAt = kRgfxNotArmed;
 	writeRegister(RGFX_REG_STATUS, RGFX_STATUS_DRIVER_READY);
 	ready = true;
@@ -1673,139 +2061,143 @@ bool ReimsGraphics::start(IOService *provider)
 		goto fail;
 	}
 	IOLog("ReimsGraphics: display %u, %u modes, region 0x%llx bytes\n", displayId, count, regionSize);
+	if (displayCount > 1) {
+		const RgfxRoom own = scanoutRoom();
+		IOLog("ReimsGraphics: %u displays, each a framebuffer of its own; display 0's scanout room "
+		      "0x%llx bytes at 0x%llx\n",
+		      displayCount, own.length, own.offset);
+		// The display count the accelerator states (DisplayPortCount), before it can register.
+		if (RgfxAccelerator *accelerator = copyAccelerator()) {
+			accelerator->setProperty("DisplayPortCount", static_cast<unsigned long long>(displayCount),
+			                         64);
+			accelerator->release();
+		}
+	}
 	// Before any process can make a pipeline: the bundle loads once the accelerator is published.
 	seedSharedPipelines();
 
-	// The display's accelerator and pipe, which the wrangler, CoreDisplay and IOPresentment read
-	// off the framebuffer when it is published: our one display is pipe 0 of the accelerator on
-	// the same PCI device, named by its service-plane path, which is the PCI device's path and
-	// the accelerator's class name whichever of the two starts first. An accelerator that starts
-	// after renames the PCI device (GFX0) and names itself again by its new path
-	// (RgfxAccelerator::copyFramebuffer).
-	{
-		char path[512];
-		int length = sizeof(path) - sizeof("/RgfxAccelerator");
-		if (pci->getPath(path, &length, gIOServicePlane)) {
-			strlcat(path, "/RgfxAccelerator", sizeof(path));
-			setProperty("IOAccelTypes", path);
-		}
-	}
-	setProperty("IOAccelIndex", 0ull, 32);
-
-#if defined(__x86_64__)
-	// The framebuffer is its own controller's one dependent (index 0), named by its own registry
-	// ID. IOFramebuffer finishes a framebuffer's open (postOpen, in IOGraphics' open source) only
-	// for one with a dependent ID: there it publishes kIOFBNeedsRefreshKey, initialises the
-	// scanout (initFB) and tests the hardware cursor, which publishes kIOFBCursorInfoKey.
-	setProperty(kIOFBDependentIDKey, getRegistryEntryID(), 64);
-	setProperty(kIOFBDependentIndexKey, 0ull, 32);
-
-	// The timings the OS may program (validateDetailedTiming takes only the device's modes
-	// among them). The scanout has no signal of its own, so any sync and level goes, and
-	// nothing optional (interlace, DSC: a version 1 range); no link limits are given, as no
-	// link carries the pixels. RGB at 8 bits, in one-pixel steps.
-	{
-		IODisplayTimingRange range;
-		bzero(&range, sizeof(range));
-		range.version = kIOTimingRangeV1;
-		range.minPixelClock = 1000000;
-		range.maxPixelClock = 100000000000ull;
-		range.supportedSyncFlags = kIORangeSupportsSeparateSyncs | kIORangeSupportsSyncOnGreen |
-		                           kIORangeSupportsCompositeSync | kIORangeSupportsVSyncSerration;
-		range.supportedSignalLevels = kIORangeSupportsSignal_0700_0300 | kIORangeSupportsSignal_0714_0286 |
-		                              kIORangeSupportsSignal_1000_0400 | kIORangeSupportsSignal_0700_0000;
-		range.minFrameRate = 1;
-		range.maxFrameRate = 1000;
-		range.minLineRate = 1;
-		range.maxLineRate = 100000000;
-		range.maxHorizontalTotal = 2 * kMaxDimension;
-		range.maxVerticalTotal = 2 * kMaxDimension;
-		range.charSizeHorizontalActive = 1;
-		range.charSizeHorizontalBlanking = 1;
-		range.charSizeHorizontalSyncOffset = 1;
-		range.charSizeHorizontalSyncPulse = 1;
-		range.charSizeVerticalActive = 1;
-		range.charSizeVerticalBlanking = 1;
-		range.charSizeVerticalSyncOffset = 1;
-		range.charSizeVerticalSyncPulse = 1;
-		range.charSizeHorizontalBorderLeft = 1;
-		range.charSizeHorizontalBorderRight = 1;
-		range.charSizeVerticalBorderTop = 1;
-		range.charSizeVerticalBorderBottom = 1;
-		range.charSizeHorizontalTotal = 1;
-		range.charSizeVerticalTotal = 1;
-		range.minHorizontalActiveClocks = 1;
-		range.maxHorizontalActiveClocks = kMaxDimension;
-		range.maxHorizontalBlankingClocks = kMaxDimension;
-		range.maxHorizontalSyncOffsetClocks = kMaxDimension;
-		range.maxHorizontalPulseWidthClocks = kMaxDimension;
-		range.minVerticalActiveClocks = 1;
-		range.maxVerticalActiveClocks = kMaxDimension;
-		range.maxVerticalBlankingClocks = kMaxDimension;
-		range.maxVerticalSyncOffsetClocks = kMaxDimension;
-		range.maxVerticalPulseWidthClocks = kMaxDimension;
-		range.supportedPixelEncoding = kIORangePixelEncodingRGB444;
-		range.supportedBitsPerColorComponent = kIORangeBitsPerColorComponent8;
-		range.supportedColorimetryModes = kIORangeColorimetryNativeRGB | kIORangeColorimetrysRGB;
-		range.supportedDynamicRangeModes = kIORangeDynamicRangeSDR;
-		OSData *data = OSData::withBytes(&range, sizeof(range));
-		if (data) {
-			setProperty(kIOFBTimingRangeKey, data);
-			data->release();
-		}
-	}
-
-	// The class name user space reads for the framebuffer: IOObjectCopyClass and IOObjectGetClass
-	// answer this property where the service carries it. CoreDisplay takes the display's GPU
-	// vendor from that name, searching it for the vendor names it knows, and keeps WindowServer's
-	// accelerated, transactional display model (kIOWindowServerActiveAttribute) off for a name in
-	// which it finds none, as it does for "ReimsGraphics".
-	setProperty("IOClassNameOverride", "ReimsGraphicsAMD");
-#else
+	publishFramebuffer();
+#if defined(__arm64e__)
 	if (!startMobile())
 		goto fail;
 #endif
+	if (!startPointer())
+		goto fail;
 
 	startDisplayPower();
+#if defined(__arm64e__)
+	// Where the heads start too, the class's start holds this display's registration, and each
+	// head's start its own, until the heads have started or the hold is due, and the release
+	// registers them on a thread call that keeps processes' reads waiting until they have matched
+	// (RgfxRegisterHold.hpp). Without the lock or the call, the release registers them at once.
+	if (!registerLock)
+		registerLock = IOLockAlloc();
+	if (registerLock && !registerCall)
+		registerCall = thread_call_allocate(registrationsReleased, this);
+	releasedDisplays = 0;
+	registerWindow.end();
+	{
+		uint64_t due = 0;
+		clock_interval_to_deadline(static_cast<uint32_t>(kRgfxRegisterHoldNs / 1000000),
+		                           kMillisecondScale, &due);
+		IOLockLock(stateLock);
+		registerHold.open(rgfxFramebuffersOf(displayCount, mobileNodes), due);
+		IOLockUnlock(stateLock);
+	}
+#endif
 	// The device is ours and its rings are up: contexts may open from here, as the class's start
 	// can register the framebuffer and WindowServer open it before it returns.
 	__atomic_store_n(&started, true, __ATOMIC_RELEASE);
-	if (super::start(provider))
+	if (super::start(provider)) {
+		// The other displays' framebuffers, registered after this one.
+		startHeads();
+#if defined(__arm64e__)
+		releaseRegistrations();
+#endif
+		startPointerDevice();
+#if defined(__arm64e__)
+		startVtService();
+#endif
 		return true;
+	}
 fail:
 	__atomic_store_n(&started, false, __ATOMIC_RELEASE);
 	stopDisplayPower();
+#if defined(__x86_64__)
+	// The PAT keeps its entry 2 write-back; no wake reapplies it once the kext's code may go.
+	rgfxPatStopWatching();
+#endif
 #if defined(__arm64e__)
+	// Nothing held is registered: the service did not start.
+	if (stateLock) {
+		IOLockLock(stateLock);
+		registerHold.release();
+		IOLockUnlock(stateLock);
+	}
+	freeRegistrations();
 	stopMobile();
 #endif
 	quiesce();
 #if defined(__arm64e__)
 	freeMobileChanges();
 #endif
+	freePointer();
 	teardown();
 	return false;
 }
 
 void ReimsGraphics::stop(IOService *provider)
 {
+	if (isHead()) {
+		stopHead(provider);
+		return;
+	}
 	__atomic_store_n(&started, false, __ATOMIC_RELEASE);
+#if defined(__arm64e__)
+	freeRegistrations();
+#endif
+	stopHeads();
 	stopDisplayPower();
+#if defined(__x86_64__)
+	rgfxPatStopWatching();
+#endif
 #if defined(__arm64e__)
 	stopMobile();
 #endif
 	quiesce();
+	stopPointerDevice();
 #if defined(__arm64e__)
+	stopVtService();
 	freeMobileChanges();
 #endif
+	freePointer();
 	super::stop(provider);
 	teardown();
 }
 
 // No more commands, and no work loop action left running: removing an event
-// source waits for its action.
+// source waits for its action. Every thread waiting for the device's answer, or for a waiter or
+// the ring's room to ask with, is woken under stateLock and finds the device stopped (ready
+// false), so a wait with no deadline (RgfxAnswerWait.hpp) ends with the device; and so are the
+// surfaces' CPU locks waiting for the device (rgfxSurfaceLocksStopped).
 void ReimsGraphics::quiesce()
 {
-	ready = false;
+	if (stateLock) {
+		IOLockLock(stateLock);
+		__atomic_store_n(&ready, false, __ATOMIC_RELEASE);
+		for (ControlWaiter &w : controlWaiters)
+			IOLockWakeup(stateLock, &w.done, false);
+		for (LifecycleWaiter &w : lifecycleWaiters)
+			IOLockWakeup(stateLock, &w.done, false);
+		IOLockWakeup(stateLock, controlWaiters, false);
+		IOLockWakeup(stateLock, lifecycleWaiters, false);
+		IOLockWakeup(stateLock, &deferredAnswers, false);
+		IOLockWakeup(stateLock, &room, false);
+		IOLockUnlock(stateLock);
+		rgfxSurfaceLocksStopped();
+	} else {
+		ready = false;
+	}
 	if (!workLoop)
 		return;
 	if (msix) {
@@ -1881,12 +2273,329 @@ void ReimsGraphics::teardown()
 	registers = nullptr;
 }
 
+void ReimsGraphics::publishFramebuffer()
+{
+	// The display's accelerator and pipe, which the wrangler, CoreDisplay and IOPresentment read
+	// off the framebuffer when it is published: every display is a pipe of the one accelerator on
+	// the same PCI device, named by its service-plane path, which is the PCI device's path and
+	// the accelerator's class name whichever of the two starts first. An accelerator that starts
+	// after renames the PCI device (GFX0) and names itself again by its new path
+	// (RgfxAccelerator::copyFramebuffer, nameAccelerator). A head takes display 0's name of it.
+	// IOAccelIndex is the display's pipe of that accelerator, its id, which IOPresentment
+	// associates the display's pipe client with (RgfxDisplayPipeUserClient's associate), as a
+	// Mac's GPU numbers the framebuffers it drives: a MacBook Pro 2019's Radeon Pro 5300M gives
+	// its five IOAccelIndex 0 to 4, each its IOFBDependentIndex (measured on macOS 26.7.1).
+	if (isHead()) {
+		if (OSObject *named = device->copyProperty("IOAccelTypes")) {
+			setProperty("IOAccelTypes", named);
+			named->release();
+		}
+	} else {
+		char path[512];
+		int length = sizeof(path) - sizeof("/RgfxAccelerator");
+		if (pci->getPath(path, &length, gIOServicePlane)) {
+			strlcat(path, "/RgfxAccelerator", sizeof(path));
+			setProperty("IOAccelTypes", path);
+		}
+	}
+	setProperty("IOAccelIndex", isHead() ? displayId : 0u, 32);
+
+#if defined(__x86_64__)
+	// Display 0's framebuffer is its controller's first dependent (index 0), named by its own
+	// registry ID, and each head the dependent of that ID at its display's index: IOGraphics makes
+	// one controller of the framebuffers of a dependent ID, each at its index, and the first of
+	// them to open links every one started (IOGraphics' open source, IOFBController). IOFramebuffer
+	// finishes a framebuffer's open (postOpen) only for one with a dependent ID: there it publishes
+	// kIOFBNeedsRefreshKey, initialises the scanout (initFB) and tests the hardware cursor, which
+	// publishes kIOFBCursorInfoKey.
+	setProperty(kIOFBDependentIDKey, device->getRegistryEntryID(), 64);
+	setProperty(kIOFBDependentIndexKey, isHead() ? displayId : 0u, 32);
+
+	// The timings the OS may program (validateDetailedTiming takes only the device's modes
+	// among them). The scanout has no signal of its own, so any sync and level goes, and
+	// nothing optional (interlace, DSC: a version 1 range); no link limits are given, as no
+	// link carries the pixels. RGB at 8 bits, in one-pixel steps.
+	{
+		IODisplayTimingRange range;
+		bzero(&range, sizeof(range));
+		range.version = kIOTimingRangeV1;
+		range.minPixelClock = 1000000;
+		range.maxPixelClock = 100000000000ull;
+		range.supportedSyncFlags = kIORangeSupportsSeparateSyncs | kIORangeSupportsSyncOnGreen |
+		                           kIORangeSupportsCompositeSync | kIORangeSupportsVSyncSerration;
+		range.supportedSignalLevels = kIORangeSupportsSignal_0700_0300 | kIORangeSupportsSignal_0714_0286 |
+		                              kIORangeSupportsSignal_1000_0400 | kIORangeSupportsSignal_0700_0000;
+		range.minFrameRate = 1;
+		range.maxFrameRate = 1000;
+		range.minLineRate = 1;
+		range.maxLineRate = 100000000;
+		range.maxHorizontalTotal = 2 * kMaxDimension;
+		range.maxVerticalTotal = 2 * kMaxDimension;
+		range.charSizeHorizontalActive = 1;
+		range.charSizeHorizontalBlanking = 1;
+		range.charSizeHorizontalSyncOffset = 1;
+		range.charSizeHorizontalSyncPulse = 1;
+		range.charSizeVerticalActive = 1;
+		range.charSizeVerticalBlanking = 1;
+		range.charSizeVerticalSyncOffset = 1;
+		range.charSizeVerticalSyncPulse = 1;
+		range.charSizeHorizontalBorderLeft = 1;
+		range.charSizeHorizontalBorderRight = 1;
+		range.charSizeVerticalBorderTop = 1;
+		range.charSizeVerticalBorderBottom = 1;
+		range.charSizeHorizontalTotal = 1;
+		range.charSizeVerticalTotal = 1;
+		range.minHorizontalActiveClocks = 1;
+		range.maxHorizontalActiveClocks = kMaxDimension;
+		range.maxHorizontalBlankingClocks = kMaxDimension;
+		range.maxHorizontalSyncOffsetClocks = kMaxDimension;
+		range.maxHorizontalPulseWidthClocks = kMaxDimension;
+		range.minVerticalActiveClocks = 1;
+		range.maxVerticalActiveClocks = kMaxDimension;
+		range.maxVerticalBlankingClocks = kMaxDimension;
+		range.maxVerticalSyncOffsetClocks = kMaxDimension;
+		range.maxVerticalPulseWidthClocks = kMaxDimension;
+		range.supportedPixelEncoding = kIORangePixelEncodingRGB444;
+		range.supportedBitsPerColorComponent = kIORangeBitsPerColorComponent8;
+		range.supportedColorimetryModes = kIORangeColorimetryNativeRGB | kIORangeColorimetrysRGB;
+		range.supportedDynamicRangeModes = kIORangeDynamicRangeSDR;
+		OSData *data = OSData::withBytes(&range, sizeof(range));
+		if (data) {
+			setProperty(kIOFBTimingRangeKey, data);
+			data->release();
+		}
+	}
+
+	// The class name user space reads for the framebuffer: IOObjectCopyClass and IOObjectGetClass
+	// answer this property where the service carries it. CoreDisplay takes the display's GPU
+	// vendor from that name, searching it for the vendor names it knows, and keeps WindowServer's
+	// accelerated, transactional display model (kIOWindowServerActiveAttribute) off for a name in
+	// which it finds none, as it does for "ReimsGraphics".
+	setProperty("IOClassNameOverride", "ReimsGraphicsAMD");
+#endif
+}
+
+// MARK: - The other displays' framebuffers
+
+// Each display from 1 gets a framebuffer of this class, a head, attached to the PCI device as
+// display 0's is, at its display's location, and started there: its start (startHead) reads its
+// modes from the device and registers it, after display 0's, before WindowServer opens any of them
+// (IOGraphics links the framebuffers of a dependent ID that have started as the first one opens).
+// On arm64 each framebuffer's registration is held meanwhile, and display 0's start registers them
+// together once the heads have started (RgfxRegisterHold.hpp); a head that fails to start, or a
+// hold past its deadline, ends the hold before the next head starts, and a head started after
+// that registers as it starts. A head that does not start leaves its display undriven, its window
+// black; the others go on.
+void ReimsGraphics::startHeads()
+{
+#if defined(__arm64e__)
+	// On arm64, a framebuffer for each display with a node the firmware placed
+	// (rgfxFramebuffersOf).
+	const UInt32 count = rgfxFramebuffersOf(displayCount, mobileNodes);
+	for (UInt32 i = count; i < displayCount && i < RGFX_DISPLAYS_MAX; i++)
+		IOLog("ReimsGraphics: display %u has no node under /arm-io, so no framebuffer\n", i);
+#else
+	const UInt32 count = displayCount;
+#endif
+	for (UInt32 i = 1; i < count && i < RGFX_DISPLAYS_MAX; i++) {
+		const bool headStarted = startHeadAt(i);
+#if defined(__arm64e__)
+		IOLockLock(stateLock);
+		const bool due = registerHold.due(!headStarted, mach_absolute_time());
+		IOLockUnlock(stateLock);
+		if (due)
+			releaseRegistrations();
+#else
+		(void)headStarted;
+#endif
+	}
+}
+
+// Display `i`'s head, made, attached to the PCI device and started: whether it started.
+bool ReimsGraphics::startHeadAt(UInt32 i)
+{
+	ReimsGraphics *head = OSTypeAlloc(ReimsGraphics);
+	if (!head || !head->init()) {
+		OSSafeReleaseNULL(head);
+		IOLog("ReimsGraphics: display %u: no framebuffer for it: no memory\n", i);
+		return false;
+	}
+	retain();
+	head->device = this;
+	head->displayId = i;
+	char location[8];
+	snprintf(location, sizeof(location), "%u", i);
+	head->setLocation(location);
+	// The table holds the allocation's reference.
+	IOSimpleLockLock(interruptLock);
+	heads[i] = head;
+	IOSimpleLockUnlock(interruptLock);
+	const bool attached = head->attach(pci);
+	if (!attached || !head->start(pci)) {
+		IOLog("ReimsGraphics: display %u: its framebuffer did not start\n", i);
+		if (attached)
+			head->detach(pci);
+		dropHead(head);
+		return false;
+	}
+	IOLog("ReimsGraphics: display %u: its framebuffer started\n", i);
+	return true;
+}
+
+// The heads go as display 0's framebuffer stops: out of the table, so the work loop hands them
+// nothing more, then terminated, which stops each (stopHead).
+void ReimsGraphics::stopHeads()
+{
+	for (UInt32 i = 1; i < RGFX_DISPLAYS_MAX; i++) {
+		IOSimpleLockLock(interruptLock);
+		ReimsGraphics *head = heads[i];
+		heads[i] = nullptr;
+		IOSimpleLockUnlock(interruptLock);
+		if (!head)
+			continue;
+		static_cast<IOService *>(head)->terminate();
+		head->release();
+	}
+}
+
+void ReimsGraphics::dropHead(ReimsGraphics *head)
+{
+	bool held = false;
+	IOSimpleLockLock(interruptLock);
+	for (UInt32 i = 1; i < RGFX_DISPLAYS_MAX; i++) {
+		if (heads[i] == head) {
+			heads[i] = nullptr;
+			held = true;
+		}
+	}
+	IOSimpleLockUnlock(interruptLock);
+	if (held)
+		head->release();
+}
+
+// A head's start: display 0's device, rings, locks and features, its own display's modes from a
+// GET_DISPLAYS of its own (parseDisplays hands each framebuffer its display), then IOFramebuffer's
+// start, which registers it.
+bool ReimsGraphics::startHead(IOService *provider)
+{
+	pci = OSDynamicCast(IOPCIDevice, provider);
+	if (!pci || !device->region || !device->ready)
+		return false;
+	stateLock = device->stateLock;
+	interruptLock = device->interruptLock;
+	presentsLock = device->presentsLock;
+	region = device->region;
+	region->retain();
+	regionSize = device->regionSize;
+	cursorPixels = device->cursorPixels;
+	displayColorTaken = device->displayColorTaken;
+#if defined(__arm64e__)
+	cursorColorTaken = device->cursorColorTaken;
+#endif
+	displayScaleTaken = device->displayScaleTaken;
+	displayPowerTaken = device->displayPowerTaken;
+	assignedLength = device->assignedLength;
+	started = false;
+	modeSet.reset();
+	largestScanout = 0;
+	// The boot screen is display 0's alone (clearBootScreen).
+	bootScreenCleared = true;
+	IOSimpleLockLock(interruptLock);
+	panelWanted = device->panelWanted;
+	IOSimpleLockUnlock(interruptLock);
+	panelTold = true;
+
+	RgfxGetDisplays getDisplays = {};
+	IOReturn r = command(RGFX_CMD_GET_DISPLAYS, &getDisplays, sizeof(getDisplays));
+	IOLockLock(stateLock);
+	const UInt32 count = haveDisplay ? modeSet.modeCount : 0;
+	IOLockUnlock(stateLock);
+	const RgfxRoom own = scanoutRoom();
+	if (r != kIOReturnSuccess || !count) {
+		IOLog("ReimsGraphics: display %u: the device lists no usable modes for it (0x%x)\n",
+		      displayId, r);
+		OSSafeReleaseNULL(region);
+		return false;
+	}
+	IOLog("ReimsGraphics: display %u, %u modes, scanout room 0x%llx bytes at 0x%llx\n", displayId,
+	      count, own.length, own.offset);
+	publishFramebuffer();
+#if defined(__arm64e__)
+	// The head's display as a process finds it, and its pipe, as display 0's start sets up its
+	// own.
+	if (!startMobile()) {
+		stopMobile();
+		freeMobileChanges();
+		OSSafeReleaseNULL(region);
+		return false;
+	}
+#endif
+	__atomic_store_n(&started, true, __ATOMIC_RELEASE);
+	if (super::start(provider))
+		return true;
+	__atomic_store_n(&started, false, __ATOMIC_RELEASE);
+#if defined(__arm64e__)
+	stopMobile();
+	freeMobileChanges();
+#endif
+	OSSafeReleaseNULL(region);
+	return false;
+}
+
+// A head's stop: out of display 0's table first, so the work loop hands it nothing more. On arm64
+// the work loop asks for the head's display changes only while the head is in the table and
+// started (handleEvent), so its thread call is waited for and let go once the head is out.
+void ReimsGraphics::stopHead(IOService *provider)
+{
+	__atomic_store_n(&started, false, __ATOMIC_RELEASE);
+	device->dropHead(this);
+#if defined(__arm64e__)
+	stopMobile();
+	freeMobileChanges();
+#endif
+	super::stop(provider);
+	OSSafeReleaseNULL(region);
+}
+
+void ReimsGraphics::nameAccelerator(const char *path)
+{
+	if (isHead()) {
+		device->nameAccelerator(path);
+		return;
+	}
+	ReimsGraphics *fbs[RGFX_DISPLAYS_MAX];
+	const UInt32 n = copyDisplays(fbs);
+	for (UInt32 i = 0; i < n; i++) {
+		OSString *named = OSDynamicCast(OSString, fbs[i]->getProperty("IOAccelTypes"));
+		if (rgfxAccelTypesStale(named ? named->getCStringNoCopy() : nullptr, path))
+			fbs[i]->setProperty("IOAccelTypes", path);
+	}
+	releaseDisplays(fbs, n);
+}
+
 void ReimsGraphics::free()
 {
+	// A head's locks are display 0's, which frees them; it lets display 0's framebuffer go.
+	if (isHead()) {
+		interruptLock = nullptr;
+		stateLock = presentsLock = nullptr;
+		ReimsGraphics *owner = device;
+		device = nullptr;
+		owner->release();
+	}
+	device = nullptr;
+	if (cursorLock)
+		IOLockFree(cursorLock);
+	cursorLock = nullptr;
 	if (submitLock)
 		IOSimpleLockFree(submitLock);
 	if (interruptLock)
 		IOSimpleLockFree(interruptLock);
+	// No filter call is running: quiesce disabled the vector's source, which waits for one
+	// (IOInterruptController::disableInterrupt), and teardown let it go.
+	if (queueFilterLock)
+		IOSimpleLockFree(queueFilterLock);
+	queueFilterLock = nullptr;
 	if (stateLock)
 		IOLockFree(stateLock);
 	if (presentsLock)
@@ -1914,6 +2623,20 @@ void ReimsGraphics::free()
 #if defined(__arm64e__)
 	OSSafeReleaseNULL(mobileSwapAnswer);
 	OSSafeReleaseNULL(mobileSwapLoop);
+	// Its call let go in stop, or where the start failed; none is pending, as a pending call holds
+	// the framebuffer.
+	if (registerCall)
+		thread_call_free(registerCall);
+	registerCall = nullptr;
+	if (registerLock)
+		IOLockFree(registerLock);
+	registerLock = nullptr;
+	if (mobileICC)
+		IOFree(mobileICC, sizeof(RgfxICCState));
+	mobileICC = nullptr;
+	if (mobileICCLock)
+		IOLockFree(mobileICCLock);
+	mobileICCLock = nullptr;
 #endif
 	super::free();
 }
@@ -1946,7 +2669,7 @@ IODeviceMemory *ReimsGraphics::getApertureRange(IOPixelAperture aperture)
 		return nullptr;
 	UInt64 length = round_page_64(static_cast<UInt64>(strideFor(m.width)) * m.height);
 	FBTRACE(8, "getApertureRange: %ux%u, 0x%llx bytes", m.width, m.height, length);
-	return IODeviceMemory::withSubRange(region, RGFX_ALLOCATIONS_OFFSET, length);
+	return IODeviceMemory::withSubRange(region, scanoutRoom().offset, length);
 }
 
 // The scanout's room. IOFramebuffer maps it into the task that asks for it on a user client (its
@@ -1980,7 +2703,8 @@ IODeviceMemory *ReimsGraphics::getVRAMRange()
 		      given ? "goes to the scanout's owner" : "is refused to", caller.name, caller.pid);
 	if (!given)
 		return nullptr;
-	return IODeviceMemory::withSubRange(region, RGFX_ALLOCATIONS_OFFSET, scanoutLimit());
+	const RgfxRoom own = scanoutRoom();
+	return IODeviceMemory::withSubRange(region, own.offset, own.length);
 }
 
 // IOFramebuffer's setup for the current mode: the thread that runs it is marked while it runs, so
@@ -2521,10 +3245,11 @@ IOReturn ReimsGraphics::getDDCBlock(IOIndex connectIndex, UInt32 blockNumber, IO
 // IOFramebuffer converts the image into the slot as packed little-endian
 // 0xAARRGGBB words, premultiplied: BGRA8 in memory, the format SET_CURSOR
 // takes. The command's answer means the host has the image, so the slot is
-// free for the next one.
+// free for the next one: every display's framebuffer holds the slot's lock
+// from its convert to that answer (lockCursorSlot).
 IOReturn ReimsGraphics::setCursorImage(void *cursorImage)
 {
-	if (!ready)
+	if (!device || !device->ready)
 		return kIOReturnNotReady;
 	IOHardwareCursorDescriptor desc;
 	bzero(&desc, sizeof(desc));
@@ -2538,8 +3263,11 @@ IOReturn ReimsGraphics::setCursorImage(void *cursorImage)
 	info.majorVersion = kHardwareCursorInfoMajorVersion;
 	info.minorVersion = kHardwareCursorInfoMinorVersion;
 	info.hardwareCursorData = cursorPixels;
-	if (!convertCursorImage(cursorImage, &desc, &info) || !info.cursorWidth || !info.cursorHeight)
+	lockCursorSlot();
+	if (!convertCursorImage(cursorImage, &desc, &info) || !info.cursorWidth || !info.cursorHeight) {
+		unlockCursorSlot();
 		return kIOReturnUnsupported;
+	}
 	RgfxSetCursor c = {};
 	c.display = displayId;
 	c.width = info.cursorWidth;
@@ -2548,6 +3276,7 @@ IOReturn ReimsGraphics::setCursorImage(void *cursorImage)
 	c.hot_y = info.cursorHotSpotY;
 	c.offset = regionSize - kCursorSlot;
 	IOReturn r = command(RGFX_CMD_SET_CURSOR, &c, sizeof(c));
+	unlockCursorSlot();
 	if (r == kIOReturnSuccess) {
 		hotX = info.cursorHotSpotX;
 		hotY = info.cursorHotSpotY;
@@ -2556,7 +3285,8 @@ IOReturn ReimsGraphics::setCursorImage(void *cursorImage)
 }
 
 // IOFramebuffer gives the image's top-left corner; MOVE_CURSOR takes the
-// hotspot's place. Never blocks.
+// hotspot's place. On x86-64, the displays' rectangles that changed follow it
+// (tellBounds). Never blocks.
 IOReturn ReimsGraphics::setCursorState(SInt32 x, SInt32 y, bool visible)
 {
 	RgfxMoveCursor m = {};
@@ -2564,7 +3294,11 @@ IOReturn ReimsGraphics::setCursorState(SInt32 x, SInt32 y, bool visible)
 	m.x = x + static_cast<SInt32>(hotX);
 	m.y = y + static_cast<SInt32>(hotY);
 	m.visible = visible ? 1u : 0u;
-	return tryPost(RGFX_CMD_MOVE_CURSOR, &m, sizeof(m), nullptr) ? kIOReturnSuccess : kIOReturnBusy;
+	const bool posted = tryPost(RGFX_CMD_MOVE_CURSOR, &m, sizeof(m), nullptr);
+#if defined(__x86_64__)
+	(isHead() ? device : this)->tellBounds();
+#endif
+	return posted ? kIOReturnSuccess : kIOReturnBusy;
 }
 
 // MARK: - IOFramebuffer: vblank and connect interrupts
@@ -2644,14 +3378,15 @@ IOReturn ReimsGraphics::postPresent(UInt32 surfaceId, UInt32 transactionId, UInt
 	// Until the boot screen is cleared, a surface's present takes the clear's seqno, written
 	// before the host can answer it (handleEvent).
 	UInt64 *clearsBootScreen =
-	    !kept && surfaceId != 0 && !__atomic_load_n(&bootScreenCleared, __ATOMIC_ACQUIRE)
+	    !isHead() && !kept && surfaceId != 0 &&
+	            !__atomic_load_n(&bootScreenCleared, __ATOMIC_ACQUIRE)
 	        ? &bootScreenSeqno
 	        : nullptr;
 	// Never waits for room: the caller does, with its lock let go (waitForRoom).
 	IOReturn r = kIOReturnSuccess;
 	if (!tryPost(RGFX_CMD_PRESENT_SURFACE, &p, cached ? sizeof(p) : sizeof(p.present), seqno,
 	             clearsBootScreen))
-		r = ready ? kIOReturnNoSpace : kIOReturnNotReady;
+		r = device && device->ready ? kIOReturnNoSpace : kIOReturnNotReady;
 	if (r == kIOReturnSuccess && !kept) {
 		IOSimpleLockLock(interruptLock);
 		pipes.shows(surfaceId);
@@ -2723,12 +3458,21 @@ void ReimsGraphics::removePipe(OSObject *client)
 	kickWorkLoop();
 }
 
-void ReimsGraphics::setQueueInterrupt(OSObject *target, QueueInterruptHook hook)
+void ReimsGraphics::setQueueInterrupt(OSObject *target, QueueInterruptHook hook,
+                                      QueueInterruptHook filter)
 {
 	if (!hook)
 		target = nullptr;
 	if (target)
 		target->retain();
+	// The filter holds no reference of its own: it lets go of the old target before the
+	// reference below goes.
+	if (queueFilterLock) {
+		IOInterruptState is = IOSimpleLockLockDisableInterrupt(queueFilterLock);
+		queueFilterTarget = target;
+		queueFilter = target ? filter : nullptr;
+		IOSimpleLockUnlockEnableInterrupt(queueFilterLock, is);
+	}
 	IOSimpleLockLock(interruptLock);
 	OSObject *old = queueTarget;
 	queueTarget = target;
@@ -2867,26 +3611,26 @@ IOReturn ReimsGraphics::setGammaTable(UInt32 channelCount, UInt32 dataCount, UIn
 	return r;
 }
 
-IOReturn ReimsGraphics::setPowerState(unsigned long powerStateOrdinal, IOService *device)
+IOReturn ReimsGraphics::setPowerState(unsigned long powerStateOrdinal, IOService *whatDevice)
 {
-	IOReturn r = super::setPowerState(powerStateOrdinal, device);
+	IOReturn r = super::setPowerState(powerStateOrdinal, whatDevice);
 	FBTRACE(16, "setPowerState %lu -> 0x%x", powerStateOrdinal, r);
 	return r;
 }
 
 IOReturn ReimsGraphics::powerStateWillChangeTo(IOPMPowerFlags flags, unsigned long state,
-                                               IOService *device)
+                                               IOService *whatDevice)
 {
-	IOReturn r = super::powerStateWillChangeTo(flags, state, device);
+	IOReturn r = super::powerStateWillChangeTo(flags, state, whatDevice);
 	FBTRACE(16, "powerStateWillChangeTo flags 0x%lx state %lu -> 0x%x",
 	        static_cast<unsigned long>(flags), state, r);
 	return r;
 }
 
 IOReturn ReimsGraphics::powerStateDidChangeTo(IOPMPowerFlags flags, unsigned long state,
-                                              IOService *device)
+                                              IOService *whatDevice)
 {
-	IOReturn r = super::powerStateDidChangeTo(flags, state, device);
+	IOReturn r = super::powerStateDidChangeTo(flags, state, whatDevice);
 	FBTRACE(16, "powerStateDidChangeTo flags 0x%lx state %lu -> 0x%x",
 	        static_cast<unsigned long>(flags), state, r);
 	return r;

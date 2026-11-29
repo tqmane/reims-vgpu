@@ -101,15 +101,21 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::time::Duration;
 
+use reims_vgpu_graphics::clock::runtime;
 use reims_vgpu_graphics::ops::blit::{
     RGFX_OP_BLIT_COPY_INDIRECT_COMMAND_BUFFER, RGFX_OP_BLIT_OPTIMIZE_INDIRECT_COMMAND_BUFFER,
-    RGFX_OP_BLIT_RESET_COMMANDS_IN_BUFFER,
+    RGFX_OP_BLIT_RESET_COMMANDS_IN_BUFFER, RGFX_OP_BLIT_UPDATE_FENCE, RGFX_OP_BLIT_WAIT_FOR_FENCE,
+};
+use reims_vgpu_graphics::ops::compute::{
+    RGFX_OP_COMPUTE_ENCODE_START_DO_WHILE, RGFX_OP_COMPUTE_ENCODE_START_ELSE,
+    RGFX_OP_COMPUTE_ENCODE_START_IF, RGFX_OP_COMPUTE_ENCODE_START_WHILE,
+    RGFX_OP_COMPUTE_UPDATE_FENCE, RGFX_OP_COMPUTE_WAIT_FOR_FENCE,
 };
 use reims_vgpu_graphics::ops::render::{
     RGFX_OP_RENDER_DRAW_PRIMITIVES, RGFX_OP_RENDER_EXECUTE_COMMANDS_IN_BUFFER,
     RGFX_OP_RENDER_EXECUTE_COMMANDS_INDIRECT, RGFX_OP_RENDER_SET_VERTEX_BUFFER,
-    RGFX_OP_RENDER_USE_RESOURCES, RGFX_OP_RENDER_USE_RESOURCES_STAGES, RgfxOpDrawPrimitives,
-    RgfxOpSetVertexBuffer,
+    RGFX_OP_RENDER_UPDATE_FENCE, RGFX_OP_RENDER_USE_RESOURCES, RGFX_OP_RENDER_USE_RESOURCES_STAGES,
+    RGFX_OP_RENDER_WAIT_FOR_FENCE, RgfxOpDrawPrimitives, RgfxOpSetVertexBuffer,
 };
 use reims_vgpu_graphics::ops::{
     RGFX_COMMAND_BUFFER_OPS_OFFSET, RGFX_COMPUTE_PASS_FLAG_DISPATCH_TYPE, RGFX_OP_BODY_OFFSET,
@@ -117,24 +123,26 @@ use reims_vgpu_graphics::ops::{
     RGFX_OP_ENCODER_BEGIN_RENDER, RGFX_OP_ENCODER_BEGIN_VIDEO, RGFX_OP_ENCODER_END,
     RGFX_OP_GROUP_BLIT, RGFX_OP_GROUP_COMPUTE, RGFX_OP_GROUP_FRAMING, RGFX_OP_GROUP_RENDER,
     RGFX_OP_GROUP_VIDEO, RGFX_OP_GUEST_TIMES, RGFX_OP_SIGNAL_EVENT, RGFX_OP_SUBMITTED,
-    RGFX_OP_SURFACE_ORDER, RGFX_OP_SURFACE_USE, RGFX_OP_WAIT_EVENT,
+    RGFX_OP_SURFACE_ORDER, RGFX_OP_SURFACE_USE, RGFX_OP_UPLOADS_WRITTEN, RGFX_OP_WAIT_EVENT,
     RGFX_PASS_FLAG_DEFAULT_RASTER_SAMPLE_COUNT, RGFX_PASS_FLAG_RATE_MAP,
     RGFX_PASS_FLAG_RT_ARRAY_LENGTH, RGFX_PASS_FLAG_RT_SIZE, RGFX_PASS_FLAG_SAMPLE_POSITIONS,
     RGFX_PASS_FLAG_VISIBILITY_RESULT, RGFX_PASS_MAX_SAMPLE_POSITIONS,
     RGFX_RENDER_PASS_COLOR_OFFSET, RgfxCommandBuffer, RgfxComputePassDesc, RgfxOpEvent,
     RgfxOpHeader, RgfxOpSurfaceUse, RgfxOpVideoPass, RgfxRenderPassColorAttachment,
     RgfxRenderPassDesc, RgfxRenderPassRateMap, RgfxRenderPassSamplePositions,
-    RgfxRenderPassVisibility, RgfxSurfaceOrderWait, op_group,
+    RgfxRenderPassVisibility, RgfxSurfaceOrderWait, RgfxUploadWritten, op_group,
 };
+use reims_vgpu_graphics::trip;
 use reims_vgpu_graphics::wire::{
     RGFX_EVT_CB_SCHEDULED, RGFX_EVT_CB_SUBMITTED, RGFX_EVT_EVENT_SIGNALLED, RgfxCbScheduled,
     RgfxCbSubmitted, RgfxEventSignalled, RgfxMsgHeader,
 };
+use reims_vgpu_vulkan::core::num::ToU64 as _;
 use reims_vgpu_vulkan::core::platform::blit::{BlitCmd, BlitEncoder};
 use reims_vgpu_vulkan::core::platform::caps::{DeviceCaps, SAMPLE_COUNTS};
 use reims_vgpu_vulkan::core::platform::command::{
     CommandBuffer, CommandQueue, CompletedHandler, CompletedInfo, KeptWhole, PartCut,
-    ScheduledHandler,
+    ScheduledHandler, WorkNames,
 };
 use reims_vgpu_vulkan::core::platform::compute::{ComputeCmd, ComputeEncoder};
 use reims_vgpu_vulkan::core::platform::descriptor::RenderPassDescriptor;
@@ -153,28 +161,41 @@ use reims_vgpu_vulkan::core::sync::Mutex;
 use zerocopy::{FromBytes, IntoBytes};
 
 use super::super::completion::{cb_complete, cb_failed, cb_unlanded};
+use super::super::{present, rt_now};
 use super::commit_order::Until;
+use super::completions::{CompletionTurn, Completions, Post};
 use super::helpers::{Hand, Slots};
 use super::lane::{Lane, Turn};
 use super::sequencer::Ticket;
 use super::shares::FanOut;
-use super::split::{Parts, SplitHold};
+use super::split::{Estimate, PACE_WAIT_MOST, Parts, Progress, QueueRate, SplitHold};
+use super::surface_cache::shapes::ShapeRef;
 use super::surface_cache::{Reach, Uses};
-use super::surface_order::{Marks, Signalled};
-use super::tables::QueueCounts;
+use super::surface_order::{AheadEntry, BEGIN_WAIT_LOGGED, Marks, Signalled};
+use super::tables::{FOUND_A_HOLD, QueueCounts};
 use super::{
-    DecodeError, Decoders, Drain, GraphicsDecoder, ObjHandle, ScheduledSink, SignalSink,
-    SubmittedSink, blit, compute, context_of, op_fault, read, refused, refusing, render, video,
+    DecodeError, Decoders, Drain, FinishedSink, GraphicsDecoder, ObjHandle, ScheduledSink,
+    SignalSink, SubmittedSink, Then, blit, compute, context_of, op_fault, read, refused, refusing,
+    render, video,
 };
 
 /// The op stream runs under a live raise handler (the ring loop's), so an encode's
 /// raise returns for the handler to catch.
 const ON: OnFault = OnFault::Return;
 
-/// How many names of its op stream a command buffer's walk finds at its start
-/// ([`GraphicsDecoder::find_named`]): every name of a few dozen dispatches, and no more of a
-/// longer buffer's, whose walk finds the rest as it reaches them.
+/// How many names of its op stream that its view has not found yet a command buffer's walk finds
+/// at its start ([`GraphicsDecoder::find_named`]): every object of a few dozen dispatches or draws,
+/// and no more of a longer buffer's, whose walk finds the rest as it reaches them.
 const NAMES_AT_ONCE: usize = 128;
+
+/// How many names of its op stream, found already or not, a command buffer's walk reads at its
+/// start at most ([`GraphicsDecoder::find_named`]): a render pass names its pipeline and buffers
+/// again at each draw, and the read of a long one stops here.
+const NAMES_READ: usize = 1024;
+
+/// How many of the last names it read, each once, [`GraphicsDecoder::find_named`] keeps so as not
+/// to look at one again: a draw names the pipeline and buffers the draw before it named.
+const NAMES_RECENT: usize = 8;
 
 /// `MTLRenderStageFragment`: a render encoder's update of the writers' fence covers its fragment
 /// stage and every stage before it, its render targets' writes among them.
@@ -192,6 +213,9 @@ struct EventOps {
     /// Whether each of its decodes' pictures landed: the buffer completes failed where one did
     /// not ([`video::Landed`]).
     landings: Vec<Arc<video::Landed>>,
+    /// Its decodes whose pictures land by the host's own work, kept in its queue's marks from its
+    /// walk until their sessions signal them ([`super::surface_order::Marks::landing`]).
+    decodes: Vec<Arc<dyn super::surface_order::Landing>>,
 }
 
 /// A buffer's [`Signals`], made at its first signal of a shared event and held for its completion
@@ -493,11 +517,25 @@ impl Line {
     }
 
     /// Notes `askable`, a buffer just begun whose `CB_SCHEDULED` an ask may post, last in the
-    /// queue's order; those whose records went, or that ended uncommitted, leave.
+    /// queue's order; those at the front whose records went, or that ended uncommitted, leave
+    /// first. A queue's records are posted in its order, so its asks close in it, but for a buffer
+    /// that ends uncommitted, which leaves once those before it have: an ask of one that closed
+    /// does nothing, here or gone ([`Askable::ask`]). Only the front is looked at: the retain over
+    /// every open ask, which took each one's lock (and its record's) on every begin, took 0.47 µs
+    /// of a Super Resolution buffer's begin on the Iris Xe host (**measured** 2026-11-14, laps of
+    /// the begin, gpre m3-max-31335).
     fn askable(&self, askable: Arc<Askable>) {
         let mut asks = self.asks.lock();
-        asks.retain(|a| a.open());
+        while asks.front().is_some_and(|a| !a.open()) {
+            asks.pop_front();
+        }
         asks.push_back(askable);
+    }
+
+    /// How many asks the queue keeps (for the tests).
+    #[cfg(test)]
+    fn asks_kept(&self) -> usize {
+        self.asks.lock().len()
     }
 
     /// The buffer at `seqno`, `cb_obj_id`, where an ask may still post its `CB_SCHEDULED`.
@@ -610,31 +648,86 @@ impl Askable {
 /// handler ends, which may come before the platform lets its place go.
 const TAKE_IN_FLIGHT_MAX: usize = 48;
 
+/// How long each slice of a begin's hold for a decode's planes lasts
+/// ([`GraphicsDecoder::hold_for_decodes`]), between its looks at whether the queue waited for or
+/// its own has ended, or the device resets; the session's signal ends a slice at once.
+const LANDING_WAIT_SLICE_MS: u64 = 10;
+
 /// A command buffer's place in its queue's count of the host's command buffers made on the queue
 /// and not completed, which it leaves when dropped: with its completion handler, once that has run
-/// ([`leaving`]), or with the buffer where it is never committed.
-struct InFlight(Arc<AtomicUsize>);
+/// ([`leaving`]), or with the buffer where it is never committed. From its commit on
+/// ([`Self::commits`]) it holds a place in the queue's count of those committed too
+/// ([`QueueCounts::out`](super::tables::QueueCounts::out)), which it leaves with the other.
+struct InFlight {
+    count: Arc<AtomicUsize>,
+    out: Arc<AtomicUsize>,
+    committed: bool,
+    /// Its queue's buffers committed and not completed as it was committed, for the trip
+    /// ([`trip::idle`]).
+    depth: usize,
+}
 
 impl InFlight {
-    /// A place in `count`.
-    fn new(count: &Arc<AtomicUsize>) -> InFlight {
+    /// A place in `count`, a queue's count of command buffers made and not completed, whose count
+    /// of those committed is `out`.
+    fn new(count: &Arc<AtomicUsize>, out: &Arc<AtomicUsize>) -> InFlight {
         count.fetch_add(1, Ordering::AcqRel);
-        InFlight(Arc::clone(count))
+        InFlight {
+            count: Arc::clone(count),
+            out: Arc::clone(out),
+            committed: false,
+            depth: 0,
+        }
+    }
+
+    /// The place, its command buffer about to be committed: in its queue's count of committed
+    /// command buffers too, until dropped.
+    fn commits(mut self) -> InFlight {
+        if !self.committed {
+            let before = self.out.fetch_add(1, Ordering::AcqRel);
+            if trip::on() {
+                trip::depth(before);
+            }
+            self.depth = before;
+            self.committed = true;
+        }
+        self
     }
 }
 
 impl Drop for InFlight {
     fn drop(&mut self) {
-        self.0.fetch_sub(1, Ordering::AcqRel);
+        if self.committed {
+            self.out.fetch_sub(1, Ordering::AcqRel);
+        }
+        self.count.fetch_sub(1, Ordering::AcqRel);
     }
 }
 
-/// `handler`, after which the buffer leaves its queue's count (`in_flight`).
+/// `handler`, after which the buffer leaves its queue's count (`in_flight`). Where the trip is
+/// timed, the GPU's idle before the buffer and its pickup go by its depth at its commit
+/// ([`trip::idle`]).
 fn leaving(handler: CompletedHandler, in_flight: InFlight) -> CompletedHandler {
     Box::new(move |info: CompletedInfo| {
+        if in_flight.committed
+            && trip::on()
+            && let Some((idle, pickup)) = reims_vgpu_vulkan::core::trip::gpu()
+        {
+            trip::idle(in_flight.depth, idle, pickup);
+        }
         handler(info);
         drop(in_flight);
     })
+}
+
+/// Marks `part`, a command buffer's part before its last about to be committed, to join the next
+/// one's completion where its walk's `s` holds no event's wait or signal in it
+/// ([`Splitting::events`]): its completion is then observed by nothing but its handler from
+/// [`Parts::part_handler`], which notes its outcome for the last part's and lets its place among
+/// its queue's command buffers go (the module docs of [`super::split`], "Its parts'
+/// completions"). Whether it marked it: `false` where the platform took no mark.
+fn joins_next<P: Platform>(part: &P::CommandBuffer, s: &Splitting) -> bool {
+    !s.events && part.set_completion_joins_next(true)
 }
 
 /// A command buffer's walk where it may be committed in parts ([`super::split`]).
@@ -643,6 +736,8 @@ struct Splitting {
     context: u32,
     /// Its queue's count of command buffers made and not completed ([`InFlight`]).
     in_flight: Arc<AtomicUsize>,
+    /// Its queue's count of those committed ([`QueueCounts::out`](super::tables::QueueCounts::out)).
+    out: Arc<AtomicUsize>,
     /// When the walk of the part it is walking began.
     since: MonoTime,
     /// Its context's gate, from its first part's commit to its last ([`SplitHold`]).
@@ -651,6 +746,20 @@ struct Splitting {
     parts: Option<Arc<Parts>>,
     /// The platform keeps it whole from now on.
     whole: bool,
+    /// The part being walked into its current command buffer waits for or signals an event: at
+    /// its begin, for a cache's fill or another queue's buffer ([`Begun`]'s `waits_at_begin`),
+    /// or by an op, so its completion is observed: committed unmarked ([`joins_next`]).
+    events: bool,
+    /// Its queue's rate of GPU time to walk time, which its parts' completions update.
+    rate: Arc<QueueRate>,
+    /// Its queue's marks: a wait for its parts ends as the queue ends.
+    marks: Arc<Marks>,
+    /// Its walk waits for its parts' completions where they run far ahead of the GPU
+    /// ([`super::split`], "How far ahead of the GPU"): not once it waited for or signalled an
+    /// event by an op, whose part's completion may wait for a buffer that is committed only after
+    /// its last part, nor once a buffer of its context waited for its last commit, a wait was
+    /// cut short or a part failed.
+    paced: bool,
 }
 
 /// A chunk of a command buffer dealt to two threads, walked ([`GraphicsDecoder::walk_dealt`]).
@@ -664,6 +773,17 @@ struct Walked<P: Platform> {
     /// The blocks the walk saw written through textures over laid-out device caches or their
     /// wide homes ([`GraphicsDecoder::reconcile_laid`]).
     written: Vec<u64>,
+    /// The shapes the walk saw written ([`GraphicsDecoder::note_shape`]).
+    shapes: Vec<(u64, ShapeRef)>,
+    /// The blocks whose caches' buffers the walk named an object over
+    /// ([`GraphicsDecoder::note_over_cache`]).
+    over: Vec<u64>,
+    /// Whether the platform refused a cache's buffer its memory at a use the walk made
+    /// ([`GraphicsDecoder::out_of_memory`]).
+    out_of_memory: bool,
+    /// The first compute and render pipeline states its encoders set, 0 for none
+    /// ([`GraphicsDecoder::pipeline_set`]).
+    firsts: (u64, u64),
     /// From the hand-over to its walk's start.
     began: Duration,
     /// Its walk.
@@ -704,6 +824,8 @@ struct Deal<'a, P: Platform> {
     ours: VecDeque<(P::CommandBuffer, InFlight)>,
     /// Its queue's count of command buffers made and not completed ([`InFlight`]).
     in_flight: Arc<AtomicUsize>,
+    /// Its queue's count of those committed ([`QueueCounts::out`](super::tables::QueueCounts::out)).
+    out: Arc<AtomicUsize>,
     /// This thread's chunks walked and not yet committed or folded, at their index.
     own: Vec<Option<Walked<P>>>,
     /// The next chunk to commit or fold.
@@ -755,7 +877,7 @@ struct DealStats {
 /// and its whole op stream, `op_bytes` the stream's length (`RgfxEncoder::finish`), so a message
 /// that disagrees is not one the guest made: carrying out the ops a shorter `op_bytes` covers
 /// would drop the rest without a word and answer the buffer completed.
-fn ops_of<'m>(message: &'m [u8], m: &RgfxCommandBuffer) -> Option<&'m [u8]> {
+pub(super) fn ops_of<'m>(message: &'m [u8], m: &RgfxCommandBuffer) -> Option<&'m [u8]> {
     let ops = message.get(RGFX_COMMAND_BUFFER_OPS_OFFSET as usize..)?;
     (u64::try_from(ops.len()).ok()? == m.op_bytes).then_some(ops)
 }
@@ -780,14 +902,24 @@ pub(crate) struct Begun<P: Platform> {
     in_flight: InFlight,
     /// Its count among the users of the device caches it uses, until its commit.
     uses: Option<Uses<P>>,
+    /// A fill of a device cache its begin made found the platform refused the cache's buffer its
+    /// memory: it fails with Metal's `MTLCommandBufferErrorOutOfMemory`
+    /// ([`GraphicsDecoder::out_of_memory`]).
+    out_of_memory: bool,
     /// It holds `SURFACE_ORDER`: it signals its queue's surface timeline as it ends.
     order: bool,
     /// Its queue's marks in the surface order.
     marks: Arc<Marks>,
     /// It waits on the GPU for a buffer of another queue that has not finished.
     waits_for_order: bool,
+    /// Its command buffer waits on the GPU for an event from its begin: a fill of a device cache
+    /// it uses, or a buffer of another queue ([`Self::waits_for_order`]).
+    waits_at_begin: bool,
     /// Its queue's records the host may post at their commit.
     line: Arc<Line>,
+    /// Its queue's rate of GPU time to walk time ([`super::split`], "How far ahead of the
+    /// GPU").
+    rate: Arc<QueueRate>,
     /// Its `CB_SUBMITTED`, where it asks for one.
     submitted: Option<Arc<Submitted>>,
     /// Its `CB_SCHEDULED`, where there is a sink.
@@ -803,12 +935,94 @@ pub(crate) struct Begun<P: Platform> {
     /// It holds a video encoder, so it is walked in its turn: its session's work starts as it is
     /// walked, and so in its queue's order.
     ordered: bool,
+    /// Its queue's turns of their completion posts ([`super::completions`]).
+    completions: Arc<Completions>,
+    /// The blocks of its decode's output, where it is a decode alone that may post its completion
+    /// at its decode ([`ahead_at_decode`]).
+    ahead: Option<Vec<u64>>,
+    /// It holds a compute encoder ([`Take::computes`]).
+    computes: bool,
+    /// The names of its work, which the platform keeps for the line of a lost device that loses
+    /// it in flight ([`WorkNames`]), its walk noting the firsts of them.
+    work_names: Arc<WorkNames>,
+}
+
+/// A command buffer's turn of its completion post, taken by the first of its completion handler
+/// and its post at its decode ([`video::Landed`]), which posts its record.
+type TurnCell = Arc<Mutex<Option<CompletionTurn>>>;
+
+/// What a command buffer's completion handler ends besides its record: its turn of its completion
+/// post ([`TurnCell`]), and, where it may post its completion at its decode, its decode's place
+/// among those completed ahead of their ends ([`super::surface_order::CompletedAhead`]) and what
+/// its end tells once that post is on its ring ([`BothDone`], [`super::AheadSinks::finished`]).
+struct Ending<P: Platform> {
+    turn: TurnCell,
+    entry: Option<AheadEntry<P>>,
+    after: Option<(Arc<BothDone>, FinishedSink)>,
+}
+
+impl<P: Platform> Ending<P> {
+    /// The ending of a command buffer whose turn is `turn`, and that holds no decode completed
+    /// ahead.
+    fn of(turn: CompletionTurn) -> Self {
+        Ending {
+            turn: Arc::new(Mutex::new(Some(turn))),
+            entry: None,
+            after: None,
+        }
+    }
+}
+
+/// What runs once both a command buffer's completion posted at its decode is on its ring and its
+/// platform end has come, run by the later of the two ([`GraphicsDecoder::post_at_decode`]): the
+/// end's notice to what waits for the buffer, and the release of its context's drain, each after
+/// the record, as for a buffer whose handler posts it.
+#[derive(Default)]
+struct BothDone(Mutex<Option<Option<Then>>>);
+
+impl BothDone {
+    /// One of the two came, with what it runs (`None` for the post): runs it and the other's,
+    /// where the other came first.
+    fn came(&self, then: Option<Then>) {
+        let first = {
+            let mut state = self.0.lock();
+            match state.take() {
+                Some(first) => first,
+                None => {
+                    *state = Some(then);
+                    return;
+                }
+            }
+        };
+        for then in [first, then].into_iter().flatten() {
+            then();
+        }
+    }
+}
+
+/// Whether the op stream `take` read may post its completion at its decode, ahead of its platform
+/// end ([`video::Landed`]; the module docs of [`video`], "Completed at the decode"): a decode alone,
+/// no other video op, no render, compute or blit work, and no event's wait or signal, so nothing
+/// but the decode's picture is the guest's at its end.
+fn ahead_at_decode(take: &Take) -> Option<(u64, u64)> {
+    let alone = take.video
+        && !take.work
+        && !take.waits
+        && !take.signals
+        && take.video_ops == 1
+        && take.decodes.len() == 1;
+    alone.then(|| take.decodes[0])
 }
 
 impl<P: Platform> Begun<P> {
     /// It holds a video encoder, so it is walked in its turn.
     pub(crate) fn ordered(&self) -> bool {
         self.ordered
+    }
+
+    /// It holds a compute encoder, whose dispatches its pre-pass reads ([`super::prepass`]).
+    pub(crate) fn computes(&self) -> bool {
+        self.computes
     }
 
     /// Its `CB_SUBMITTED`, where it gets it at its take: it asks for one, waits for no event and
@@ -880,7 +1094,33 @@ fn commit_holding<C: CommandBuffer<P>, P: Platform>(
     cb: &C,
     held: Option<&Held>,
 ) -> RaiseResult<()> {
+    // The trip's stamps of a buffer this thread carries out ([`trip::set_job`]): its walk, and
+    // the commit to rt's, with rt's call; and its way up, for its record on the card.
+    let (taken, start) = trip::job();
+    let before = if start != 0 { trip::now_ns() } else { 0 };
+    if before != 0 {
+        let chain = trip::chain();
+        let chain = reims_vgpu_vulkan::core::trip::Chain {
+            gpu_end: chain.gpu_end,
+            raised: chain.raised,
+            committed: chain.committed,
+            taken: chain.taken,
+        };
+        reims_vgpu_vulkan::core::trip::set_chain(Some(chain));
+    }
     let committed = cb.commit(ON);
+    if before != 0 {
+        reims_vgpu_vulkan::core::trip::set_chain(None);
+    }
+    if before != 0
+        && let Some((called, ns)) = reims_vgpu_vulkan::core::trip::take_commit()
+    {
+        trip::count(trip::Count::Commits);
+        trip::time(trip::Stage::Walk, before.saturating_sub(start));
+        trip::time(trip::Stage::Commit, called.saturating_sub(before));
+        trip::time(trip::Stage::RtCommit, ns);
+        trip::time(trip::Stage::Up, called.saturating_sub(taken));
+    }
     if committed.is_err()
         && let Some(held) = held
     {
@@ -1017,6 +1257,8 @@ struct Take {
     uses: Vec<RgfxOpSurfaceUse>,
     /// The stream holds a `WAIT_EVENT`, of an event the host holds or not.
     waits: bool,
+    /// The stream holds a `SIGNAL_EVENT`.
+    signals: bool,
     /// The stream holds a `SUBMITTED`.
     asks: bool,
     /// The buffers of other queues its first `SURFACE_ORDER` names, where it holds one.
@@ -1028,8 +1270,23 @@ struct Take {
     video: bool,
     /// The stream holds a render, compute or blit encoder, or an op of one.
     work: bool,
+    /// The stream holds a compute encoder, whose dispatches its pre-pass reads
+    /// ([`super::prepass`]).
+    computes: bool,
+    /// The stream holds a record of command predication (an `ENCODE_START_*` op), the only ones
+    /// the walk sends: where it holds none, its command buffer is told so before any encoder
+    /// (`CommandBuffer::holds_no_predication`), and keeps nothing for one.
+    predicates: bool,
     /// The luma and chroma textures of each of its decodes, in stream order.
     decodes: Vec<(u64, u64)>,
+    /// The source luma and chroma textures of each of its encodes, in stream order.
+    encodes: Vec<(u64, u64)>,
+    /// How many video ops (decodes and encodes) it holds.
+    video_ops: usize,
+    /// The `Managed` buffers its first `UPLOADS_WRITTEN` names, with the bytes the buffer wrote
+    /// in each, which its begin brings to their GPU copies ([`GraphicsDecoder::uploads_written`]);
+    /// empty where it holds none.
+    written: Vec<RgfxUploadWritten>,
 }
 
 /// Whether the op stream `ops` ends in a `SUBMITTED`, where the bundle puts it: appended as the
@@ -1062,6 +1319,7 @@ fn take(mut ops: &[u8]) -> Take {
                 }
             }
             RGFX_OP_WAIT_EVENT => out.waits = true,
+            RGFX_OP_SIGNAL_EVENT => out.signals = true,
             RGFX_OP_SUBMITTED => out.asks = true,
             RGFX_OP_SURFACE_ORDER if out.order.is_none() => {
                 let body = &ops[RGFX_OP_BODY_OFFSET as usize..len];
@@ -1075,10 +1333,26 @@ fn take(mut ops: &[u8]) -> Take {
                 let body = &ops[RGFX_OP_BODY_OFFSET as usize..len];
                 out.commit_after = Glance::order_waits(body).collect();
             }
+            RGFX_OP_UPLOADS_WRITTEN if out.written.is_empty() => {
+                let body = &ops[RGFX_OP_BODY_OFFSET as usize..len];
+                let (written, _) = body.as_chunks::<{ size_of::<RgfxUploadWritten>() }>();
+                out.written = (written.iter())
+                    .filter_map(|w| RgfxUploadWritten::read_from_bytes(w).ok())
+                    .collect();
+            }
             RGFX_OP_ENCODER_BEGIN_VIDEO => out.video = true,
-            RGFX_OP_ENCODER_BEGIN_RENDER
-            | RGFX_OP_ENCODER_BEGIN_COMPUTE
-            | RGFX_OP_ENCODER_BEGIN_BLIT => out.work = true,
+            RGFX_OP_ENCODER_BEGIN_COMPUTE => {
+                out.work = true;
+                out.computes = true;
+            }
+            RGFX_OP_ENCODER_BEGIN_RENDER | RGFX_OP_ENCODER_BEGIN_BLIT => out.work = true,
+            RGFX_OP_COMPUTE_ENCODE_START_IF
+            | RGFX_OP_COMPUTE_ENCODE_START_WHILE
+            | RGFX_OP_COMPUTE_ENCODE_START_ELSE
+            | RGFX_OP_COMPUTE_ENCODE_START_DO_WHILE => {
+                out.work = true;
+                out.predicates = true;
+            }
             // The device's diagnostic, read as it took the buffer: no work, and nothing taken.
             RGFX_OP_GUEST_TIMES => {}
             tag => match op_group(tag) {
@@ -1088,6 +1362,8 @@ fn take(mut ops: &[u8]) -> Take {
                 RGFX_OP_GROUP_VIDEO => {
                     let body = &ops[RGFX_OP_BODY_OFFSET as usize..len];
                     out.decodes.extend(video::decode_textures(tag, body));
+                    out.encodes.extend(video::encode_textures(tag, body));
+                    out.video_ops += 1;
                 }
                 _ => {}
             },
@@ -1104,7 +1380,7 @@ fn names_order(ops: &[u8]) -> bool {
 
 /// Each op of the op stream `ops`, in stream order: its tag and its body, read in place. It stops
 /// at an op it cannot step past, as the walk does.
-fn op_bodies(mut ops: &[u8]) -> impl Iterator<Item = (u16, &[u8])> {
+pub(super) fn op_bodies(mut ops: &[u8]) -> impl Iterator<Item = (u16, &[u8])> {
     std::iter::from_fn(move || {
         let h = read::<RgfxOpHeader>(ops)?;
         let len = h.len as usize;
@@ -1222,7 +1498,9 @@ impl<P: Platform> Decoders<P> {
     /// asked before it that it follows, [`super::surface_cache::Caches::waits_for_nothing`]), it
     /// uses no block whose `SURFACE_PAGES` the surface worker is still carrying out
     /// ([`super::worker::Unsettled`]), which its begin waits for, waits for no buffer of another
-    /// queue ([`super::surface_order`]), names in its `COMMIT_ORDER` only buffers begun
+    /// queue ([`super::surface_order`]) and uses no block of a decode completed ahead of its end,
+    /// whose planes its begin may be held for ([`GraphicsDecoder::hold_for_decodes`]), names in
+    /// its `COMMIT_ORDER` only buffers begun
     /// ([`super::commit_order`]), no buffer before it holds its queue, its queue holds fewer than
     /// [`TAKE_IN_FLIGHT_MAX`] command buffers made and not completed and no answered buffer not yet
     /// begun, and each lock it takes is free, each tried. Its turn in its queue's lane and its
@@ -1256,6 +1534,7 @@ impl<P: Platform> Decoders<P> {
             || context_of(m.queue_obj_id) != context
             || shared.surface_caches.waits_for_nothing(glance.uses()) != Some(true)
             || shared.unsettled.try_any(glance.used_blocks()) != Some(false)
+            || shared.completed_ahead.try_none_of(glance.used_blocks()) != Some(true)
         {
             return false;
         }
@@ -1402,8 +1681,9 @@ enum OpenEncoder<P: Platform> {
     /// the session go on the video worker ([`video::SessionHold`]).
     Video(video::SessionHold<P>),
     /// An encoder of the op group, skipped whole: its pass named an object whose create the host
-    /// refused (an attachment, a video session). No platform encoder is open, and its ops up to
-    /// its end are dropped ([`refused`]).
+    /// refused (an attachment, a video session), or the platform made no encoder of it
+    /// ([`unmade`]). No platform encoder is open, and its ops up to its end are dropped
+    /// ([`refused`]).
     Skipped(u16),
 }
 
@@ -1589,7 +1869,7 @@ impl<P: Platform> GraphicsDecoder<P> {
     /// Runs `wait`, a wait of the command buffer's for what is committed before it, where it has a
     /// turn in its queue's lane as a wait of the lane's job ([`Lane::waiting`]): the lane starts
     /// its next buffer's walk meanwhile.
-    fn waiting<R>(&self, wait: impl FnOnce() -> R) -> R {
+    pub(crate) fn waiting<R>(&self, wait: impl FnOnce() -> R) -> R {
         match self.lane() {
             Some(lane) => lane.waiting(wait),
             None => wait(),
@@ -1648,10 +1928,198 @@ impl<P: Platform> GraphicsDecoder<P> {
         self.turn.get_mut().take()
     }
 
+    /// Waits, with no lock held, until each buffer of another queue that `order`, the
+    /// `SURFACE_ORDER` of the buffer `m`, names and the host has not walked yet is committed, or
+    /// its queue or `m`'s ends, or the device resets
+    /// ([`super::surface_order::SurfaceOrder::unwalked`]; the module doc of `surface_order`, "A
+    /// buffer named before the host walks it"): counted, with the longest. A wait past
+    /// [`BEGIN_WAIT_LOGGED`] is named in the log with what it waits for, and again as it ends.
+    fn wait_for_unwalked(&self, m: &RgfxCommandBuffer, order: &[RgfxSurfaceOrderWait]) {
+        let (queue, seqno) = (m.queue_obj_id, m.header.seqno);
+        let unwalked = (self.shared.surface_order.lock()).unwalked(queue, order.iter().copied());
+        if unwalked.is_empty() {
+            return;
+        }
+        let after: Vec<(Arc<Marks>, u64)> = (unwalked.iter())
+            .map(|(_, marks, s)| (Arc::clone(marks), *s))
+            .collect();
+        let own = self.queue_counts(queue).map(|c| Arc::clone(&c.order));
+        let clock = self.shared.platform.clock();
+        let start = clock.now_mono();
+        let mut named = false;
+        let mut slept = |_: usize| {
+            if named || clock.now_mono().saturating_duration_since(start) < BEGIN_WAIT_LOGGED {
+                return;
+            }
+            named = true;
+            let waits: Vec<String> = (unwalked.iter())
+                .filter(|(_, marks, s)| !marks.commit.reached(*s, Until::Committed))
+                .map(|(q, marks, s)| {
+                    let (taken, committed, _) = marks.progress();
+                    format!(
+                        "queue {q:#x}'s buffer {s} (the host took that queue's buffers through \
+                         {taken} and committed them through {committed})"
+                    )
+                })
+                .collect();
+            log::warn!(
+                target: "reims_vgpu::graphics",
+                "surface order: queue {queue:#x}'s buffer {seqno} has waited \
+                 {BEGIN_WAIT_LOGGED:?} at its begin for {}, which its SURFACE_ORDER names and \
+                 the host has not committed; it waits on",
+                waits.join(", ")
+            );
+        };
+        let cancel = &self.shared.commit_cancel;
+        let until = (Until::Committed, "surface-order-begin");
+        let waited =
+            super::commit_order::wait_telling(&after, own.as_deref(), cancel, until, &mut slept);
+        let took = clock.now_mono().saturating_duration_since(start);
+        if waited.slept {
+            self.shared.surface_order.lock().begin_waited(took);
+        }
+        if named {
+            log::info!(
+                target: "reims_vgpu::graphics",
+                "surface order: queue {queue:#x}'s buffer {seqno} began after {took:?}{}",
+                if waited.cut_short {
+                    ", its wait ended by a queue's end or the device's reset"
+                } else {
+                    ""
+                }
+            );
+        }
+    }
+
+    /// Holds the command buffer `m`, whose stream is `take`, at its begin until the decodes it
+    /// comes after whose pictures land by the host's own work have their pictures' planes said
+    /// written: the buffers of other queues its `SURFACE_ORDER` names, and the decodes completed
+    /// ahead of their ends whose outputs it uses ([`super::surface_order::SurfaceOrder::after_decodes`];
+    /// the module doc of `surface_order`, "A buffer named after a decode whose planes are not yet
+    /// said written"). With no lock held, on its queue's thread: first until each such buffer
+    /// its ring published is committed, so its walk has kept its decodes
+    /// ([`super::surface_order::Marks::landing`]); then until each decode kept of it has its value
+    /// signalled by its session; or until the queue waited for or `m`'s ends, or the device
+    /// resets. Nothing times it out. Counted where it waited, with the longest; a hold past
+    /// [`BEGIN_WAIT_LOGGED`] is named in the log with what it waits for, and again as it ends.
+    fn hold_for_decodes(&self, m: &RgfxCommandBuffer, take: &Take) {
+        let (queue, seqno) = (m.queue_obj_id, m.header.seqno);
+        let blocks = take.uses.iter().map(|u| u.block_offset);
+        let ahead = self.shared.completed_ahead.decodes_for(queue, blocks);
+        let named = take.order.iter().flatten().copied();
+        let after = (self.shared.surface_order.lock()).after_decodes(queue, named.chain(ahead));
+        if after.is_empty() {
+            return;
+        }
+        let own = self.queue_counts(queue).map(|c| Arc::clone(&c.order));
+        let cancel = &self.shared.commit_cancel;
+        let begun = cancel.now();
+        let clock = self.shared.platform.clock();
+        let start = clock.now_mono();
+        // What it waits for, named once past `BEGIN_WAIT_LOGGED`.
+        let mut named_in_log = false;
+        let mut tell = |_: usize| {
+            if named_in_log || clock.now_mono().saturating_duration_since(start) < BEGIN_WAIT_LOGGED
+            {
+                return;
+            }
+            named_in_log = true;
+            let waits: Vec<String> = (after.iter())
+                .filter_map(|(q, marks, s, _)| {
+                    if !marks.commit.committed_through(*s) {
+                        let (taken, committed, _) = marks.progress();
+                        return Some(format!(
+                            "queue {q:#x}'s buffer {s}, not yet committed (the host took that \
+                             queue's buffers through {taken} and committed them through \
+                             {committed})"
+                        ));
+                    }
+                    let values: Vec<String> = (marks.landings_at(*s).iter())
+                        .map(|l| l.value().to_string())
+                        .collect();
+                    (!values.is_empty()).then(|| {
+                        format!(
+                            "queue {q:#x}'s buffer {s}'s decodes, whose sessions have not \
+                             signalled {} (their pictures' planes not yet said written)",
+                            values.join(", ")
+                        )
+                    })
+                })
+                .collect();
+            log::warn!(
+                target: "reims_vgpu::graphics",
+                "surface order: queue {queue:#x}'s buffer {seqno} has been held {BEGIN_WAIT_LOGGED:?} \
+                 at its begin for {}, which it comes after; it waits on",
+                waits.join("; ")
+            );
+        };
+        // First, each buffer its ring published that is not yet committed: its walk keeps its
+        // decodes before its commit raises its queue's mark.
+        let uncommitted: Vec<(Arc<Marks>, u64)> = (after.iter())
+            .filter(|(_, marks, s, published)| *published && !marks.commit.committed_through(*s))
+            .map(|(_, marks, s, _)| (Arc::clone(marks), *s))
+            .collect();
+        let until = (Until::Committed, "surface-order-decode");
+        let waited = super::commit_order::wait_telling(
+            &uncommitted,
+            own.as_deref(),
+            cancel,
+            until,
+            &mut tell,
+        );
+        let (mut slept, mut cut) = (waited.slept, waited.cut_short);
+        // Then each decode kept of those committed whose value has not come.
+        let mut planes = false;
+        let ended = |marks: &Marks| {
+            marks.commit.has_ended()
+                || own.as_ref().is_some_and(|own| own.commit.has_ended())
+                || cancel.cut_since(begun)
+        };
+        'decodes: for (_, marks, s, _) in &after {
+            if cut || !marks.commit.committed_through(*s) {
+                continue;
+            }
+            for landing in marks.landings_at(*s) {
+                if landing.over() {
+                    continue;
+                }
+                (planes, slept) = (true, true);
+                let began = reims_vgpu_vulkan::core::long_waits::begin();
+                while !landing.wait(LANDING_WAIT_SLICE_MS) {
+                    if ended(marks) {
+                        cut = true;
+                        break;
+                    }
+                    tell(0);
+                }
+                began.end("surface-order-planes");
+                if cut {
+                    break 'decodes;
+                }
+            }
+        }
+        let took = clock.now_mono().saturating_duration_since(start);
+        if slept {
+            (self.shared.surface_order.lock()).landing_held(took, planes);
+        }
+        if named_in_log {
+            log::info!(
+                target: "reims_vgpu::graphics",
+                "surface order: queue {queue:#x}'s buffer {seqno} began after {took:?}{}",
+                if cut {
+                    ", its hold ended by a queue's end or the device's reset"
+                } else {
+                    ""
+                }
+            );
+        }
+    }
+
     /// Begins the `COMMAND_BUFFER` `message`, whose completion handler will hold `drain`: opens a
     /// command buffer on the named queue, readies the device caches its `SURFACE_USE` ops use
     /// (filling each that holds an older generation), has it wait on the GPU for the buffers of
-    /// other queues its `SURFACE_ORDER` names that have not finished, and makes its
+    /// other queues its `SURFACE_ORDER` names that have not finished, once those the host had
+    /// not walked are committed ([`Self::wait_for_unwalked`]), and makes its
     /// `CB_SUBMITTED` and, where it waits for an event or a deferred copy of a cache, its hold of
     /// its queue ([`Begun`]); where it gets its records at its take, they are posted before its
     /// fills, its ticket in the commit order issued first
@@ -1670,6 +2138,24 @@ impl<P: Platform> GraphicsDecoder<P> {
         // ([`GraphicsDecoder::refill_managed`]).
         if let Some((m, _, _)) = &parsed {
             self.refill_managed(device, context_of(m.queue_obj_id));
+        }
+        // The buffers of other queues its `SURFACE_ORDER` names that the host has not walked yet
+        // are committed before it begins, before its uses count among a device cache's users and
+        // before it takes its ticket ([`Self::wait_for_unwalked`]).
+        if let Some((m, _, take)) = &parsed
+            && let Some(order) = take.order.as_deref()
+        {
+            self.wait_for_unwalked(m, order);
+        }
+        // Then the decodes it comes after whose pictures land by the host's own work: until their
+        // planes are said written, so it is committed after the platform's acquire of what the
+        // landing wrote ([`Self::hold_for_decodes`]). Not where an answer on a doorbell's thread
+        // took its ticket already, which answers no buffer such a decode holds.
+        if let Some((m, _, take)) = &parsed
+            && self.mark.get().is_none()
+            && (take.order.is_some() || !take.uses.is_empty())
+        {
+            self.hold_for_decodes(m, take);
         }
         // The buffers of its process's other queues it is committed after, as its `COMMIT_ORDER`
         // names them ([`super::commit_order`]).
@@ -1710,11 +2196,31 @@ impl<P: Platform> GraphicsDecoder<P> {
         let Some(counts) = self.queue_counts(m.queue_obj_id) else {
             return Ok(Err(DecodeError::BadReference));
         };
+        // Counted where its process holds an escaped buffer over a copy of its pages, which the
+        // runtime brings up to date at its commit ([`super::escape`]).
+        self.escaped_copy_commit(context_of(m.queue_obj_id));
+        // The bytes it wrote in its `Managed` chunks reach their GPU copies by its commit, before
+        // its work, as a range message of each before it would bring them.
+        self.uploads_written(&take.written);
         let Some(cb) = queue.command_buffer(ON)? else {
             return Ok(Err(DecodeError::Refused));
         };
+        // Its walk sends no record of command predication where its stream holds none, before
+        // any encoder of it or of a part cut from it ([`Take::predicates`]).
+        if !take.predicates {
+            cb.holds_no_predication();
+        }
+        // Its commits, and its parts', bring up to date its process's escaped copies, which its
+        // work may reach through memory with no use naming them ([`super::escape`]).
+        if let Some(escapes) = self.escapes(context_of(m.queue_obj_id)) {
+            cb.reaches_escaped(&escapes);
+        }
+        // A lost device names it, and the first pipeline states its encoders set, where it loses
+        // it in flight ([`WorkNames`]).
+        let work_names = Arc::new(WorkNames::new(m.cb_obj_id));
+        cb.names_work(&work_names);
         super::work::command_buffer(self.context);
-        let in_flight = InFlight::new(&counts.in_flight);
+        let in_flight = InFlight::new(&counts.in_flight, &counts.out);
         // Its queue's commit marks rise to it, where its begin on a queue's service thread did
         // not note it already: begun now, and committed as the message ends
         // ([`super::commit_order`]).
@@ -1727,14 +2233,17 @@ impl<P: Platform> GraphicsDecoder<P> {
             self.settle_surface(u.block_offset);
         }
         // What its work reaches of the caches beyond its uses: a decode's new output takes its
-        // first fill as met, where the buffer holds no other work ([`Reach`]).
+        // first fill as met, where the buffer holds no other work, and the caches' buffers its
+        // video ops read or write take the pages first ([`Reach`]).
         let reach = Reach {
             context: self.context,
             work: take.work,
+            video: take.video,
             decoded: match take.work {
                 true => Vec::new(),
                 false => self.decoded_whole(&take.decodes),
             },
+            named: self.video_named(&take.decodes, &take.encodes),
         };
         let submitted = self.submitted(m.cb_obj_id, m.header.seqno, take.asks);
         // Owed by its queue from now until it is posted, after every buffer begun before it.
@@ -1758,28 +2267,67 @@ impl<P: Platform> GraphicsDecoder<P> {
             }
         };
         let answer = early.then_some(&mut answer as &mut dyn FnMut());
-        let (_, follows, uses) =
-            (self.surface_caches).before_answering(device, &cb, &take.uses, &reach, answer)?;
+        // The fills its uses ask are its, which a fill behind a buffer ordered after it finds
+        // ([`super::surface_cache::CacheCounts::behind_later`]).
+        let asker = super::surface_cache::Asker {
+            queue: m.queue_obj_id,
+            marks: Arc::clone(&counts.order),
+            seqno: m.header.seqno,
+        };
+        let super::surface_cache::Begin {
+            waits: fill_waits,
+            follows,
+            out_of_memory,
+            mut uses,
+        } = (self.surface_caches).before_answering(
+            device,
+            &cb,
+            &take.uses,
+            (&reach, Some(&asker)),
+            answer,
+        )?;
         // The buffers of other queues it runs after, on the GPU, kept for the work the host starts
-        // off it (`surface_order`).
-        let order_waits = match &take.order {
-            Some(waits) => {
-                let now = self.shared.platform.clock().now_mono();
+        // off it (`surface_order`): those its op names, and the decodes completed ahead of their
+        // ends whose outputs it uses, which the guest's slots no longer name.
+        let kept = &self.shared.completed_ahead;
+        let order_waits = if take.order.is_some() || (kept.any() && !take.uses.is_empty()) {
+            let now = self.shared.platform.clock().now_mono();
+            let blocks = take.uses.iter().map(|u| u.block_offset);
+            let ahead = kept.waits_for(m.queue_obj_id, blocks, now);
+            if take.order.is_some() || !ahead.is_empty() {
                 (self.shared.surface_order.lock()).before(
                     device,
                     m.queue_obj_id,
                     &cb,
-                    waits,
+                    (take.order.as_deref(), &ahead),
+                    kept,
                     now,
                 )?
+            } else {
+                Vec::new()
             }
-            None => Vec::new(),
+        } else {
+            Vec::new()
         };
         let waits_for_order = !order_waits.is_empty();
+        // What its end waits for on the GPU, for a later fill of a cache it uses
+        // ([`super::surface_cache::Uses::waits_on`]).
+        if let Some(uses) = uses.as_mut() {
+            uses.waits_on(
+                order_waits
+                    .iter()
+                    .map(super::surface_order::OrderWait::held),
+            );
+        }
         *self.order_waits.borrow_mut() = order_waits;
         // Those GPU waits hold back none of its records, nor its queue ([`Line`]), and nor do the
         // fills of caches made at its begin: only an event's wait, or a deferred copy's, does.
         let (behind, held) = hold(counts, follows || take.waits);
+        // A decode alone over device caches may post its completion at its decode.
+        let ahead = (ahead_at_decode(&take))
+            .filter(|_| uses.is_some() && self.sinks.ahead.is_some())
+            .map(|(luma, chroma)| self.decode_blocks(luma, chroma))
+            .filter(|blocks| !blocks.is_empty());
         let begun = Begun {
             queue_obj_id: m.queue_obj_id,
             queue: (take.video && uses.is_some()).then(|| queue.clone_ref()),
@@ -1788,10 +2336,13 @@ impl<P: Platform> GraphicsDecoder<P> {
             cb,
             in_flight,
             uses,
+            out_of_memory,
             order: take.order.is_some(),
             marks: Arc::clone(&counts.order),
             waits_for_order,
+            waits_at_begin: fill_waits || waits_for_order,
             line: Arc::clone(&counts.line),
+            rate: Arc::clone(&counts.rate),
             submitted,
             scheduled,
             first,
@@ -1799,6 +2350,10 @@ impl<P: Platform> GraphicsDecoder<P> {
             behind,
             drain,
             ordered: take.video,
+            completions: Arc::clone(&counts.completions),
+            ahead,
+            computes: take.computes,
+            work_names,
         };
         // A thread of its process that waits for it to be scheduled may ask for its record from
         // now, where it would have got it here had it asked for its `CB_SUBMITTED`.
@@ -1812,6 +2367,9 @@ impl<P: Platform> GraphicsDecoder<P> {
             counts.line.askable(Arc::clone(&askable));
             *self.asked.borrow_mut() = Some(askable);
         }
+        // cbbegun: queue, seqno: its begin is done, on the thread that began it (its queue's
+        // service thread), before its walk there or on its lane (`cenc`)
+        reims_vgpu_vulkan::core::trace::event("cbbegun", &[m.queue_obj_id, m.header.seqno]);
         Ok(Ok(begun))
     }
 
@@ -1833,21 +2391,49 @@ impl<P: Platform> GraphicsDecoder<P> {
             cb,
             in_flight,
             uses,
+            out_of_memory,
             order,
             marks,
             waits_for_order,
+            waits_at_begin,
             line,
+            rate,
             submitted,
             scheduled,
             held,
             behind,
             drain,
             ordered,
+            completions,
+            ahead,
+            work_names,
             ..
         } = begun;
+        // Its walk notes the first pipeline states its encoders set in its names
+        // ([`Self::pipeline_set`]).
+        *self.work_names.borrow_mut() = Some(work_names);
         let Some(ops) = read::<RgfxCommandBuffer>(message).and_then(|m| ops_of(message, &m)) else {
             return Ok(Err(DecodeError::Malformed));
         };
+        // cenc: queue, seqno, its op bytes, then its ops, encoders, dispatches, fence updates and
+        // fence waits ([`walk_counts`]): its walk's start, on the thread that walks it and commits
+        // it, whose `cbcommit`s up to its `cbwalked` are its parts'
+        if reims_vgpu_vulkan::core::trace::on() {
+            let [n, encoders, dispatches, updates, waits] = walk_counts(ops);
+            reims_vgpu_vulkan::core::trace::event(
+                "cenc",
+                &[
+                    queue_obj_id,
+                    seqno,
+                    ops.len().to_u64(),
+                    n,
+                    encoders,
+                    dispatches,
+                    updates,
+                    waits,
+                ],
+            );
+        }
         // A structural malformation in the stream stops the walk and is reported;
         // everything else faults the exec and propagates.
         let mut events = EventOps::default();
@@ -1861,17 +2447,32 @@ impl<P: Platform> GraphicsDecoder<P> {
             .flatten()
             .map(|context| Splitting {
                 context,
-                in_flight: Arc::clone(&in_flight.0),
+                in_flight: Arc::clone(&in_flight.count),
+                out: Arc::clone(&in_flight.out),
                 since: self.shared.platform.clock().now_mono(),
                 hold: None,
                 parts: None,
                 whole: false,
+                events: waits_at_begin,
+                rate: Arc::clone(&rate),
+                marks: Arc::clone(&marks),
+                paced: true,
             });
         let mut cb = cb;
         // Dealt to two threads at once, where it may be cut and its queue holds room for a command
-        // buffer of each chunk but its first ([`super::split`], "Two threads at once").
+        // buffer of each chunk but its first ([`super::split`], "Two threads at once"); in two
+        // chunks, one a thread, where work its queue committed before is not yet complete
+        // ([`DEALT_BEHIND_WORK`]).
         let cuts = (split.as_ref())
-            .map(|s| TAKE_IN_FLIGHT_MAX.saturating_sub(s.in_flight.load(Ordering::Acquire)) + 1)
+            .map(|s| {
+                let room = TAKE_IN_FLIGHT_MAX.saturating_sub(s.in_flight.load(Ordering::Acquire));
+                let most = if self.behind_work(&s.out) {
+                    DEALT_BEHIND_WORK
+                } else {
+                    usize::MAX
+                };
+                (room + 1).min(most)
+            })
             .and_then(|most| deal(ops, self.deal_min_bytes(), self.deal_chunk_bytes(), most));
         let walked = match cuts {
             Some(cuts) => self.walk_dealt(
@@ -1884,6 +2485,13 @@ impl<P: Platform> GraphicsDecoder<P> {
             )?,
             None => self.walk_ops(ops, &mut cb, &mut events, &mut split)?,
         };
+        // Its decodes that land by the host's own work, kept from now, before its commit raises
+        // its queue's mark, for the buffers of other queues that come after it
+        // ([`super::surface_order`], "A buffer named after a decode whose planes are not yet said
+        // written"), its walk faulted or not: a decode handed over lands all the same.
+        for landing in events.decodes.drain(..) {
+            marks.landing(seqno, landing);
+        }
         if let Err(e) = walked {
             return Ok(Err(e));
         }
@@ -1891,10 +2499,49 @@ impl<P: Platform> GraphicsDecoder<P> {
         // completion makes the buffer's.
         let (parts, split_hold) = split.map_or((None, None), |s| (s.parts, s.hold));
         // After the buffers of its queue taken before it ([`super::lane`]): its signal of its
-        // queue's surface timeline is decided in its ring's order ([`Self::order_signal`]).
+        // queue's surface timeline is decided in its ring's order ([`Self::order_signal`]), and
+        // its turn of its completion post taken in its commit order.
         self.wait_turn();
-        let signalled = self.order_signal(device, queue_obj_id, &marks, seqno, order, &cb)?;
+        let turn = completions.turn();
+        // A decode alone over device caches posts its completion at its decode where it waits
+        // for nothing and is walked whole: it signals its queue's surface timeline, which the
+        // buffers of other queues that use its output then wait for, as they would for a buffer
+        // they named ([`super::surface_order`], "A decode completed ahead of its end").
+        let ahead = ahead.filter(|_| {
+            held.is_none()
+                && !behind
+                && parts.is_none()
+                && events.signals.0.is_none()
+                && events.waits.is_empty()
+                && events.landings.len() == 1
+        });
+        let names = order || ahead.is_some();
+        let signalled = self.order_signal(device, queue_obj_id, &marks, seqno, names, &cb)?;
         let signal_committed = signalled.as_ref().map(Signalled::committed);
+        let ahead = ahead.filter(|_| signalled.is_some());
+        let landed = ahead
+            .as_ref()
+            .and_then(|_| events.landings.first().cloned());
+        let entry = ahead.map(|blocks| {
+            (self.shared.completed_ahead).enter(&self.shared.platform, blocks, queue_obj_id, seqno)
+        });
+        let after = (self.sinks.ahead.as_ref())
+            .filter(|_| landed.is_some())
+            .map(|sinks| (Arc::new(BothDone::default()), Arc::clone(&sinks.finished)));
+        let ending = Ending {
+            turn: Arc::new(Mutex::new(Some(turn))),
+            entry,
+            after,
+        };
+        let at_decode = (ending.after.as_ref()).map(|(both, _)| {
+            self.post_at_decode(
+                cb_obj_id,
+                seqno,
+                (&ending.turn, both),
+                &line,
+                scheduled.clone(),
+            )
+        });
         // Register the submission and completion paths and commit: no scheduled or completed
         // handler, so the platform posts the buffer's records from the threads that submit it
         // and see it complete, waking no handler thread; and none to submit where its records
@@ -1915,6 +2562,7 @@ impl<P: Platform> GraphicsDecoder<P> {
             drain,
             false,
             (submitted, held.clone(), scheduled),
+            ending,
         );
         let handler = signalling(handler, signalled);
         let handler = completed_with(handler, order_hold.clone());
@@ -1922,11 +2570,18 @@ impl<P: Platform> GraphicsDecoder<P> {
             Some(parts) => parts.merged(handler),
             None => handler,
         };
+        // A cache's buffer the platform refused its memory at a use the walk made, or at a fill
+        // its begin made, fails the buffer, its last part's error its own, as Metal's fails with
+        // `MTLCommandBufferErrorOutOfMemory` ([`GraphicsDecoder::out_of_memory`]).
+        if self.out_of_memory.take() | out_of_memory {
+            cb.fail_out_of_memory();
+        }
+        self.name_firsts();
         let commit = || {
             if let Some(submission) = submission {
                 cb.add_submission_handler(ON, submission)?;
             }
-            cb.add_completion_seen_handler(ON, leaving(handler, in_flight))?;
+            cb.add_completion_seen_handler(ON, leaving(handler, in_flight.commits()))?;
             if let Some(order_hold) = &order_hold {
                 order_hold.queue.fetch_add(1, Ordering::AcqRel);
             }
@@ -1955,9 +2610,12 @@ impl<P: Platform> GraphicsDecoder<P> {
             // Its end event signalled for the caches' later copies under their lock, committed
             // with it let go, still among their users, and then the early copies behind it on its
             // queue ([`super::surface_cache::Caches::finish`]); the blocks its walk saw written
-            // through textures over laid-out caches or their wide homes told first.
+            // through textures over laid-out caches or their wide homes, the shapes it saw
+            // written, and the blocks whose caches' buffers it named objects over told first.
             Some(mut uses) => {
                 uses.saw_written(self.laid_written.borrow_mut().drain(..));
+                uses.saw_shapes_written(self.shapes_written.borrow_mut().drain(..));
+                uses.saw_over_cache(self.over_caches.borrow_mut().drain(..));
                 self.surface_caches.finish(
                     device,
                     queue_obj_id,
@@ -1983,7 +2641,55 @@ impl<P: Platform> GraphicsDecoder<P> {
                 line.post_through(&scheduled);
             }
         }
+        // Its completion goes at its decode from now, where it goes there: at once where the
+        // decode is done already.
+        if let (Some(landed), Some(at_decode)) = (landed, at_decode) {
+            landed.arm(at_decode);
+        }
+        // cbwalked: queue, seqno: its walk and its last commit are done (`cenc`)
+        reims_vgpu_vulkan::core::trace::event("cbwalked", &[queue_obj_id, seqno]);
         Ok(Ok(()))
+    }
+
+    /// The post of command buffer `cb_obj_id`'s completion, at `seqno`, at its decode
+    /// ([`video::Landed::arm`]), where it takes its `turn` before its completion handler: the
+    /// records of its queue's buffers committed up to it that are not yet posted go first, in
+    /// `line`'s order, its own `scheduled` among them, then its `CB_COMPLETE` in its turn, with no
+    /// GPU times (0 for each), and failed where its picture failed already, through the sink of
+    /// such posts ([`super::AheadSinks::post`]), telling `both` once it is on the ring. Its
+    /// completion handler then posts no record ([`Self::completed_handler`]).
+    fn post_at_decode(
+        &self,
+        cb_obj_id: u64,
+        seqno: u64,
+        (turn, both): (&TurnCell, &Arc<BothDone>),
+        line: &Arc<Line>,
+        scheduled: Option<Arc<Scheduled>>,
+    ) -> video::EarlyPost {
+        let turn = Arc::clone(turn);
+        let both = Arc::clone(both);
+        let line = Arc::clone(line);
+        let sink = self.sinks.ahead.as_ref().map(|a| Arc::clone(&a.post));
+        let kept = Arc::clone(&self.shared.completed_ahead);
+        Box::new(move |landed: Arc<video::Landed>| {
+            let Some(turn) = turn.lock().take() else {
+                return;
+            };
+            let failed = landed.post().unwrap_or(false);
+            if let Some(scheduled) = &scheduled {
+                line.post_through(scheduled);
+            }
+            let record = match failed {
+                true => cb_unlanded(cb_obj_id, seqno, 0, 0),
+                false => cb_complete(cb_obj_id, seqno, 0, 0, None),
+            };
+            kept.posted();
+            let post: Post = Box::new(move || match &sink {
+                Some(sink) => sink(record, Box::new(move || both.came(None))),
+                None => both.came(None),
+            });
+            turn.finish(Some(post));
+        })
     }
 
     /// The `CB_SUBMITTED` of command buffer `cb_obj_id`, at `seqno`, where it `asks` for one and
@@ -2046,7 +2752,10 @@ impl<P: Platform> GraphicsDecoder<P> {
             self.order_release(device, queue_obj_id, marks, seqno, names, Some(queue))?;
             return Ok(false);
         };
-        let in_flight = InFlight::new(&counts.in_flight);
+        // A lost device names the guest's command buffer it stands for, where it loses it in
+        // flight ([`WorkNames`]): no encoder of it sets a pipeline state.
+        cb.names_work(&Arc::new(WorkNames::new(m.cb_obj_id)));
+        let in_flight = InFlight::new(&counts.in_flight, &counts.out);
         let mut events = EventOps::default();
         let carried = event_ops(ops);
         // A signal before a wait the stand-in carries is reached before the stand-in's end
@@ -2088,8 +2797,10 @@ impl<P: Platform> GraphicsDecoder<P> {
             let held = Arc::clone(held);
             cb.add_submission_handler(ON, Box::new(move || held.release()))?;
         }
-        // In its queue's order ([`super::lane`]): its signal, and its commit.
+        // In its queue's order ([`super::lane`]): its signal, its turn of its completion post,
+        // and its commit.
         self.wait_turn();
+        let turn = counts.completions.turn();
         let signalled =
             self.order_signal(device, queue_obj_id, &counts.order, seqno, names, &cb)?;
         let signal_committed = signalled.as_ref().map(Signalled::committed);
@@ -2100,9 +2811,10 @@ impl<P: Platform> GraphicsDecoder<P> {
             drain,
             true,
             (None, held.clone(), None),
+            Ending::of(turn),
         );
         let handler = signalling(handler, signalled);
-        cb.add_completion_seen_handler(ON, leaving(handler, in_flight))?;
+        cb.add_completion_seen_handler(ON, leaving(handler, in_flight.commits()))?;
         // In the commit order where the buffer was, after its context's range messages before it
         // ([`Self::wait_to_commit`]).
         self.wait_to_commit();
@@ -2221,7 +2933,11 @@ impl<P: Platform> GraphicsDecoder<P> {
     /// events to that no notification posted ([`Signals::finish`]), then its completion, which
     /// for a `stand_in` ([`Self::stand_in_for_failed`]) is its failure whatever the stand-in's
     /// outcome, and for a buffer one of whose decodes' pictures did not land is its failure too
-    /// ([`cb_unlanded`]), and lets `drain` (its context's) go.
+    /// ([`cb_unlanded`]), in its turn of its queue's completion posts ([`super::completions`]),
+    /// and lets `drain` (its context's) go. Where its post at its decode took its turn first
+    /// ([`Self::post_at_decode`]), it posts no record; and its decode leaves those completed ahead
+    /// of their ends as it ends (`ending`).
+    #[allow(clippy::too_many_arguments)]
     fn completed_handler(
         &self,
         cb_obj_id: u64,
@@ -2230,6 +2946,7 @@ impl<P: Platform> GraphicsDecoder<P> {
         drain: Option<Arc<Drain>>,
         stand_in: bool,
         (submitted, held, scheduled): Unposted,
+        ending: Ending<P>,
     ) -> CompletedHandler {
         let sink = self.sinks.completion.clone();
         let context = self.context;
@@ -2241,6 +2958,45 @@ impl<P: Platform> GraphicsDecoder<P> {
                 .watch(cb_obj_id, seqno, context, events.waits)
         });
         Box::new(move |info: CompletedInfo| {
+            // For the presents' late-show lines, where they are on: rt's host clock as the handler
+            // enters, and, where the walk could cut the buffer into parts, its last part's own GPU
+            // end, each on the clock the record's GPU times are placed on, which the post carries
+            // to the completion's sink (`present::with_handled`).
+            let handled = if present::late_lines() {
+                let cut = match super::split::last_part_end() {
+                    None => present::Cut::Whole,
+                    Some(0) => present::Cut::Parts(None),
+                    Some(end) => present::Cut::Parts(Some(runtime::gpu_times((end, end)).1)),
+                };
+                present::Handled {
+                    entered: rt_now(),
+                    cut,
+                }
+            } else {
+                present::Handled::NONE
+            };
+            // The trip's stamps (`super::super::trip`): rt's handler's entry, and this one's, and
+            // the buffer's GPU end for its queue's next take.
+            let entered = trip::stamp();
+            let gpu_end = if entered != 0 {
+                reims_vgpu_vulkan::core::trip::gpu_end()
+            } else {
+                0
+            };
+            let from = if entered != 0 {
+                let (at, handed) = reims_vgpu_vulkan::core::trip::handler();
+                if handed {
+                    trip::count(trip::Count::HandedOn);
+                }
+                if at != 0 {
+                    trip::time(trip::Stage::HandlerHop, entered.saturating_sub(at));
+                    at
+                } else {
+                    entered
+                }
+            } else {
+                0
+            };
             // The platform refused the buffer's completion on its own thread (a death in its
             // read, in the scope this decode carried there, which logs the death at WARN):
             // the buffer fails, as one a GPU error strikes on a Mac does, and its context's later
@@ -2269,10 +3025,34 @@ impl<P: Platform> GraphicsDecoder<P> {
             // buffer that failed may have signalled them before its fault, and a guest waiting
             // for one would wait for good: each is posted whatever the outcome.
             signals.finish();
-            let (start, end) = info.gpu_times_ns.unwrap_or((0, 0));
+            let Ending { turn, entry, after } = ending;
+            // Posted at its decode: the record is the guest's, or is on its way there in its turn,
+            // and its buffer's work is done now. What waits for its end is told once both are.
+            let Some(turn) = turn.lock().take() else {
+                drop(entry);
+                let both = after.as_ref().map(|(both, _)| Arc::clone(both));
+                let end: Then = Box::new(move || {
+                    if let Some((_, finished)) = &after {
+                        finished(seqno);
+                    }
+                    drop(drain);
+                });
+                match both {
+                    Some(both) => both.came(Some(end)),
+                    None => end(),
+                }
+                return;
+            };
+            // The GPU times on the device's clock, the one the guest's kext maps the device's
+            // times by; none is 0 for each.
+            let (start, end) = info.gpu_times_ns.map(runtime::gpu_times).unwrap_or((0, 0));
+            // Each decode's outcome is fixed as posted here ([`video::Landed::post`]).
+            let unlanded = (landings.iter()).fold(false, |any, landed| {
+                landed.post().unwrap_or_else(|| landed.failed()) | any
+            });
             let record = if stand_in {
                 cb_failed(cb_obj_id, seqno)
-            } else if info.error.is_none() && landings.iter().any(|landed| landed.failed()) {
+            } else if info.error.is_none() && unlanded {
                 cb_unlanded(cb_obj_id, seqno, start, end)
             } else {
                 cb_complete(cb_obj_id, seqno, start, end, info.error.as_ref())
@@ -2289,10 +3069,27 @@ impl<P: Platform> GraphicsDecoder<P> {
             }
             // The buffer's work and its completion are done: a drain of its context may end,
             // once the record is on the guest's ring.
-            match &sink {
-                Some(sink) => sink(record, Box::new(move || drop(drain))),
-                None => drop(drain),
+            let finished = if entered != 0 { trip::now_ns() } else { 0 };
+            if finished != 0 {
+                trip::time(trip::Stage::Ours, finished - entered);
             }
+            let post: Post = Box::new(move || {
+                if finished != 0 {
+                    trip::since(trip::Stage::Order, finished);
+                    trip::set_down(from, gpu_end);
+                }
+                match &sink {
+                    Some(sink) => present::with_handled(handled, || {
+                        sink(record, Box::new(move || drop(drain)));
+                    }),
+                    None => drop(drain),
+                }
+                if finished != 0 {
+                    trip::set_down(0, 0);
+                }
+            });
+            turn.finish(Some(post));
+            drop(entry);
         })
     }
 
@@ -2328,22 +3125,50 @@ impl<P: Platform> GraphicsDecoder<P> {
         signals.push(op.event_obj_id, op.value);
     }
 
-    /// At an encoder's end, ops left after it: where the part of the buffer walked since the
-    /// last took [`Self::split_after`], its queue holds room for another command buffer, the buffer
-    /// could be committed now ([`Self::may_commit_now`]) and its context's gate is free or its
-    /// own, hands the platform that part ([`CommandBuffer::split`]) and goes on in the command
-    /// buffer it answers, `cb` from then on ([`super::split`]). It waits for nothing. Where the
+    /// Notes the first pipeline states the walk set ([`Self::pipeline_set`]) in its command
+    /// buffer's names, before a commit of what it walked: a first noted before stays
+    /// ([`WorkNames::note_firsts`]). A dealt walk's chunks note theirs in their order instead
+    /// ([`Self::commit_dealt`]).
+    fn name_firsts(&self) {
+        if let Some(names) = self.work_names.borrow().as_ref() {
+            let (compute, render) = self.firsts.get();
+            names.note_firsts(compute, render);
+        }
+    }
+
+    /// At an encoder's end, `rest` the ops left after it: where the part of the buffer walked
+    /// since the last is long enough to cut ([`Estimate::cuts`]: [`Self::split_after`] where no
+    /// command buffer its queue committed is incomplete, else by its estimated GPU time,
+    /// [`Self::behind_work`]), an encoder begins in `rest` ([`encoder_follows`]), its queue holds
+    /// room for another command buffer, the buffer could be committed now
+    /// ([`Self::may_commit_now`]) and its context's gate is free or its own, hands the platform
+    /// that part ([`CommandBuffer::split`]) and goes on in the command buffer it answers, `cb`
+    /// from then on ([`super::split`]). It waits for nothing to cut; once it cut, it waits, where
+    /// it is paced, while its parts run too far ahead of the GPU ([`Self::pace`]). Where the
     /// platform keeps the buffer whole, it is walked whole from there.
     fn split_here(
         &self,
         cb: &mut P::CommandBuffer,
         split: &mut Option<Splitting>,
+        rest: &[u8],
     ) -> RaiseResult<()> {
         let Some(s) = split.as_mut().filter(|s| !s.whole) else {
             return Ok(());
         };
         let clock = self.shared.platform.clock();
-        if clock.now_mono().saturating_duration_since(s.since) < self.split_after()
+        let walked = clock.now_mono().saturating_duration_since(s.since);
+        let behind = self.behind_work(&s.out);
+        let estimate = (s.parts.as_ref()).map_or_else(
+            || s.rate.get().map_or(Estimate::Unknown, Estimate::Rate),
+            |parts| parts.estimate(),
+        );
+        let cuts = if behind {
+            estimate.cuts(walked, true)
+        } else {
+            walked >= self.split_after()
+        };
+        if !cuts
+            || !encoder_follows(rest)
             || s.in_flight.load(Ordering::Acquire) >= TAKE_IN_FLIGHT_MAX
             || !self.may_commit_now()
         {
@@ -2357,22 +3182,34 @@ impl<P: Platform> GraphicsDecoder<P> {
             },
         };
         let first = s.parts.is_none();
-        let parts = Arc::clone(s.parts.get_or_insert_with(Arc::default));
+        let parts =
+            Arc::clone((s.parts).get_or_insert_with(|| Arc::new(Parts::on(Arc::clone(&s.rate)))));
         // The part's own place among its queue's command buffers, until its completion; the
-        // buffer's goes on to its last part.
-        let part = parts.part_handler(InFlight::new(&s.in_flight));
-        cb.add_completion_seen_handler(ON, part)?;
+        // buffer's goes on to its last part. A part cut behind incomplete work is committed
+        // unmarked, so its completion is seen at its own end, which a paced walk waits for.
+        let place = InFlight::new(&s.in_flight, &s.out).commits();
+        let cut = (walked, clock.now_mono());
+        cb.add_completion_seen_handler(ON, parts.part_handler(place, Some(cut)))?;
+        let joins = !behind && joins_next::<P>(cb, s);
+        self.name_firsts();
         match cb.split(ON)? {
             Some(next) => {
                 *cb = next;
                 s.hold = Some(hold);
-                s.since = clock.now_mono();
+                s.events = false;
                 self.note_part_cut();
+                if s.paced && self.paces_here() {
+                    s.paced = self.pace(&parts, s.context, &s.marks);
+                }
+                s.since = clock.now_mono();
             }
             None => {
                 // Kept whole: the handler just added sees the buffer's own completion, which
                 // its outcome then is ([`Parts::merged`]); the gate stays held only where parts
-                // are out.
+                // are out. Its last part, unmarked.
+                if joins {
+                    cb.set_completion_joins_next(false);
+                }
                 s.whole = true;
                 if !first {
                     s.hold = Some(hold);
@@ -2380,6 +3217,79 @@ impl<P: Platform> GraphicsDecoder<P> {
             }
         }
         Ok(())
+    }
+
+    /// Waits, after a cut, while the buffer's parts `parts` run too far ahead of the GPU
+    /// ([`Parts::wait_ahead`]), as a wait of its lane's job ([`Self::waiting`]), so the lane's
+    /// next job walks meanwhile ([`super::split`], "How far ahead of the GPU"). The wait ends at
+    /// once where a reset of the device begins, the buffer's queue ends (`marks`), a buffer of
+    /// its context waits for its last commit ([`Self::held_back`]), or [`PACE_WAIT_MOST`] passes
+    /// with none of its parts seen complete.
+    /// Whether the walk goes on paced: not where the wait was cut short or a part failed.
+    fn pace(&self, parts: &Parts, context: u32, marks: &Marks) -> bool {
+        let clock = self.shared.platform.clock();
+        let began = clock.now_mono();
+        let cancel = &self.shared.commit_cancel;
+        let reset = cancel.now();
+        // Why the wait was cut short: 1 a reset, 2 the queue's end, 3 a buffer of the context
+        // waiting, 4 the bound.
+        let cut = std::cell::Cell::new(0_u64);
+        let progress = std::cell::Cell::new(Progress::from(began));
+        let paced = self.waiting(|| {
+            parts.wait_ahead(
+                || clock.now_mono(),
+                |completed| {
+                    let now = clock.now_mono();
+                    let mut stalled = progress.get();
+                    let since = stalled.since(completed, now);
+                    progress.set(stalled);
+                    let why = if cancel.cut_since(reset) {
+                        1
+                    } else if marks.commit.has_ended() {
+                        2
+                    } else if self.held_back(context, marks) {
+                        3
+                    } else if since >= PACE_WAIT_MOST {
+                        4
+                    } else {
+                        0
+                    };
+                    cut.set(why);
+                    #[cfg(test)]
+                    if why == 0 {
+                        (self.shared.pace_waits).fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                    }
+                    why != 0
+                },
+            )
+        });
+        if reims_vgpu_vulkan::core::trace::on() {
+            let waited = clock.now_mono().saturating_duration_since(began);
+            // cbpace: the walk's wait after a cut, in ns, whether it goes on paced, and why the
+            // wait was cut short (0 for not, or for a failed part)
+            reims_vgpu_vulkan::core::trace::event(
+                "cbpace",
+                &[
+                    u64::try_from(waited.as_nanos()).unwrap_or(u64::MAX),
+                    u64::from(paced),
+                    cut.get(),
+                ],
+            );
+        }
+        paced
+    }
+
+    /// Whether a command buffer of `context` waits for the last commit of the buffer of its queue
+    /// (`marks`) whose parts are out ([`super::split`], "How far ahead of the GPU"): a commit at
+    /// the split's gate or a buffer dealt to two threads to take it
+    /// ([`super::split::SplitGate::holds_back`]), a commit of another of the process's queues
+    /// that names the queue in the commit order
+    /// ([`super::commit_order::CommitMark::has_waiters`]), or one waiting for the context's
+    /// tickets or range messages ([`super::sequencer::Sequencer::holds_up`]).
+    fn held_back(&self, context: u32, marks: &Marks) -> bool {
+        self.shared.split_gate.holds_back(context)
+            || marks.commit.has_waiters()
+            || self.shared.sequencer.holds_up(context)
     }
 
     /// Whether the command buffer could be committed now, waiting for nothing: its turn is next,
@@ -2433,6 +3343,13 @@ impl<P: Platform> GraphicsDecoder<P> {
         self.find_named(ops);
         self.laid_uses.borrow_mut().clear();
         self.laid_written.borrow_mut().clear();
+        self.shapes_written.borrow_mut().clear();
+        self.over_caches.borrow_mut().clear();
+        self.out_of_memory.set(false);
+        self.encoder_shapes.borrow_mut().clear();
+        self.slot_shapes.borrow_mut().clear();
+        self.slot_pipeline.set(0);
+        self.firsts.set((0, 0));
     }
 
     /// [`Self::walk_ops`]' walk of `ops`, the whole of a command buffer's op stream or a range
@@ -2444,6 +3361,8 @@ impl<P: Platform> GraphicsDecoder<P> {
         events: &mut EventOps,
         split: &mut Option<Splitting>,
     ) -> RaiseResult<Result<(), DecodeError>> {
+        // The rt platform's boot diagnostics total a refused draw by its process.
+        reims_vgpu_vulkan::rt_platform::diag::walk_context(self.context);
         let mut encoder: Option<OpenEncoder<P>> = None;
         let walked = refusing(|| self.walk(ops, cb, &mut encoder, events, split));
         if let Some(open) = encoder.take() {
@@ -2478,7 +3397,9 @@ impl<P: Platform> GraphicsDecoder<P> {
         events: &mut EventOps,
         split: &mut Option<Splitting>,
     ) -> RaiseResult<Result<(), DecodeError>> {
-        let Some(in_flight) = split.as_ref().map(|s| Arc::clone(&s.in_flight)) else {
+        let Some((in_flight, out)) =
+            (split.as_ref()).map(|s| (Arc::clone(&s.in_flight), Arc::clone(&s.out)))
+        else {
             return self.walk_ops(ops, cb, events, split);
         };
         let ends = cuts.iter().copied().chain(std::iter::once(ops.len()));
@@ -2497,7 +3418,7 @@ impl<P: Platform> GraphicsDecoder<P> {
         for _ in 1..n {
             let room = in_flight.load(Ordering::Acquire) < TAKE_IN_FLIGHT_MAX;
             match if room { cb.part(ON)? } else { None } {
-                Some(part) => parts.push((part, InFlight::new(&in_flight))),
+                Some(part) => parts.push((part, InFlight::new(&in_flight, &out))),
                 None => {
                     drop(parts);
                     return self.walk_ops(ops, cb, events, split);
@@ -2550,6 +3471,7 @@ impl<P: Platform> GraphicsDecoder<P> {
             hand: &hand,
             ours,
             in_flight,
+            out,
             own: (0..n).map(|_| None).collect(),
             next: 0,
             kept: Kept::No,
@@ -2627,13 +3549,18 @@ impl<P: Platform> GraphicsDecoder<P> {
                 if let Err(e) = outcome? {
                     return Ok(Err(e));
                 }
-                self.split_here(cb, split)?;
-                return self.walk_range(&ops[deal.chunks[1].start..], cb, events, split);
+                let rest = &ops[deal.chunks[1].start..];
+                self.split_here(cb, split, rest)?;
+                return self.walk_range(rest, cb, events, split);
             }
             let walked = Walked {
                 cb: None,
                 outcome,
                 written: std::mem::take(&mut *self.laid_written.borrow_mut()),
+                shapes: std::mem::take(&mut *self.shapes_written.borrow_mut()),
+                over: std::mem::take(&mut *self.over_caches.borrow_mut()),
+                out_of_memory: self.out_of_memory.take(),
+                firsts: self.firsts.take(),
                 began: began.saturating_duration_since(deal.handed),
                 walk,
             };
@@ -2683,6 +3610,10 @@ impl<P: Platform> GraphicsDecoder<P> {
                 cb: Some((cb, Some(place))),
                 outcome,
                 written: std::mem::take(&mut *self.laid_written.borrow_mut()),
+                shapes: std::mem::take(&mut *self.shapes_written.borrow_mut()),
+                over: std::mem::take(&mut *self.over_caches.borrow_mut()),
+                out_of_memory: self.out_of_memory.take(),
+                firsts: self.firsts.take(),
                 began: began.saturating_duration_since(handed),
                 walk: clock.now_mono().saturating_duration_since(began),
             };
@@ -2745,12 +3676,14 @@ impl<P: Platform> GraphicsDecoder<P> {
                 Some(chunk) => (chunk, Duration::ZERO),
                 None => {
                     let waiting = clock.now_mono();
-                    let (chunk, did) = deal.slots.wait_for(j);
+                    let (chunk, did) = deal.slots.wait_for(j, || {
+                        #[cfg(test)]
+                        (self.shared.deal_waits).fetch_add(1, Ordering::Relaxed);
+                    });
                     let waited = clock.now_mono().saturating_duration_since(waiting);
+                    reims_vgpu_vulkan::core::long_waits::waited("deal-chunk", waited);
                     deal.stats.waited += waited;
                     deal.stats.waits += u64::from(did);
-                    #[cfg(test)]
-                    (self.shared.deal_waits).fetch_add(u64::from(did), Ordering::Relaxed);
                     let Some(chunk) = chunk else {
                         return Err(op_fault("a dealt chunk was walked by no helper"));
                     };
@@ -2763,6 +3696,10 @@ impl<P: Platform> GraphicsDecoder<P> {
                 cb: walked_into,
                 outcome,
                 written,
+                shapes,
+                over,
+                out_of_memory,
+                firsts: (compute, render),
                 began,
                 walk,
             } = chunk;
@@ -2770,7 +3707,22 @@ impl<P: Platform> GraphicsDecoder<P> {
                 return Ok(Err(e));
             }
             deal.next = j + 1;
+            if out_of_memory {
+                self.out_of_memory.set(true);
+            }
+            // Its firsts follow those of the chunks before it, before any of it is committed.
+            if let Some(names) = self.work_names.borrow().as_ref() {
+                names.note_firsts(compute, render);
+            }
             self.laid_written.borrow_mut().extend(written);
+            self.shapes_written.borrow_mut().extend(shapes);
+            let mut noted = self.over_caches.borrow_mut();
+            for block in over {
+                if !noted.contains(&block) {
+                    noted.push(block);
+                }
+            }
+            drop(noted);
             // cbdeal: queue, seqno, the chunk, 1 where the helper walked it (else 0), its op
             // bytes, the hand to its walk's start, its walk, this thread's wait for it, and the
             // hand to now, each in ns
@@ -2831,19 +3783,29 @@ impl<P: Platform> GraphicsDecoder<P> {
                         Some((part, place)) => (Some(part), place),
                         None => (None, deal.place.take()),
                     };
-                    let place = place.unwrap_or_else(|| InFlight::new(&deal.in_flight));
-                    let parts = Arc::clone(s.parts.get_or_insert_with(Arc::default));
+                    let place = (place
+                        .unwrap_or_else(|| InFlight::new(&deal.in_flight, &deal.out)))
+                    .commits();
+                    let parts = Arc::clone(
+                        (s.parts).get_or_insert_with(|| Arc::new(Parts::on(Arc::clone(&s.rate)))),
+                    );
                     let committing = part.as_ref().unwrap_or(&*cb);
-                    committing.add_completion_seen_handler(ON, parts.part_handler(place))?;
+                    committing.add_completion_seen_handler(ON, parts.part_handler(place, None))?;
+                    let joins = joins_next::<P>(committing, s);
                     match committing.commit_part(ON)? {
                         PartCut::Cut => {
                             deal.parts_out = true;
+                            s.events = false;
                             self.note_part_cut();
                         }
                         PartCut::Fails => {
                             // Kept whole, as a cut the platform refuses keeps it
                             // ([`Self::split_here`]): the handler just added sees its completion,
-                            // and the gate stays held only where parts are out.
+                            // and the gate stays held only where parts are out. Its commit is
+                            // the whole's, the last part's, unmarked.
+                            if joins {
+                                committing.set_completion_joins_next(false);
+                            }
                             s.whole = true;
                             if !deal.parts_out {
                                 s.hold = None;
@@ -2874,7 +3836,7 @@ impl<P: Platform> GraphicsDecoder<P> {
         deal.slots.stop_at(at);
         let before = deal.own.iter().enumerate().take(at).skip(deal.next);
         for (j, _) in before.filter(|(_, own)| own.is_none()) {
-            match deal.slots.wait_for(j).0 {
+            match deal.slots.wait_for(j, || {}).0 {
                 Some(chunk) if !chunk.walked() => return chunk.outcome,
                 Some(_) => {}
                 None => return Err(op_fault("a dealt chunk was walked by no helper")),
@@ -2883,10 +3845,15 @@ impl<P: Platform> GraphicsDecoder<P> {
         fault.outcome
     }
 
-    /// Finds the first [`NAMES_AT_ONCE`] objects of the current context the compute ops of the
-    /// command buffer's op stream `ops` name ([`each_named`]) in its view of the context's table,
-    /// where it has one, a few under each hold of the table's lock ([`View::find_all`]): the walk
-    /// then answers them from the view's names, as it would have found them as it reached them.
+    /// Finds the first [`NAMES_AT_ONCE`] objects of the current context that the compute and
+    /// render ops of the command buffer's op stream `ops` name ([`each_named`]), of the first
+    /// [`NAMES_READ`] names, and that its view of the context's table has not found yet, in that
+    /// view, where it has one: [`FOUND_A_HOLD`] under each hold of the table's lock
+    /// ([`View::find_all`]). The walk then answers them from the view's names, as it would have
+    /// found them as it reached them, and takes no lock of the table's for them between the
+    /// commands it encodes. A name the view found already is not looked for again, so a draw's
+    /// names, which the draws after it name again, are looked for once; one among the last
+    /// [`NAMES_RECENT`] it read is not looked at again.
     ///
     /// [`View::find_all`]: super::tables::View::find_all
     fn find_named(&self, ops: &[u8]) {
@@ -2897,23 +3864,38 @@ impl<P: Platform> GraphicsDecoder<P> {
         let Some(view) = views.iter().find(|v| v.context().id == context) else {
             return;
         };
-        let mut ids = [0u64; NAMES_AT_ONCE];
-        let mut n = 0;
+        let mut ids = [0u64; FOUND_A_HOLD];
+        let (mut n, mut looked, mut read) = (0, 0, 0);
+        let (mut recent, mut kept) = ([0u64; NAMES_RECENT], 0);
         each_named(ops, |id| {
-            if self.owned(id) {
+            read += 1;
+            let again = recent[..kept.min(NAMES_RECENT)].contains(&id);
+            if !again {
+                recent[kept % NAMES_RECENT] = id;
+                kept += 1;
+            }
+            if !again && self.owned(id) && !view.found(id) {
                 ids[n] = id;
                 n += 1;
+                looked += 1;
+                if n == FOUND_A_HOLD {
+                    view.find_all(ids);
+                    n = 0;
+                }
             }
-            n < NAMES_AT_ONCE
+            looked < NAMES_AT_ONCE && read < NAMES_READ
         });
         view.find_all(ids[..n].iter().copied());
     }
 
     /// The writers' fence ([`super::surface_cache::Caches::writes_fence`]) where the encoder being
     /// walked noted a use that may write a laid-out cache or its wide home ([`Self::note_laid`]),
-    /// for it to update as it ends; `None` where it noted none.
+    /// or a shape whose plane has another ([`Self::note_shape`]), for it to update as it ends;
+    /// `None` where it noted none.
     fn laid_writes_fence(&self, cb: &P::CommandBuffer) -> RaiseResult<Option<P::Fence>> {
-        if !self.laid_uses.borrow().iter().any(|u| u.writes) {
+        if !self.laid_uses.borrow().iter().any(|u| u.writes)
+            && !(self.surface_caches).shares_plane(&self.encoder_shapes.borrow())
+        {
             return Ok(None);
         }
         let Some(device) = cb.device() else {
@@ -2957,6 +3939,23 @@ impl<P: Platform> GraphicsDecoder<P> {
         self.surface_caches.reconcile(cb, &written)
     }
 
+    /// In the per-shape form, the encoder just ended in `cb` may have written the shapes its uses
+    /// noted ([`Self::note_shape`]): each other shape of their planes takes the write in `cb`
+    /// before the next encoder ([`super::surface_cache::Caches::reconcile_shapes`]), so it reads
+    /// the write through any texture over the plane, as the Macs' next encoders read it
+    /// (docs/graphics-kext/dgpu-oracle.md, Q37).
+    fn reconcile_shapes(&self, cb: &P::CommandBuffer) -> RaiseResult<()> {
+        self.slots_end();
+        let written = std::mem::take(&mut *self.encoder_shapes.borrow_mut());
+        if written.is_empty() {
+            return Ok(());
+        }
+        if self.surface_caches.reconcile_shapes(cb, &written)? {
+            self.out_of_memory.set(true);
+        }
+        Ok(())
+    }
+
     /// [`Self::walk_ops`]'s walk, `encoder` the one it holds open, `split` where it may commit
     /// the buffer in parts ([`Self::split_here`]), each next part then `cb`.
     fn walk(
@@ -2975,12 +3974,20 @@ impl<P: Platform> GraphicsDecoder<P> {
             };
             match op_group(tag) {
                 RGFX_OP_GROUP_FRAMING => {
+                    // An event's wait or signal: the part it goes into is observed.
+                    if matches!(tag, RGFX_OP_SIGNAL_EVENT | RGFX_OP_WAIT_EVENT)
+                        && let Some(s) = split.as_mut()
+                    {
+                        s.events = true;
+                        s.paced = false;
+                    }
                     self.framing_op((tag, body, &ops[len..]), cb, encoder, events)?;
                     if tag == RGFX_OP_ENCODER_END {
                         self.reconcile_laid(cb)?;
+                        self.reconcile_shapes(cb)?;
                     }
                     if tag == RGFX_OP_ENCODER_END && len < ops.len() {
-                        self.split_here(cb, split)?;
+                        self.split_here(cb, split, &ops[len..])?;
                     }
                 }
                 // An op of an encoder skipped whole ([`OpenEncoder::Skipped`]): dropped.
@@ -3007,6 +4014,9 @@ impl<P: Platform> GraphicsDecoder<P> {
                     let dropped =
                         marks.skips() || (marks.drops_draws() && compute::dispatches(tag));
                     if !dropped {
+                        if compute::dispatches(tag) {
+                            self.first_dispatch();
+                        }
                         match compute::decode_op(tag, body, self, enc, marks, ON) {
                             Ok(true) => {}
                             Ok(false) => return Err(unknown_op(tag)),
@@ -3028,7 +4038,7 @@ impl<P: Platform> GraphicsDecoder<P> {
                     let Some(OpenEncoder::Video(session)) = encoder.as_ref() else {
                         return Err(no_encoder(tag, "video"));
                     };
-                    let landings = &mut events.landings;
+                    let landings = (&mut events.landings, &mut events.decodes);
                     match video::decode_op(tag, body, self, session.session(), cb, landings) {
                         Ok(true) => {}
                         Ok(false) => return Err(unknown_op(tag)),
@@ -3205,28 +4215,31 @@ impl<P: Platform> GraphicsDecoder<P> {
                     }
                     built => built?,
                 };
-                let enc = cb
-                    .render_encoder(ON, &pass)?
-                    .ok_or_else(|| op_fault("the render encoder was nil"))?;
-                super::work::render_encoder(self.context);
-                *encoder = Some(OpenEncoder::Render(enc, facts));
+                // A pass the platform makes no encoder of is skipped whole ([`unmade`]).
+                *encoder = Some(match cb.render_encoder(ON, &pass)? {
+                    Some(enc) => {
+                        super::work::render_encoder(self.context);
+                        OpenEncoder::Render(enc, facts)
+                    }
+                    None => unmade(RGFX_OP_GROUP_RENDER),
+                });
             }
             RGFX_OP_ENCODER_BEGIN_COMPUTE => {
                 already_open(encoder, "ENCODER_BEGIN_COMPUTE")?;
                 self.laid_blit.set(false);
                 let desc = compute_pass(body)?;
-                let enc = cb
-                    .compute_encoder_for_pass(&desc)?
-                    .ok_or_else(|| op_fault("the compute encoder was nil"))?;
-                *encoder = Some(OpenEncoder::Compute(enc, refused::Marks::default()));
+                *encoder = Some(match cb.compute_encoder_for_pass(&desc)? {
+                    Some(enc) => OpenEncoder::Compute(enc, refused::Marks::default()),
+                    None => unmade(RGFX_OP_GROUP_COMPUTE),
+                });
             }
             RGFX_OP_ENCODER_BEGIN_BLIT => {
                 already_open(encoder, "ENCODER_BEGIN_BLIT")?;
                 self.laid_blit.set(true);
-                let enc = cb
-                    .blit_encoder(ON)?
-                    .ok_or_else(|| op_fault("the blit encoder was nil"))?;
-                *encoder = Some(OpenEncoder::Blit(enc));
+                *encoder = Some(match cb.blit_encoder(ON)? {
+                    Some(enc) => OpenEncoder::Blit(enc),
+                    None => unmade(RGFX_OP_GROUP_BLIT),
+                });
             }
             RGFX_OP_ENCODER_BEGIN_VIDEO => {
                 already_open(encoder, "ENCODER_BEGIN_VIDEO")?;
@@ -3317,13 +4330,14 @@ impl<P: Platform> GraphicsDecoder<P> {
                     events.waits.push((op.event_obj_id, op.value));
                 }
             }
-            // Carried out before the walk, wherever they lie ([`take`]); the guest's times are
-            // the device's, read as it took the buffer.
+            // Carried out before the walk, wherever they lie ([`take`]), the bytes its uploads
+            // wrote at its begin; the guest's times are the device's, read as it took the buffer.
             RGFX_OP_SURFACE_USE
             | RGFX_OP_SUBMITTED
             | RGFX_OP_SURFACE_ORDER
             | RGFX_OP_COMMIT_ORDER
-            | RGFX_OP_GUEST_TIMES => {}
+            | RGFX_OP_GUEST_TIMES
+            | RGFX_OP_UPLOADS_WRITTEN => {}
             _ => return Err(unknown_op(tag)),
         }
         Ok(())
@@ -3359,6 +4373,9 @@ impl<P: Platform> GraphicsDecoder<P> {
             set.default_raster_sample_count = Some(desc.default_raster_sample_count as u64);
         }
         pass.set_pass(&set);
+        // The rt platform's boot diagnostics count the pass where it takes a view of a video plane
+        // image as an attachment, by its shape.
+        let mut attached = reims_vgpu_vulkan::rt_platform::diag::PassAttachments::default();
 
         let stride = size_of::<RgfxRenderPassColorAttachment>();
         let color_start = RGFX_RENDER_PASS_COLOR_OFFSET as usize;
@@ -3378,6 +4395,12 @@ impl<P: Platform> GraphicsDecoder<P> {
             // The pass may write each attachment, and each resolve texture.
             self.texture_written(a.texture_obj_id);
             self.texture_written(a.resolve_texture_obj_id);
+            {
+                attached.colour(self.video_plane(a.texture_obj_id), false);
+                if resolve.is_some() {
+                    attached.colour(self.video_plane(a.resolve_texture_obj_id), true);
+                }
+            }
             let aset = ColorAttachmentSet {
                 texture: Some(Some(tex)),
                 resolve_texture: resolve.map(Some),
@@ -3465,6 +4488,7 @@ impl<P: Platform> GraphicsDecoder<P> {
             let resolve = self.get_texture(d.resolve_texture_obj_id)?;
             self.texture_written(d.texture_obj_id);
             self.texture_written(d.resolve_texture_obj_id);
+            attached.depth_or_stencil(self.video_plane(d.resolve_texture_obj_id));
             let dset = DepthAttachmentSet {
                 texture: Some(Some(tex)),
                 resolve_texture: resolve.map(Some),
@@ -3489,6 +4513,7 @@ impl<P: Platform> GraphicsDecoder<P> {
             let resolve = self.get_texture(s.resolve_texture_obj_id)?;
             self.texture_written(s.texture_obj_id);
             self.texture_written(s.resolve_texture_obj_id);
+            attached.depth_or_stencil(self.video_plane(s.resolve_texture_obj_id));
             let sset = StencilAttachmentSet {
                 texture: Some(Some(tex)),
                 resolve_texture: resolve.map(Some),
@@ -3507,6 +4532,7 @@ impl<P: Platform> GraphicsDecoder<P> {
             pass.set_stencil_attachment(&sset);
         }
 
+        reims_vgpu_vulkan::rt_platform::diag::plane_pass(&attached);
         Ok((pass, facts))
     }
 }
@@ -3574,6 +4600,33 @@ fn next_op(ops: &[u8]) -> Option<(u16, &[u8], usize)> {
     Some((h.tag, &ops[RGFX_OP_BODY_OFFSET as usize..len], len))
 }
 
+/// Whether an encoder begins in `rest`, the ops after an encoder's end, so a part cut there
+/// leaves work for the next ([`super::split`], "Where a part is cut"): between encoders a stream
+/// holds only framing ops, which put no work on the GPU of their own, an event's signal or wait
+/// and what the walk reads at the take, `SUBMITTED` among them, which the bundle puts last.
+/// Reads op headers up to the first encoder's begin. An op of another group, and one that does
+/// not parse, answer `true`: the walk faults there, after the cut as before.
+fn encoder_follows(mut rest: &[u8]) -> bool {
+    while !rest.is_empty() {
+        let Some((tag, _, len)) = next_op(rest) else {
+            return true;
+        };
+        if op_group(tag) != RGFX_OP_GROUP_FRAMING
+            || matches!(
+                tag,
+                RGFX_OP_ENCODER_BEGIN_RENDER
+                    | RGFX_OP_ENCODER_BEGIN_COMPUTE
+                    | RGFX_OP_ENCODER_BEGIN_BLIT
+                    | RGFX_OP_ENCODER_BEGIN_VIDEO
+            )
+        {
+            return true;
+        }
+        rest = &rest[len..];
+    }
+    false
+}
+
 /// The degradation a command buffer dealt to two threads counts where the platform keeps it
 /// whole at a chunk's end for a reason of [`KeptWhole`] ([`kept_whole`]).
 pub(super) const KEPT_WHOLE: &str = "two-ranges-kept-whole";
@@ -3631,28 +4684,38 @@ pub(super) const DEAL_MIN_ENCODERS: usize = 8;
 /// thread cut of it (m3-max-30753, [`super::split::SPLIT_AFTER`]).
 pub(super) const DEAL_CHUNK_BYTES: usize = 4 * 1024;
 
+/// The most chunks a command buffer is dealt in where work its queue committed before is not yet
+/// complete as its walk starts: one a thread. Its chunks are cut [`DEAL_CHUNK_BYTES`] apart so the
+/// GPU, idle, starts on the first while the rest is walked; behind earlier work the GPU is busy,
+/// and each further chunk is one more part, so one more submission to the driver and one more job
+/// of its scheduler, which the GPU waits on where it runs out of work ([`super::split`], "How many
+/// parts").
+const DEALT_BEHIND_WORK: usize = 2;
+
 /// Where a command buffer's op stream `ops` is cut into chunks dealt to two threads at once
-/// ([`super::split`], "Two threads at once"): at the end of each encoder, before the stream's
-/// last op, that ends `chunk_bytes` of ops after the last cut or more (a `most`th of the stream,
-/// where that is more), into `most` chunks at most; where it holds [`DEAL_MIN_ENCODERS`]
-/// encoders and `min_bytes` of ops at least, every one of them a render or blit encoder or an op
-/// the walk reads before it starts (`SURFACE_USE`, `SUBMITTED`, `SURFACE_ORDER`,
-/// `COMMIT_ORDER`, `GUEST_TIMES`), and none of them a pass of a rasterization rate map, an
-/// indirect command buffer's execution, reset, copy or optimization, or a residency of resources
-/// (`useResource:`, which may name an indirect command buffer): what each of those does keeps the
-/// platform's progress of the command buffer, or commands read at its commit, which keep it whole
-/// (the Vulkan platform's `CommandBufferObject::splits`). So no event's signal or wait, compute or
-/// video encoder, rate map or indirect command buffer lies in any chunk, and the platform cuts
-/// the buffer at each chunk's end, or keeps it whole only where it fails from an encoder in it
-/// on ([`PartCut`]). `None` otherwise, and for a stream that does not parse, which the walk then
-/// faults at. Reads each op's header, and a render pass's flags; a stream shorter than
-/// `min_bytes` is not read.
+/// ([`super::split`], "Two threads at once"): at the end of each encoder that another encoder
+/// follows ([`encoder_follows`]), that ends `chunk_bytes` of ops after the last cut or more (a
+/// `most`th of the stream, where that is more), into `most` chunks at most; where it holds
+/// [`DEAL_MIN_ENCODERS`] encoders and `min_bytes` of ops at least, every one of them a render or
+/// blit encoder or an op the walk reads before it starts (`SURFACE_USE`, `SUBMITTED`,
+/// `SURFACE_ORDER`, `COMMIT_ORDER`, `GUEST_TIMES`), and none of them a pass of a rasterization
+/// rate map, an indirect command buffer's execution, reset, copy or optimization, or a residency
+/// of resources (`useResource:`, which may name an indirect command buffer): what each of those
+/// does keeps the platform's progress of the command buffer, or commands read at its commit,
+/// which keep it whole (the Vulkan platform's `CommandBufferObject::splits`). So no event's
+/// signal or wait, compute or video encoder, rate map or indirect command buffer lies in any
+/// chunk, every chunk holds an encoder, and the platform cuts the buffer at each chunk's end, or
+/// keeps it whole only where it fails from an encoder in it on ([`PartCut`]). `None` otherwise,
+/// and for a stream that does not parse, which the walk then faults at. Reads each op's header,
+/// and a render pass's flags; a stream shorter than `min_bytes` is not read.
 fn deal(ops: &[u8], min_bytes: usize, chunk_bytes: usize, most: usize) -> Option<Vec<usize>> {
     if ops.len() < min_bytes || most < 2 {
         return None;
     }
     let each = chunk_bytes.max(ops.len() / most);
     let (mut at, mut encoders, mut from) = (0, 0, 0);
+    // Where the last encoder seen begins: a cut after it has no encoder after it.
+    let mut last_begin = 0;
     let mut cuts = Vec::new();
     while at < ops.len() {
         let (tag, body, len) = next_op(&ops[at..])?;
@@ -3663,8 +4726,12 @@ fn deal(ops: &[u8], min_bytes: usize, chunk_bytes: usize, most: usize) -> Option
                     return None;
                 }
                 encoders += 1;
+                last_begin = at;
             }
-            RGFX_OP_ENCODER_BEGIN_BLIT => encoders += 1,
+            RGFX_OP_ENCODER_BEGIN_BLIT => {
+                encoders += 1;
+                last_begin = at;
+            }
             RGFX_OP_ENCODER_END => {
                 let end = at + len;
                 if end < ops.len() && end - from >= each && cuts.len() + 1 < most {
@@ -3676,7 +4743,8 @@ fn deal(ops: &[u8], min_bytes: usize, chunk_bytes: usize, most: usize) -> Option
             | RGFX_OP_SUBMITTED
             | RGFX_OP_SURFACE_ORDER
             | RGFX_OP_COMMIT_ORDER
-            | RGFX_OP_GUEST_TIMES => {}
+            | RGFX_OP_GUEST_TIMES
+            | RGFX_OP_UPLOADS_WRITTEN => {}
             RGFX_OP_RENDER_EXECUTE_COMMANDS_IN_BUFFER
             | RGFX_OP_RENDER_EXECUTE_COMMANDS_INDIRECT
             | RGFX_OP_RENDER_USE_RESOURCES
@@ -3689,6 +4757,9 @@ fn deal(ops: &[u8], min_bytes: usize, chunk_bytes: usize, most: usize) -> Option
         }
         at += len;
     }
+    // The last chunk holds an encoder: a cut after the last one would leave it only the framing
+    // ops after it, no work.
+    cuts.retain(|&cut| cut <= last_begin);
     (!cuts.is_empty() && encoders >= DEAL_MIN_ENCODERS).then_some(cuts)
 }
 
@@ -3725,15 +4796,46 @@ fn helper_chunks(chunks: &[Range<usize>]) -> Vec<bool> {
     helper
 }
 
-/// Calls `found` with each object id (not nil) the compute ops of the op stream `ops` name, read
-/// as the walk reads them ([`next_op`], [`compute::names`]), in stream order, until it answers
-/// false, the stream ends or is malformed, or a compute op's body is too short for what it names
-/// or its tag is one the walk does not decode: where the walk faults, if it gets there.
+/// What the trace's `cenc` counts of a command buffer's op stream `ops`, read only while the
+/// trace is on: its ops, its encoders (their ends), its dispatches ([`compute::dispatches`]), and
+/// its fence updates and fence waits, of every encoder kind.
+fn walk_counts(mut ops: &[u8]) -> [u64; 5] {
+    let mut counts = [0u64; 5];
+    while let Some((tag, _, len)) = next_op(ops) {
+        counts[0] += 1;
+        match tag {
+            RGFX_OP_ENCODER_END => counts[1] += 1,
+            RGFX_OP_COMPUTE_UPDATE_FENCE
+            | RGFX_OP_RENDER_UPDATE_FENCE
+            | RGFX_OP_BLIT_UPDATE_FENCE => {
+                counts[3] += 1;
+            }
+            RGFX_OP_COMPUTE_WAIT_FOR_FENCE
+            | RGFX_OP_RENDER_WAIT_FOR_FENCE
+            | RGFX_OP_BLIT_WAIT_FOR_FENCE => counts[4] += 1,
+            tag if op_group(tag) == RGFX_OP_GROUP_COMPUTE && compute::dispatches(tag) => {
+                counts[2] += 1;
+            }
+            _ => {}
+        }
+        ops = &ops[len..];
+    }
+    counts
+}
+
+/// Calls `found` with each object id (not nil) the compute and render ops of the op stream `ops`
+/// name, read as the walk reads them ([`next_op`], [`compute::names`], [`render::names`]), in
+/// stream order, until it answers false, the stream ends or is malformed, or a compute or render
+/// op's body is too short for what it names or its tag is one the walk does not decode: where the
+/// walk faults, if it gets there.
 fn each_named(mut ops: &[u8], mut found: impl FnMut(u64) -> bool) {
     while let Some((tag, body, len)) = next_op(ops) {
-        if op_group(tag) == RGFX_OP_GROUP_COMPUTE
-            && compute::names(tag, body, &mut found) != Some(true)
-        {
+        let more = match op_group(tag) {
+            RGFX_OP_GROUP_COMPUTE => compute::names(tag, body, &mut found),
+            RGFX_OP_GROUP_RENDER => render::names(tag, body, &mut found),
+            _ => Some(true),
+        };
+        if more != Some(true) {
             return;
         }
         ops = &ops[len..];
@@ -3783,6 +4885,34 @@ impl<'a, P: Platform> Draws<'a, P> {
         let draws = unsafe { std::slice::from_raw_parts(self.held.as_ptr().cast(), len) };
         enc.encode_draws(ON, draws)
     }
+}
+
+/// The encoder of the op group `group` (render, compute or blit) at its `ENCODER_BEGIN_*` where
+/// the platform made none: skipped whole, as a pass that names an object whose create the host
+/// refused is ([`OpenEncoder::Skipped`]). The Vulkan platform answers none where its runtime
+/// refuses the pass (an attachment or a resolve it builds none of, a gap), and counts the
+/// refusal (`rt-refused-<kind>`). Its ops up to its end are dropped and the command buffer goes
+/// on, completing as it would have: a Metal app's sends to a nil encoder do nothing and fail no
+/// command buffer, and Metal fails none for a pass it renders. The process's first of each group
+/// is logged at WARN, the rest not, as the platform counts each refusal (docs/conventions.md).
+#[cold]
+#[inline(never)]
+fn unmade<P: Platform>(group: u16) -> OpenEncoder<P> {
+    /// Whether the first skip of each group (render, compute, blit) was logged.
+    static LOGGED: [AtomicBool; 3] = [const { AtomicBool::new(false) }; 3];
+    let (what, logged) = match group {
+        RGFX_OP_GROUP_RENDER => ("render", &LOGGED[0]),
+        RGFX_OP_GROUP_COMPUTE => ("compute", &LOGGED[1]),
+        _ => ("blit", &LOGGED[2]),
+    };
+    if !logged.swap(true, Ordering::Relaxed) {
+        log::warn!(
+            target: "reims_vgpu::graphics", kind:% = what;
+            "the platform made no {what} encoder for a command buffer's pass: the pass is skipped \
+             whole and the command buffer goes on (the rest are not logged)"
+        );
+    }
+    OpenEncoder::Skipped(group)
 }
 
 /// A fault when an encoder is already open at an `ENCODER_BEGIN_*`.
@@ -3862,6 +4992,7 @@ mod tests {
         Decoded, GraphicsVideo, GraphicsVideoSession, Landed, VideoDecode, VideoPlane, no_raise,
     };
     use super::*;
+    use reims_vgpu_vulkan::core::platform::types::CommandBufferStatus;
 
     /// One op: its header then its body, `len` the whole op.
     fn op(tag: u16, body: &[u8]) -> Vec<u8> {
@@ -4299,6 +5430,15 @@ mod tests {
         unlanded: std::sync::atomic::AtomicBool,
         /// Each decode answers no picture, as for one the stream's random access skips.
         skipped: std::sync::atomic::AtomicBool,
+        /// Each decode's [`Landed`], which a test tells of the decode done ([`Landed::decoded`]).
+        landings: Mutex<Vec<Arc<Landed>>>,
+        /// Each decode tells of itself done before it answers, as a session whose decode ended
+        /// before its command buffer's commit does.
+        decoded_at_once: std::sync::atomic::AtomicBool,
+        /// Each session's event, in the order the sessions were made: a test sets it to a
+        /// decode's value as the host's landing does once the picture's planes are said written
+        /// (`super::super::super::video_host`).
+        events: Mutex<Vec<<FakePlatform as Platform>::SharedEvent>>,
     }
 
     /// A fake host's video of H.264 and HEVC decode, recording into its [`VideoSeen`]; each of
@@ -4326,10 +5466,12 @@ mod tests {
             if !codecs.contains(&codec) || direction != RGFX_VIDEO_DECODE {
                 return None;
             }
+            let event = self.1.new_shared_event()?;
+            self.0.events.lock().push(event.clone_ref());
             Some(Arc::new(FakeSession {
                 codec,
                 seen: Arc::clone(&self.0),
-                event: self.1.new_shared_event()?,
+                event,
                 decodes: AtomicUsize::new(0),
             }))
         }
@@ -4384,6 +5526,10 @@ mod tests {
             if self.seen.unlanded.load(Ordering::Relaxed) {
                 landed.fail();
             }
+            if self.seen.decoded_at_once.load(Ordering::Relaxed) {
+                landed.decoded();
+            }
+            self.seen.landings.lock().push(Arc::clone(&landed));
             Ok(Decoded {
                 value: self.decodes.fetch_add(1, Ordering::Relaxed) as u64 + 1,
                 skipped: self.seen.skipped.load(Ordering::Relaxed),
@@ -4689,7 +5835,7 @@ mod tests {
             keys.iter().all(|&k| k == keys[0]),
             "one identity for the block"
         );
-        dec.block_released(&device, block, 0, Box::new(|| ()), no_raise());
+        dec.block_released(&device, block, 0, || (), Box::new(|| ()), no_raise());
         assert!(
             pages
                 .iter()
@@ -4698,6 +5844,18 @@ mod tests {
                 .all(|(identity, ..)| !identity.is_live()),
             "the block's release ends it"
         );
+    }
+
+    /// Whether a thread waits on the CPU for a buffer's shared event since `mark`, as the host's
+    /// work started off a command buffer waits for the buffers of other queues
+    /// (`GraphicsDecoder::wait_for_order_on_cpu`): polled until it does, [`PATIENCE`] times at
+    /// most.
+    ///
+    /// [`PATIENCE`]: crate::graphics::tests::PATIENCE
+    fn waits_on_the_cpu(p: &FakePlatform, mark: u64) -> bool {
+        crate::graphics::tests::eventually(|| {
+            (p.call_log().sels_since(mark)).contains(&"waitUntilSignaledValue:timeoutMS:")
+        })
     }
 
     /// A video decode of a command buffer that waits for a buffer of another queue starts once
@@ -4784,9 +5942,13 @@ mod tests {
         ops.extend(op(RGFX_OP_ENCODER_END, &[]));
         let message = command_buffer_message(100, 1, &ops);
         let mut walker = dec.sender(None, super::super::Sinks::default());
+        let mark = p.call_log().mark();
         std::thread::scope(|scope| {
             let walk = scope.spawn(|| walker.decode(&p.device(), &message).unwrap());
-            std::thread::sleep(std::time::Duration::from_millis(100));
+            assert!(
+                waits_on_the_cpu(&p, mark),
+                "the decode waits on the CPU for the read"
+            );
             assert!(
                 seen.decodes.lock().is_empty(),
                 "the decode waits for the read"
@@ -5102,6 +6264,485 @@ mod tests {
             .0
     }
 
+    /// The `CB_COMPLETE` records a sink took: each one's buffer, status and GPU times.
+    type Records = Arc<Mutex<Vec<RgfxCbComplete>>>;
+
+    /// Each record's buffer, status and GPU times.
+    fn posted(records: &Records) -> Vec<(u64, u32, u64, u64)> {
+        (records.lock().iter())
+            .map(|r| (r.cb_obj_id, r.status, r.gpu_start_ns, r.gpu_end_ns))
+            .collect()
+    }
+
+    /// [`cached_video_whole`]'s rig with queue 9 too, its `CB_COMPLETE` records taken, and the
+    /// seqnos of the ends told of buffers whose completions went at their decodes
+    /// ([`super::super::AheadSinks::finished`]).
+    fn video_posting() -> (
+        super::super::surface_pages::tests::Rig,
+        Arc<VideoSeen>,
+        Records,
+        Arc<Mutex<Vec<u64>>>,
+    ) {
+        let (mut r, seen) = cached_video_whole();
+        let records = Records::default();
+        let sink = Arc::clone(&records);
+        (r.dec).set_completion_sink(Arc::new(move |record| sink.lock().push(record)));
+        let ends = Arc::new(Mutex::new(Vec::new()));
+        let sink = Arc::clone(&ends);
+        (r.dec).set_finished_sink(Arc::new(move |seqno| sink.lock().push(seqno)));
+        let queue = RgfxQueueCreate {
+            header: RgfxMsgHeader {
+                r#type: RGFX_CMD_QUEUE_CREATE,
+                size: size_of::<RgfxQueueCreate>() as u32,
+                seqno: 0,
+            },
+            obj_id: 9,
+            ..RgfxQueueCreate::default()
+        };
+        assert_eq!(r.dec.decode(&r.device, queue.as_bytes()).unwrap(), Ok(()));
+        (r, seen, records, ends)
+    }
+
+    /// `message`, a `COMMAND_BUFFER`, on queue `queue`.
+    fn on_queue(mut message: Vec<u8>, queue: u64) -> Vec<u8> {
+        let at = std::mem::offset_of!(RgfxCommandBuffer, queue_obj_id);
+        message[at..at + 8].copy_from_slice(&queue.to_le_bytes());
+        message
+    }
+
+    /// The `COMMAND_BUFFER` `cb_obj_id` at `seqno` on queue 9 of [`video_posting`]'s rig that
+    /// reads its block and holds nothing else.
+    fn reads_cached_video(cb_obj_id: u64, seqno: u64) -> Vec<u8> {
+        use super::super::surface_pages::tests::BLOCK;
+        use reims_vgpu_graphics::ops::{RGFX_OP_SURFACE_USE, RgfxOpSurfaceUse};
+
+        let surface_use = RgfxOpSurfaceUse {
+            block_offset: BLOCK,
+            cpu_gen: 0,
+            flags: 0,
+            reserved_14: 0,
+        };
+        let ops = op(RGFX_OP_SURFACE_USE, surface_use.as_bytes());
+        on_queue(command_buffer_message(cb_obj_id, seqno, &ops), 9)
+    }
+
+    /// Each `encodeSignalEvent:value:` and `encodeWaitForEvent:value:` since `mark`: whether it
+    /// signals, its event's id and its value.
+    fn event_calls(
+        r: &super::super::surface_pages::tests::Rig,
+        mark: u64,
+    ) -> Vec<(bool, u64, u64)> {
+        (r.p.call_log().since(mark).iter())
+            .filter_map(|c| {
+                let signals = if c.sel == "encodeSignalEvent:value:" {
+                    true
+                } else if c.sel == "encodeWaitForEvent:value:" {
+                    false
+                } else {
+                    return None;
+                };
+                let event = c.args.first().and_then(Arg::as_obj).map_or(0, |o| o.0);
+                Some((
+                    signals,
+                    event,
+                    c.args.get(1).and_then(Arg::as_u64).unwrap_or(0),
+                ))
+            })
+            .collect()
+    }
+
+    /// A command buffer of a decode alone into device caches posts its `CB_COMPLETE` as its
+    /// session tells of the decode done, with no GPU times, ahead of its platform end, and posts
+    /// no second record at that end. Everything else moves at the end: its context's drain, its
+    /// place among its queue's buffers in flight, its decode's place among those kept by their
+    /// blocks, and the notice of its end, which the host's presents waiting for it take
+    /// ([`super::super::AheadSinks::finished`]).
+    #[test]
+    fn a_decode_alone_into_caches_completes_at_its_decode_and_ends_at_its_end() {
+        use super::super::surface_pages::tests::BLOCK;
+
+        let (r, seen, records, ends) = video_posting();
+        let in_flight = |r: &super::super::surface_pages::tests::Rig| {
+            let counts = r.dec.queue_counts(1).unwrap();
+            counts.in_flight.load(Ordering::Acquire)
+        };
+        // Walked for context 0, whose drain then holds it.
+        let mut walker = r.dec.sender(Some(0), r.dec.sinks.clone());
+        assert_eq!(
+            walker
+                .decode(&r.device, &writes_cached_video(100, 1, true))
+                .unwrap(),
+            Ok(())
+        );
+        walker.end_message();
+        let drained = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let set = Arc::clone(&drained);
+        drop(r.dec.drain_context(
+            0,
+            false,
+            Box::new(move || set.store(true, Ordering::SeqCst)),
+        ));
+        assert!(posted(&records).is_empty(), "the decode is not done");
+        let landed = Arc::clone(&seen.landings.lock()[0]);
+        landed.decoded();
+        assert_eq!(posted(&records), [(100, RGFX_CB_OK, 0, 0)]);
+        assert!(ends.lock().is_empty());
+        assert!(!drained.load(Ordering::SeqCst));
+        assert_eq!(in_flight(&r), 1);
+        assert!(r.dec.shared.completed_ahead.holds(BLOCK));
+        assert_eq!(r.dec.shared.completed_ahead.posts(), 1);
+
+        r.p.world().complete_all(CompleteOn::Caller);
+        assert_eq!(posted(&records).len(), 1, "no second record");
+        assert_eq!(*ends.lock(), [1]);
+        assert!(drained.load(Ordering::SeqCst));
+        assert_eq!(in_flight(&r), 0);
+        assert!(!r.dec.shared.completed_ahead.holds(BLOCK));
+    }
+
+    /// A completion posted at a decode keeps its queue's order: behind a buffer of the queue
+    /// committed before it whose record its platform end posts, and posted at the buffer's commit
+    /// where its decode was done before it. (The buffer before it holds no op: one that used the
+    /// decode's block would hold the decode's start, on the CPU, until its end.)
+    #[test]
+    fn a_completion_at_a_decode_goes_in_its_queues_order() {
+        let (mut r, seen, records, ends) = video_posting();
+        assert_eq!(
+            r.dec
+                .decode(&r.device, &command_buffer_message(100, 1, &[]))
+                .unwrap(),
+            Ok(())
+        );
+        let first = r.p.world().committed();
+        seen.decoded_at_once.store(true, Ordering::Relaxed);
+        assert_eq!(
+            r.dec
+                .decode(&r.device, &writes_cached_video(101, 2, true))
+                .unwrap(),
+            Ok(())
+        );
+        assert!(posted(&records).is_empty(), "behind buffer 100");
+        assert_eq!(seen.landings.lock().len(), 1);
+        for id in first {
+            r.p.world()
+                .complete(id, CommandBufferStatus::COMPLETED, None, CompleteOn::Caller);
+        }
+        assert_eq!(
+            (posted(&records).iter())
+                .map(|&(cb, status, ..)| (cb, status))
+                .collect::<Vec<_>>(),
+            [(100, RGFX_CB_OK), (101, RGFX_CB_OK)]
+        );
+        assert_eq!(posted(&records)[1], (101, RGFX_CB_OK, 0, 0));
+        assert!(ends.lock().is_empty(), "buffer 101's end is to come");
+        r.p.world().complete_all(CompleteOn::Caller);
+        assert_eq!(posted(&records).len(), 2);
+        assert_eq!(*ends.lock(), [2]);
+    }
+
+    /// A buffer of another queue that uses a decode's output, begun after the decode's
+    /// completion went at its decode, which the guest's slots then name no more, is held at its
+    /// begin until the decode's picture's planes are said written, which its session tells by
+    /// signalling the decode's value (here the test, as the host's landing does); a hold past
+    /// [`BEGIN_WAIT_LOGGED`] is named in the log, with what it waits for, and again as it ends.
+    /// It then waits on the GPU for the decode's buffer's end as for a buffer it named: for the
+    /// value of the decode's queue's timeline the decode's buffer signals. Counted as a buffer
+    /// held and as a begin held for a decode's planes; one begun after that end waits for nothing.
+    #[test]
+    fn a_reader_of_a_decode_completed_ahead_waits_on_the_gpu_for_its_end() {
+        let (mut r, seen, records, _) = video_posting();
+        let mark = r.p.call_log().mark();
+        assert_eq!(
+            r.dec
+                .decode(&r.device, &writes_cached_video(100, 1, true))
+                .unwrap(),
+            Ok(())
+        );
+        let signals: Vec<_> = (event_calls(&r, mark).into_iter())
+            .filter(|&(signals, ..)| signals)
+            .collect();
+        Arc::clone(&seen.landings.lock()[0]).decoded();
+        assert_eq!(posted(&records).len(), 1);
+        let planes = seen.events.lock()[0].clone_ref();
+        // Buffer 100's message ends, its commit noted, as its queue's thread notes it.
+        r.dec.end_message();
+        let message = reads_cached_video(200, 1);
+        let mut reader = r.dec.sender(None, super::super::Sinks::default());
+        let logs = reims_vgpu_vulkan::core::testkit::logs::capture();
+        let mut logged = Vec::new();
+        let mark = r.p.call_log().mark();
+        std::thread::scope(|scope| {
+            let read = scope.spawn(|| reader.decode(&r.p.device(), &message).unwrap());
+            let holds = || {
+                (r.p.call_log().since(mark).iter())
+                    .any(|c| c.obj == planes.id() && c.sel == "waitUntilSignaledValue:timeoutMS:")
+            };
+            let held = crate::graphics::tests::eventually(|| read.is_finished() || holds());
+            assert!(
+                held && !read.is_finished(),
+                "the reader was begun before the decode's planes were said written"
+            );
+            r.p.virtual_clock()
+                .advance(BEGIN_WAIT_LOGGED + Duration::from_millis(20));
+            let named = crate::graphics::tests::eventually(|| {
+                logged.extend(logs.take());
+                (logged.iter()).any(|(_, _, line)| line.contains("has been held"))
+            });
+            assert!(named && !read.is_finished(), "held past 2 s");
+            planes.set_signaled_value(1).unwrap();
+            assert_eq!(read.join().unwrap(), Ok(()));
+        });
+        let waits = |r: &super::super::surface_pages::tests::Rig, mark| {
+            (event_calls(r, mark).into_iter())
+                .filter(|&(signals, ..)| !signals)
+                .collect::<Vec<_>>()
+        };
+        let waited = waits(&r, mark);
+        assert_eq!(waited.len(), 1, "{waited:?}");
+        let (_, event, value) = waited[0];
+        assert!(
+            signals.contains(&(true, event, value)),
+            "the decode's buffer signals {event} to {value} at its end: {signals:?}"
+        );
+        let order = r.dec.shared.surface_order.lock().counts();
+        assert_eq!(
+            (
+                order.held,
+                order.landing_holds,
+                order.landing_holds_for_planes
+            ),
+            (1, 1, 1)
+        );
+        logged.extend(logs.take());
+        let held = (logged.iter())
+            .position(|(level, _, line)| {
+                *level == log::Level::Warn
+                    && line.contains("queue 0x9's buffer 1 has been held 2s at its begin")
+                    && line.contains(
+                        "queue 0x1's buffer 1's decodes, whose sessions have not signalled 1",
+                    )
+            })
+            .unwrap_or_else(|| panic!("the hold past 2 s is named: {logged:?}"));
+        assert!(
+            (logged[held..].iter()).any(|(level, _, line)| *level == log::Level::Info
+                && line.contains("queue 0x9's buffer 1 began after")),
+            "its end is named: {logged:?}"
+        );
+
+        r.p.world().complete_all(CompleteOn::Caller);
+        let mark = r.p.call_log().mark();
+        assert_eq!(
+            r.dec
+                .decode(&r.device, &reads_cached_video(201, 2))
+                .unwrap(),
+            Ok(())
+        );
+        assert!(waits(&r, mark).is_empty(), "its end has come");
+    }
+
+    /// A video decode of another queue into a decode's output, begun after the decode's
+    /// completion went at its decode, waits on the CPU for the decode's buffer's end before its
+    /// session's work starts, as it would for a buffer it named.
+    #[test]
+    fn a_decode_after_a_decode_completed_ahead_waits_on_the_cpu_for_its_end() {
+        let (mut r, seen, records, _) = video_posting();
+        assert_eq!(
+            r.dec
+                .decode(&r.device, &writes_cached_video(100, 1, true))
+                .unwrap(),
+            Ok(())
+        );
+        Arc::clone(&seen.landings.lock()[0]).decoded();
+        assert_eq!(posted(&records).len(), 1);
+        let message = on_queue(writes_cached_video(200, 1, true), 9);
+        let mut walker = r.dec.sender(None, super::super::Sinks::default());
+        let mark = r.p.call_log().mark();
+        std::thread::scope(|scope| {
+            let walk = scope.spawn(|| walker.decode(&r.p.device(), &message).unwrap());
+            assert!(
+                waits_on_the_cpu(&r.p, mark),
+                "the decode waits on the CPU for buffer 100's end"
+            );
+            assert_eq!(
+                seen.decodes.lock().len(),
+                1,
+                "it waits for buffer 100's end"
+            );
+            r.p.world().complete_all(CompleteOn::Caller);
+            assert_eq!(walk.join().unwrap(), Ok(()));
+        });
+        assert_eq!(seen.decodes.lock().len(), 2);
+    }
+
+    /// A lock's download of a decode's output asked after the decode's completion went at its
+    /// decode copies the cache out once the decode's buffer has ended: its copy waits on the GPU
+    /// for the value the decode's buffer signals at its end, with no wait of its own added.
+    #[test]
+    fn a_download_after_a_decode_completed_ahead_copies_after_its_end() {
+        use super::super::surface_pages::tests::BLOCK;
+
+        let (mut r, seen, records, _) = video_posting();
+        let mark = r.p.call_log().mark();
+        assert_eq!(
+            r.dec
+                .decode(&r.device, &writes_cached_video(100, 1, true))
+                .unwrap(),
+            Ok(())
+        );
+        let signals: Vec<_> = (event_calls(&r, mark).into_iter())
+            .filter(|&(signals, ..)| signals)
+            .collect();
+        Arc::clone(&seen.landings.lock()[0]).decoded();
+        assert_eq!(posted(&records).len(), 1);
+        let mark = r.p.call_log().mark();
+        let done = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let set = Arc::clone(&done);
+        r.dec.surface_download(
+            &r.device,
+            BLOCK,
+            Box::new(move || set.store(true, Ordering::SeqCst)),
+            super::super::no_raise(),
+        );
+        let waits = event_calls(&r, mark);
+        assert!(
+            (waits.iter()).any(|&(s, event, value)| !s && signals.contains(&(true, event, value))),
+            "the copy waits for the decode's buffer's end: {waits:?} {signals:?}"
+        );
+        assert!(!done.load(Ordering::SeqCst));
+        r.p.world().complete_all(CompleteOn::Caller);
+        assert!(done.load(Ordering::SeqCst));
+    }
+
+    /// A present of a decode's output asked after the decode's completion went at its decode,
+    /// whose writers the guest's slots no longer name, waits for the decode's buffer as for a
+    /// writer named: until its end. Counted. (The rig's guest names no writers at all.)
+    #[test]
+    fn a_present_after_a_decode_completed_ahead_waits_for_its_end() {
+        let (mut r, seen, records, _) = video_posting();
+        assert_eq!(
+            r.dec
+                .decode(&r.device, &writes_cached_video(100, 1, true))
+                .unwrap(),
+            Ok(())
+        );
+        let writers = |r: &super::super::surface_pages::tests::Rig| {
+            (r.dec.surface_present(0x99).unwrap().writers.iter())
+                .map(|w| (w.queue_obj_id, w.seqno))
+                .collect::<Vec<_>>()
+        };
+        Arc::clone(&seen.landings.lock()[0]).decoded();
+        assert_eq!(posted(&records).len(), 1);
+        assert_eq!(writers(&r), [(1, 1)]);
+        assert_eq!(r.dec.shared.completed_ahead.presents_held(), 1);
+        r.p.world().complete_all(CompleteOn::Caller);
+        assert!(writers(&r).is_empty());
+    }
+
+    /// A blit of another queue that copies from a decode's output, its luma texture's texels and
+    /// its buffer's bytes, begun after the decode's completion went at its decode, waits on the
+    /// GPU, ahead of its copies, for the value the decode's buffer signals at its end; and the
+    /// decode's buffer signals it only behind its wait for its session's event to reach the
+    /// decode's value, which the session signals once the picture has landed, its copy or its draw
+    /// done (`super::super::super::video_host`'s tests,
+    /// `a_picture_landed_behind_its_decode_done_is_posted_then_and_signalled_once_landed`). The
+    /// guest names the output's block with the copies, as its driver names every surface a buffer
+    /// uses.
+    #[test]
+    fn a_blit_from_a_decode_completed_ahead_copies_after_its_end() {
+        use super::super::surface_pages::tests::BLOCK;
+        use reims_vgpu_graphics::ops::blit::{
+            RGFX_OP_BLIT_COPY_BUFFER_TO_BUFFER, RGFX_OP_BLIT_COPY_TEXTURE_TO_BUFFER,
+            RgfxBlitOpCopyBufferToBuffer, RgfxBlitOpCopyTextureToBuffer,
+        };
+        use reims_vgpu_graphics::ops::{RGFX_OP_SURFACE_USE, RgfxOpSurfaceUse};
+
+        let (mut r, seen, records, _) = video_posting();
+        let mark = r.p.call_log().mark();
+        assert_eq!(
+            r.dec
+                .decode(&r.device, &writes_cached_video(100, 1, true))
+                .unwrap(),
+            Ok(())
+        );
+        let decoding = event_calls(&r, mark);
+        let session = (decoding.iter())
+            .position(|&(signals, _, value)| !signals && value == 1)
+            .expect("the decode's buffer waits for its session's value");
+        let signals: Vec<_> = (decoding.iter().enumerate())
+            .filter(|&(_, &(signals, ..))| signals)
+            .map(|(at, &call)| (at, call))
+            .collect();
+        assert!(
+            !signals.is_empty() && signals.iter().all(|&(at, _)| at > session),
+            "its end's signals come behind its session's wait: {decoding:?}"
+        );
+        Arc::clone(&seen.landings.lock()[0]).decoded();
+        assert_eq!(posted(&records).len(), 1);
+        // Its picture's planes said written, as the host's landing signals them: the blit's
+        // begin, held until then, goes on.
+        seen.events.lock()[0].set_signaled_value(1).unwrap();
+
+        let surface_use = RgfxOpSurfaceUse {
+            block_offset: BLOCK,
+            cpu_gen: 0,
+            flags: 0,
+            reserved_14: 0,
+        };
+        let texels = RgfxBlitOpCopyTextureToBuffer {
+            source_texture_obj_id: 7,
+            destination_buffer_obj_id: 2,
+            source_size_width: 64,
+            source_size_height: 16,
+            source_size_depth: 1,
+            destination_bytes_per_row: 64,
+            destination_bytes_per_image: 64 * 16,
+            ..RgfxBlitOpCopyTextureToBuffer::default()
+        };
+        let bytes = RgfxBlitOpCopyBufferToBuffer {
+            source_buffer_obj_id: 6,
+            destination_buffer_obj_id: 2,
+            source_offset: 32,
+            destination_offset: 2048,
+            size: 64 * 16,
+        };
+        let mut ops = op(RGFX_OP_SURFACE_USE, surface_use.as_bytes());
+        ops.extend(op(RGFX_OP_ENCODER_BEGIN_BLIT, &[]));
+        ops.extend(op(RGFX_OP_BLIT_COPY_TEXTURE_TO_BUFFER, texels.as_bytes()));
+        ops.extend(op(RGFX_OP_BLIT_COPY_BUFFER_TO_BUFFER, bytes.as_bytes()));
+        ops.extend(op(RGFX_OP_ENCODER_END, &[]));
+        let blit = on_queue(command_buffer_message(200, 1, &ops), 9);
+        let mark = r.p.call_log().mark();
+        assert_eq!(r.dec.decode(&r.device, &blit).unwrap(), Ok(()));
+        let calls = r.p.call_log().since(mark);
+        let id = |a: Option<&Arg>| a.and_then(Arg::as_obj).map_or(0, |o| o.0);
+        let wait = (calls.iter())
+            .position(|c| {
+                c.sel == "encodeWaitForEvent:value:"
+                    && signals.iter().any(|&(_, (_, event, value))| {
+                        id(c.args.first()) == event && c.args.get(1) == Some(&Arg::U64(value))
+                    })
+            })
+            .expect("the blit waits for the decode's buffer's end");
+        let Some(ObjHandle::Buffer(into)) = r.dec.object(2) else {
+            panic!("no buffer 2");
+        };
+        let into = Arg::obj(into);
+        let copies: Vec<_> = (calls.iter().enumerate())
+            .filter(|(_, c)| c.sel.starts_with("copyFrom") && c.args.contains(&into))
+            .map(|(at, c)| (at, c.sel.split(':').next().unwrap_or_default()))
+            .collect();
+        assert!(
+            (copies.iter()).any(|&(_, sel)| sel == "copyFromTexture")
+                && (copies.iter()).any(|&(_, sel)| sel == "copyFromBuffer"),
+            "{copies:?}"
+        );
+        assert!(
+            copies.iter().all(|&(at, _)| at > wait),
+            "a copy ahead of its wait: {copies:?}, the wait at {wait}"
+        );
+        assert_eq!(r.dec.shared.surface_order.lock().counts().held, 1);
+    }
+
     /// A decoder's new output, a command buffer of a decode alone whose textures are the whole of
     /// the surface's two planes, takes no fill of its cache: the cache made as zeros, the decode
     /// waits for those, its picture lands over them, and nothing is copied in from the pages. The
@@ -5307,28 +6948,32 @@ mod tests {
         let logs = reims_vgpu_vulkan::core::testkit::logs::capture();
         let message = writes_cached_video(101, 2, true);
         let p = Arc::clone(&r.p);
+        let decoders = r.dec.decoders();
         let mut walker = r.dec.sender(None, super::super::Sinks::default());
         std::thread::scope(|scope| {
             let walk = scope.spawn(|| walker.decode(&p.device(), &message).unwrap());
-            let mut lines = Vec::new();
+            // The wait looks, and looks again: so the look after the first one seen began after
+            // the platform's clock moved on, and went on.
+            let looked_twice = |what: &str| {
+                let looks = decoders.cache_wait_looks();
+                assert!(
+                    crate::graphics::tests::eventually(|| decoders.cache_wait_looks() > looks + 1),
+                    "{what}: the wait goes on"
+                );
+            };
+            looked_twice("the decode waits for the fill");
             let named = |lines: &[reims_vgpu_vulkan::core::testkit::logs::Line]| {
                 (lines.iter()).any(|(level, _, line)| {
                     *level == log::Level::Warn && line.contains("has not finished after 2s")
                 })
             };
-            // The platform's clock moves on, a second at a time, until the log names the wait.
-            for _ in 0..1000 {
-                lines.extend(logs.take());
-                if named(&lines) {
-                    break;
-                }
-                p.virtual_clock().advance(std::time::Duration::from_secs(1));
-                std::thread::sleep(std::time::Duration::from_millis(10));
-            }
+            p.virtual_clock().advance(std::time::Duration::from_secs(2));
+            looked_twice("2 s on");
+            let lines = logs.take();
             assert!(named(&lines), "the wait is named: {lines:?}");
             p.virtual_clock()
                 .advance(std::time::Duration::from_secs(60));
-            std::thread::sleep(std::time::Duration::from_millis(50));
+            looked_twice("a minute on");
             assert!(
                 !walk.is_finished() && seen.decodes.lock().is_empty(),
                 "the decode waits for the fill"
@@ -5357,13 +7002,376 @@ mod tests {
         let mut walker = r.dec.sender(None, super::super::Sinks::default());
         std::thread::scope(|scope| {
             let walk = scope.spawn(|| walker.decode(&p.device(), &message));
-            std::thread::sleep(std::time::Duration::from_millis(100));
+            let looks = decoders.cache_wait_looks();
+            assert!(
+                crate::graphics::tests::eventually(|| decoders.cache_wait_looks() > looks + 1),
+                "the decode waits for the fill"
+            );
             assert!(!walk.is_finished(), "the decode waits for the fill");
             decoders.resetting();
             assert!(walk.join().unwrap().is_err(), "the op faults");
         });
         decoders.reset_done();
         assert!(seen.decodes.lock().is_empty());
+        p.world().complete_all(CompleteOn::Caller);
+    }
+
+    /// [`cached_video`]'s rig with command queue 3 made too, and two buffers: queue 3's reader of
+    /// the block at seqno 1, which names in its `SURFACE_ORDER` queue 1's buffer at seqno 2; and
+    /// that buffer, a decode into the block at the CPU's generation 1, past the generation 0 queue
+    /// 1's buffer at seqno 1 fills the cache at ([`writes_cached_video`]). Where `published`, the
+    /// two queues' rings have published both buffers, as the host reads its rings; else the
+    /// order is given nothing of them to read, as the decoder's own tests give it.
+    fn named_ahead(
+        published: bool,
+    ) -> (
+        super::super::surface_pages::tests::Rig,
+        Arc<VideoSeen>,
+        [Vec<u8>; 2],
+    ) {
+        use super::super::surface_pages::tests::BLOCK;
+        use reims_vgpu_graphics::ops::{
+            RGFX_OP_SURFACE_ORDER, RGFX_OP_SURFACE_USE, RGFX_SURFACE_USE_WRITES, RgfxOpSurfaceUse,
+            RgfxSurfaceOrderWait,
+        };
+
+        let (mut r, seen) = cached_video();
+        let queue = RgfxQueueCreate {
+            header: RgfxMsgHeader {
+                r#type: RGFX_CMD_QUEUE_CREATE,
+                size: size_of::<RgfxQueueCreate>() as u32,
+                seqno: 0,
+            },
+            obj_id: 3,
+            ..RgfxQueueCreate::default()
+        };
+        assert_eq!(r.dec.decode(&r.device, queue.as_bytes()).unwrap(), Ok(()));
+        if published {
+            r.dec.surface_order_queue_made(1, Arc::new(|| Some(2)));
+            r.dec.surface_order_queue_made(3, Arc::new(|| Some(1)));
+        }
+        let on = |queue_obj_id: u64, cb_obj_id: u64, seqno: u64, ops: &[u8]| {
+            let mut message = command_buffer_message(cb_obj_id, seqno, ops);
+            let (mut m, _) = RgfxCommandBuffer::read_from_prefix(&message).unwrap();
+            m.queue_obj_id = queue_obj_id;
+            message[..size_of::<RgfxCommandBuffer>()].copy_from_slice(m.as_bytes());
+            message
+        };
+        let surface_use = |cpu_gen: u64, flags: u32| {
+            let u = RgfxOpSurfaceUse {
+                block_offset: BLOCK,
+                cpu_gen,
+                flags,
+                reserved_14: 0,
+            };
+            op(RGFX_OP_SURFACE_USE, u.as_bytes())
+        };
+        // Queue 3's reader of the block, which names queue 1's buffer at seqno 2, the decode.
+        let named = RgfxSurfaceOrderWait {
+            queue_obj_id: 1,
+            seqno: 2,
+        };
+        let mut ops = op(RGFX_OP_SURFACE_ORDER, named.as_bytes());
+        ops.extend(surface_use(0, 0));
+        let reader = on(3, 300, 1, &ops);
+        // Queue 1's decode into the block at the CPU's generation 1, past the cache's 0.
+        let decode = RgfxVideoOpDecodeH264 {
+            bitstream_buffer_obj_id: 2,
+            bitstream_offset: 0,
+            bitstream_size: 100,
+            luma_texture_obj_id: 7,
+            chroma_texture_obj_id: 8,
+            ..RgfxVideoOpDecodeH264::default()
+        };
+        let mut ops = surface_use(1, RGFX_SURFACE_USE_WRITES);
+        let pass = RgfxOpVideoPass { session_obj_id: 40 };
+        ops.extend(op(RGFX_OP_ENCODER_BEGIN_VIDEO, pass.as_bytes()));
+        ops.extend(op(RGFX_OP_VIDEO_DECODE_H264, decode.as_bytes()));
+        ops.extend(op(RGFX_OP_ENCODER_END, &[]));
+        let decoding = on(1, 101, 2, &ops);
+
+        (r, seen, [reader, decoding])
+    }
+
+    /// A buffer of another queue that names in its `SURFACE_ORDER` a decode its queue's thread has
+    /// not yet walked, and that uses the decode's output, is begun only once the decode is
+    /// committed, though its queue's thread took it first: so the decode's begin, which fills the
+    /// output's cache for the CPU's newer generation, finds it among no user of the cache, and its
+    /// fill waits on the GPU for none of its end. Begun first, the reader's end would be among the
+    /// fill's waits while the reader waits on the GPU for the decode's signal, which the decode's
+    /// commit carries after its walk, and the walk waits on the CPU for that fill: neither would
+    /// ever finish. The begin's wait is counted, and no fill behind a later buffer is. (The
+    /// reader is then held for the decode's picture's planes until they are said written,
+    /// [`a_reader_named_after_a_decode_is_committed_once_its_planes_are_said_written`].)
+    #[test]
+    fn a_buffer_naming_a_decode_not_yet_walked_begins_after_its_commit() {
+        use super::super::surface_pages::tests::BLOCK;
+
+        let (r, seen, [reader, decoding]) = named_ahead(true);
+        let p = Arc::clone(&r.p);
+        let device = p.device();
+        let marks = Arc::clone(&r.dec.queue_counts(1).expect("queue 1").order);
+        let mut first = r.dec.sender(None, super::super::Sinks::default());
+        let mut second = r.dec.sender(None, super::super::Sinks::default());
+        // Queue 1's first buffer fills the cache at generation 0, and is committed and done.
+        let message = writes_cached_video(100, 1, false);
+        let begun = first
+            .begin_taken(&device, &message, Some(1), false)
+            .unwrap();
+        let begun = begun.unwrap();
+        assert_eq!(
+            first
+                .finish_command_buffer(&device, &message, begun)
+                .unwrap(),
+            Ok(())
+        );
+        first.end_message();
+        p.world().complete_all(CompleteOn::Caller);
+        std::thread::scope(|scope| {
+            let device = &device;
+            // Queue 3's thread takes the reader first.
+            let taken_first = scope.spawn(|| {
+                let begun = (second.begin_taken(device, &reader, Some(3), false).unwrap())
+                    .expect("the reader is begun");
+                let done = (second.finish_command_buffer(device, &reader, begun)).unwrap();
+                second.end_message();
+                done
+            });
+            let waits = crate::graphics::tests::eventually(|| {
+                marks.commit.has_waiters() || taken_first.is_finished()
+            });
+            assert!(
+                waits && !taken_first.is_finished(),
+                "the reader was begun before the decode it names was committed"
+            );
+            let begun = (first
+                .begin_taken(device, &decoding, Some(1), false)
+                .unwrap())
+            .expect("the decode is begun");
+            let named = r.dec.caches().waits_named(BLOCK);
+            assert!(
+                named.contains("queue 0x1's end") && !named.contains("queue 0x3"),
+                "the decode's fill waits for the reader: {named}"
+            );
+            // The decode's begin filled the cache; done, its decode lands.
+            p.world().complete_all(CompleteOn::Caller);
+            assert_eq!(
+                first
+                    .finish_command_buffer(device, &decoding, begun)
+                    .unwrap(),
+                Ok(())
+            );
+            first.end_message();
+            // Its picture's planes said written, as the host's landing signals them: the reader,
+            // held at its begin until then, goes on.
+            seen.events.lock()[0].set_signaled_value(1).unwrap();
+            assert_eq!(taken_first.join().unwrap(), Ok(()));
+        });
+        p.world().complete_all(CompleteOn::Caller);
+        assert_eq!(seen.decodes.lock().len(), 1, "the decode is handed over");
+        assert_eq!(r.dec.caches().counts().behind_later, 0);
+        let order = r.dec.shared.surface_order.lock().counts();
+        assert_eq!((order.begins_waited, order.ahead), (1, 0));
+    }
+
+    /// A fill that waits on the GPU, among the command buffers that used its cache, for one that
+    /// waits on the GPU for the buffer whose begin asked the fill is counted, and named in what a
+    /// video op's wait for it waits on ([`super::super::surface_cache::CacheCounts::behind_later`]):
+    /// here queue 3's reader, begun and finished before the decode it names, and the decode's
+    /// fill of its output, which its video op waits for on the CPU. The rings have published
+    /// nothing the order reads, so the reader's begin waits for nothing
+    /// ([`a_buffer_naming_a_decode_not_yet_walked_begins_after_its_commit`] is the host's order).
+    #[test]
+    fn a_fill_behind_a_buffer_ordered_after_its_asker_is_counted_and_named() {
+        use super::super::surface_pages::tests::BLOCK;
+
+        let (r, seen, [reader, decoding]) = named_ahead(false);
+        let p = Arc::clone(&r.p);
+        let device = p.device();
+        let mut first = r.dec.sender(None, super::super::Sinks::default());
+        let mut second = r.dec.sender(None, super::super::Sinks::default());
+        let message = writes_cached_video(100, 1, false);
+        let begun = first
+            .begin_taken(&device, &message, Some(1), false)
+            .unwrap();
+        let begun = begun.unwrap();
+        assert_eq!(
+            first
+                .finish_command_buffer(&device, &message, begun)
+                .unwrap(),
+            Ok(())
+        );
+        first.end_message();
+        p.world().complete_all(CompleteOn::Caller);
+        let begun = (second
+            .begin_taken(&device, &reader, Some(3), false)
+            .unwrap())
+        .expect("the reader is begun");
+        let done = second.finish_command_buffer(&device, &reader, begun);
+        assert_eq!(done.unwrap(), Ok(()));
+        second.end_message();
+        assert_eq!(r.dec.caches().counts().behind_later, 0);
+        let begun = (first
+            .begin_taken(&device, &decoding, Some(1), false)
+            .unwrap())
+        .expect("the decode is begun");
+        assert_eq!(r.dec.caches().counts().behind_later, 1, "the decode's fill");
+        let named = r.dec.caches().waits_named(BLOCK);
+        assert!(
+            named.contains("asked by queue 0x1's buffer 2")
+                && named.contains(
+                    "queue 0x3's end at 1 (its buffer at end 1 waits on the GPU for \
+                                   queue 0x1's buffer 2, which the host took through 1 and \
+                                   committed through 1, ordered after the buffer that asked the \
+                                   fill)"
+                ),
+            "{named}"
+        );
+        p.world().complete_all(CompleteOn::Caller);
+        assert_eq!(
+            first
+                .finish_command_buffer(&device, &decoding, begun)
+                .unwrap(),
+            Ok(())
+        );
+        first.end_message();
+        p.world().complete_all(CompleteOn::Caller);
+        assert_eq!(seen.decodes.lock().len(), 1, "the decode is handed over");
+        assert_eq!(r.dec.caches().counts().behind_later, 1);
+    }
+
+    /// Queue 3's reader of [`named_ahead`]'s block, at seqno 1, which names queue 1's decode at
+    /// seqno 2 in its `SURFACE_ORDER` and nothing else orders: it uses the block at the decode's
+    /// generation and copies the output's luma plane out through texture 7, a storage texture
+    /// over the plane (a plain shape of the cache's, not a plane shape), into buffer 2.
+    fn reads_a_plain_shape_after_the_decode() -> Vec<u8> {
+        use super::super::surface_pages::tests::BLOCK;
+        use reims_vgpu_graphics::ops::blit::{
+            RGFX_OP_BLIT_COPY_TEXTURE_TO_BUFFER, RgfxBlitOpCopyTextureToBuffer,
+        };
+        use reims_vgpu_graphics::ops::{
+            RGFX_OP_SURFACE_ORDER, RGFX_OP_SURFACE_USE, RgfxOpSurfaceUse, RgfxSurfaceOrderWait,
+        };
+
+        let named = RgfxSurfaceOrderWait {
+            queue_obj_id: 1,
+            seqno: 2,
+        };
+        let surface_use = RgfxOpSurfaceUse {
+            block_offset: BLOCK,
+            cpu_gen: 1,
+            flags: 0,
+            reserved_14: 0,
+        };
+        let texels = RgfxBlitOpCopyTextureToBuffer {
+            source_texture_obj_id: 7,
+            destination_buffer_obj_id: 2,
+            source_size_width: 64,
+            source_size_height: 16,
+            source_size_depth: 1,
+            destination_bytes_per_row: 64,
+            destination_bytes_per_image: 64 * 16,
+            ..RgfxBlitOpCopyTextureToBuffer::default()
+        };
+        let mut ops = op(RGFX_OP_SURFACE_ORDER, named.as_bytes());
+        ops.extend(op(RGFX_OP_SURFACE_USE, surface_use.as_bytes()));
+        ops.extend(op(RGFX_OP_ENCODER_BEGIN_BLIT, &[]));
+        ops.extend(op(RGFX_OP_BLIT_COPY_TEXTURE_TO_BUFFER, texels.as_bytes()));
+        ops.extend(op(RGFX_OP_ENCODER_END, &[]));
+        on_queue(command_buffer_message(300, 1, &ops), 3)
+    }
+
+    /// A reader of another queue that names a decode in its `SURFACE_ORDER`, taken after the
+    /// decode's buffer was committed and before the decode's picture's planes are said written,
+    /// is committed only once they are: the platform's reads see what another API wrote only in
+    /// the command buffers committed after the write is said done (`SurfaceMemory`'s
+    /// `external_writes_done`, the acquire, rt's precondition), and the host's landing says so
+    /// before its session signals the decode's value, which here the test sets as it. Ordered
+    /// by its order wait alone, on the GPU, behind the decode's buffer's end, and committed
+    /// before the acquire, the reader would read the output's earlier picture through its plain
+    /// shape, as picture 423's reader did on the Windows host
+    #[test]
+    fn a_reader_named_after_a_decode_is_committed_once_its_planes_are_said_written() {
+        let (r, seen, [_, decoding]) = named_ahead(true);
+        let reader = reads_a_plain_shape_after_the_decode();
+        let p = Arc::clone(&r.p);
+        let device = p.device();
+        let mut first = r.dec.sender(None, super::super::Sinks::default());
+        let mut second = r.dec.sender(None, super::super::Sinks::default());
+        // Queue 1's first buffer fills the cache at generation 0, and is committed and done.
+        let message = writes_cached_video(100, 1, false);
+        let begun = first
+            .begin_taken(&device, &message, Some(1), false)
+            .unwrap();
+        let begun = begun.unwrap();
+        assert_eq!(
+            first
+                .finish_command_buffer(&device, &message, begun)
+                .unwrap(),
+            Ok(())
+        );
+        first.end_message();
+        p.world().complete_all(CompleteOn::Caller);
+        // The decode is begun, its fill done, walked and committed: its session took the picture,
+        // whose planes are not yet said written.
+        let begun = (first
+            .begin_taken(&device, &decoding, Some(1), false)
+            .unwrap())
+        .expect("the decode is begun");
+        p.world().complete_all(CompleteOn::Caller);
+        assert_eq!(
+            first
+                .finish_command_buffer(&device, &decoding, begun)
+                .unwrap(),
+            Ok(())
+        );
+        first.end_message();
+        assert_eq!(seen.decodes.lock().len(), 1, "the decode is handed over");
+        let event = seen.events.lock()[0].clone_ref();
+        let mark = p.call_log().mark();
+        std::thread::scope(|scope| {
+            let device = &device;
+            let reading = (std::thread::Builder::new().name("queue-0x3".to_owned()))
+                .spawn_scoped(scope, || {
+                    let begun = (second.begin_taken(device, &reader, Some(3), false).unwrap())
+                        .expect("the reader is begun");
+                    let done = (second.finish_command_buffer(device, &reader, begun)).unwrap();
+                    second.end_message();
+                    done
+                })
+                .unwrap();
+            let waits = || {
+                (p.call_log().since(mark).iter())
+                    .any(|c| c.obj == event.id() && c.sel == "waitUntilSignaledValue:timeoutMS:")
+            };
+            let held = crate::graphics::tests::eventually(|| reading.is_finished() || waits());
+            assert!(
+                held && !reading.is_finished(),
+                "the reader was committed before the decode's planes were said written"
+            );
+            event.set_signaled_value(1).unwrap();
+            assert_eq!(reading.join().unwrap(), Ok(()));
+        });
+        let order = r.dec.shared.surface_order.lock().counts();
+        assert_eq!(
+            (
+                order.landing_holds,
+                order.landing_holds_for_planes,
+                order.unpublished
+            ),
+            (1, 1, 0)
+        );
+        let calls = p.call_log().since(mark);
+        let written = (calls.iter())
+            .position(|c| c.obj == event.id() && c.sel == "setSignaledValue:")
+            .expect("the planes are said written");
+        let committed = (calls.iter())
+            .position(|c| c.sel == "commit" && c.thread.as_deref() == Some("queue-0x3"))
+            .expect("the reader is committed");
+        assert!(
+            committed > written,
+            "the reader committed at {committed}, the planes said written at {written}"
+        );
         p.world().complete_all(CompleteOn::Caller);
     }
 
@@ -5523,9 +7531,96 @@ mod tests {
         assert_eq!((recs[0].gpu_start_ns, recs[0].gpu_end_ns), (0, 0));
     }
 
+    /// A pass the platform makes no encoder of, render, compute or blit (the Vulkan platform
+    /// answers none where its runtime refuses the pass, a gap of its own it counts), is skipped
+    /// whole, as one naming an object whose create the host refused is: its ops reach no encoder,
+    /// the encoders after it run, and the buffer completes as it would have, `RGFX_CB_OK`, as a
+    /// Metal app's sends to a nil encoder do nothing and fail no command buffer.
+    #[test]
+    fn a_pass_the_platform_makes_no_encoder_of_is_skipped_whole() {
+        use reims_vgpu_graphics::ops::blit::{RGFX_OP_BLIT_FILL_BUFFER, RgfxBlitOpFillBuffer};
+        use reims_vgpu_graphics::ops::compute::{
+            RGFX_OP_COMPUTE_DISPATCH_THREADGROUPS, RgfxComputeOpDispatchThreadgroups,
+        };
+        use reims_vgpu_vulkan::core::platform::types::NsErrorText;
+        let (p, mut dec) = setup();
+        let device = p.device();
+        let captured = Arc::new(Mutex::new(Vec::<RgfxCbComplete>::new()));
+        let sink = Arc::clone(&captured);
+        dec.set_completion_sink(Arc::new(move |record| sink.lock().push(record)));
+        let gap = NsErrorText {
+            domain: "metal2vulkan-runtime".to_owned(),
+            code: 1,
+            description: "a pass the runtime renders none of".to_owned(),
+        };
+        p.script()
+            .push("renderCommandEncoderWithDescriptor:", Step::Gap(gap));
+        p.script()
+            .push("computeCommandEncoderWithDescriptor:", Step::Nil);
+        p.script().push("blitCommandEncoder", Step::Nil);
+        let dispatch = RgfxComputeOpDispatchThreadgroups {
+            threadgroups_width: 1,
+            threadgroups_height: 1,
+            threadgroups_depth: 1,
+            threads_width: 1,
+            threads_height: 1,
+            threads_depth: 1,
+        };
+        let compute = [
+            op(
+                RGFX_OP_ENCODER_BEGIN_COMPUTE,
+                RgfxComputePassDesc::default().as_bytes(),
+            ),
+            op(RGFX_OP_COMPUTE_DISPATCH_THREADGROUPS, dispatch.as_bytes()),
+            op(RGFX_OP_ENCODER_END, &[]),
+        ]
+        .concat();
+        let fill = RgfxBlitOpFillBuffer {
+            buffer_obj_id: 2,
+            range_location: 0,
+            range_length: 256,
+            value: 7,
+            ..RgfxBlitOpFillBuffer::default()
+        };
+        let blit = [
+            op(RGFX_OP_ENCODER_BEGIN_BLIT, &[]),
+            op(RGFX_OP_BLIT_FILL_BUFFER, fill.as_bytes()),
+            op(RGFX_OP_ENCODER_END, &[]),
+        ]
+        .concat();
+        let pass = [render_ops(), compute, blit].concat();
+        let message = command_buffer_message(160, 75, &[pass.clone(), pass].concat());
+        let mark = p.call_log().mark();
+        assert_eq!(dec.decode(&device, &message).unwrap(), Ok(()));
+        let sels = p.call_log().sels_since(mark);
+        let sent = |sel: &str| sels.iter().filter(|s| **s == sel).count();
+        let asked = [
+            "renderCommandEncoderWithDescriptor:",
+            "computeCommandEncoderWithDescriptor:",
+            "blitCommandEncoder",
+        ]
+        .map(sent);
+        assert_eq!(asked, [2, 2, 2], "each encoder asked for at each pass");
+        let ran = [
+            "drawPrimitives:vertexStart:vertexCount:",
+            "dispatchThreadgroups:threadsPerThreadgroup:",
+            "fillBuffer:range:value:",
+            "endEncoding",
+        ]
+        .map(sent);
+        assert_eq!(ran, [1, 1, 1, 3], "only the encoders made run and end");
+        assert_eq!(sent("commit"), 1);
+        p.world().complete_all(CompleteOn::Caller);
+        let recs = captured.lock();
+        let answered: Vec<_> = (recs.iter()).map(|r| (r.cb_obj_id, r.status)).collect();
+        assert_eq!(answered, [(160, RGFX_CB_OK)], "completed as it would have");
+    }
+
     /// A command buffer's completion record carries the GPU times the platform answers as its
     /// completed handler runs, in nanoseconds of the host's clock, which the guest bundle reports
     /// as `GPUStartTime` and `GPUEndTime`; a failed buffer the platform gives none of carries 0.
+    /// They are the platform's values bit for bit, as the platform's clock is the device's
+    /// (`PLATFORM` in `reims_vgpu_graphics::clock::runtime`).
     #[test]
     fn a_completion_record_carries_the_platforms_gpu_times() {
         use reims_vgpu_vulkan::core::platform::types::{CommandBufferStatus, NsErrorText};
@@ -5648,6 +7743,7 @@ mod tests {
                 None,
                 false,
                 (submitted, None, scheduled),
+                Ending::of(Arc::new(Completions::default()).turn()),
             );
             let submission = submission.unwrap();
             if ran {
@@ -5704,6 +7800,60 @@ mod tests {
 
     /// The records a decoder of [`posting`] posted: each one's type, buffer and seqno.
     type Posted = Arc<Mutex<Vec<(u32, u64, u64)>>>;
+
+    /// A queue's asks leave from the front, once closed, at a begin: one that closes behind an
+    /// open one (a buffer that ended uncommitted) waits there, and an ask of it posts nothing, as
+    /// an ask of one gone does; once those before it close, the next begin lets them all go. An
+    /// ask of a buffer committed and posted posts nothing again.
+    #[test]
+    fn closed_asks_leave_from_the_front() {
+        let line = Line::default();
+        let sequencer = Arc::new(super::super::sequencer::Sequencer::default());
+        let posted = Arc::new(Mutex::new(Vec::new()));
+        let sink: ScheduledSink = {
+            let posted = Arc::clone(&posted);
+            Arc::new(move |r: RgfxCbScheduled| posted.lock().push(r.cb_obj_id))
+        };
+        // A buffer at `seqno` begun on the queue, its `CB_SCHEDULED` an ask may post.
+        let begin = |seqno: u64| {
+            let scheduled = Arc::new(Scheduled {
+                sink: Arc::clone(&sink),
+                record: scheduled_record(100 + seqno, seqno),
+                posted: Mutex::new(false),
+                owed: None,
+            });
+            let askable = Arc::new(Askable {
+                seqno,
+                cb_obj_id: 100 + seqno,
+                context: None,
+                state: Mutex::new(Asking::Begun(Arc::clone(&scheduled))),
+            });
+            line.askable(Arc::clone(&askable));
+            (askable, scheduled)
+        };
+        let (first, first_scheduled) = begin(1);
+        let (second, _) = begin(2);
+        second.end(false);
+        let _third = begin(3);
+        assert_eq!(line.asks_kept(), 3, "the second waits behind the first");
+        line.asked(2, 102).expect("kept").ask(&sequencer);
+        assert!(
+            posted.lock().is_empty(),
+            "an ask of the ended buffer posts nothing"
+        );
+        first.end(true);
+        first_scheduled.post();
+        assert_eq!(*posted.lock(), [101]);
+        let _fourth = begin(4);
+        assert_eq!(
+            line.asks_kept(),
+            2,
+            "the first two left: the third and the fourth"
+        );
+        assert!(line.asked(1, 101).is_none() && line.asked(2, 102).is_none());
+        first.ask(&sequencer);
+        assert_eq!(*posted.lock(), [101], "posted once");
+    }
 
     /// A command buffer that asks for its `CB_SUBMITTED` gets it once, ahead of its
     /// `CB_SCHEDULED` and `CB_COMPLETE`, at its seqno; one that does not ask gets none.
@@ -6320,6 +8470,7 @@ mod tests {
         };
         assert_eq!(dec.decode(&device, queue.as_bytes()).unwrap(), Ok(()));
         let sinks = dec.sinks.clone();
+        let sequencer = Arc::clone(&dec.shared.sequencer);
         let mut first = dec.sender(Some(0), sinks.clone());
         let mut second = dec.sender(Some(0), sinks);
         let asked = asking(100, 1);
@@ -6338,7 +8489,8 @@ mod tests {
                 .name("second".into())
                 .spawn_scoped(scope, || second.decode(&p.device(), &later).unwrap())
                 .unwrap();
-            std::thread::sleep(std::time::Duration::from_millis(50));
+            let held = crate::graphics::tests::eventually(|| sequencer.holds_up(0));
+            assert!(held, "never waited for the answer's ticket");
             assert!(commits().is_empty(), "committed before the answered buffer");
             let a = std::thread::Builder::new()
                 .name("first".into())
@@ -6572,16 +8724,214 @@ mod tests {
     /// tracked buffer the first one writes, sees its writes (Q6).
     #[test]
     fn on_vulkan_a_later_commit_on_another_queue_sees_a_submitted_buffer_s_writes() {
-        let (early, bytes) = a_later_commit_on_another_queue::<reims_vgpu_vulkan::VulkanPlatform>();
+        let (early, bytes) = a_later_commit_on_another_queue::<reims_vgpu_vulkan::RtPlatform>();
         assert!(!early, "answered as submitted while its queue was held");
         assert!(bytes.iter().all(|&b| b == 0x5a));
     }
 
+    /// On the rt platform, through the decoder: process 1's command buffer binds a texture and a
+    /// sampler state at the platform's own indices to a compute encoder, behind a wait for a
+    /// shared event its name keeps past the process's close. The close's worker lets go of the
+    /// two while the buffer waits, giving their indices back. With each class's range three
+    /// indices from there, and a spare of each given back after the close, its last owner read by
+    /// no buffer, the takes get the last fresh index, then none: the closed process's and the
+    /// spare's wait, each given back after the buffer was committed. Once the unname sets the event
+    /// past every value and the close's drain is answered, the buffer done, a take gets each of
+    /// them, in the order they were given back.
+    #[test]
+    #[allow(clippy::disallowed_methods)] // test scaffolding: real-time waits for the GPU's work
+    fn on_vulkan_rt_s_own_indices_wait_for_a_closed_process_s_running_buffer() {
+        use std::sync::atomic::{AtomicBool, Ordering};
+        use std::time::{Duration, Instant};
+
+        use reims_vgpu_graphics::ops::compute::{
+            RGFX_OP_COMPUTE_SET_SAMPLER_STATES, RGFX_OP_COMPUTE_SET_TEXTURES,
+            RgfxComputeOpSetSamplerStates, RgfxComputeOpSetTextures, RgfxComputeSamplerBinding,
+            RgfxComputeTextureBinding,
+        };
+        use reims_vgpu_graphics::wire::{
+            RGFX_CMD_SHARED_EVENT_NAME, RGFX_CMD_SHARED_EVENT_UNNAME, RGFX_CONTEXT_OBJ_ID_SHIFT,
+            RGFX_STATUS_OK, RgfxSharedEventName, RgfxSharedEventUnname,
+        };
+        use reims_vgpu_vulkan::RtPlatform;
+        use reims_vgpu_vulkan::core::platform::resource::{SamplerState as _, Texture as _};
+        use reims_vgpu_vulkan::core::platform::values::{SamplerDesc, TextureDesc};
+        use reims_vgpu_vulkan::rt_platform::texture::OwnIndices;
+
+        use crate::platform::ApiPlatform as _;
+
+        let _pool = reims_vgpu_vulkan::core::rt::Pool::here();
+        // A platform of the test's own, whose device goes before the process exits.
+        let platform = crate::rt_test_end::platform();
+        let device = platform.metal_device(None).unwrap();
+        let mut dec = GraphicsDecoder::<RtPlatform>::new(
+            Arc::clone(&platform),
+            Arc::new(crate::platform::test_region(&*platform, 0x10000)),
+        );
+        let obj = |n: u64| (1 << RGFX_CONTEXT_OBJ_ID_SHIFT) | n;
+        let header = |r#type: u32, size: usize| RgfxMsgHeader {
+            r#type,
+            size: size as u32,
+            seqno: 0,
+        };
+        let on = OnFault::Return;
+        let small = TextureDesc {
+            width: 4,
+            height: 4,
+            ..TextureDesc::default()
+        };
+        let desc = platform.texture_descriptor(&small);
+        // A texture and a sampler state of the platform's own indices, made on the device, each
+        // `None` where no index is left for it.
+        let texture = || device.new_texture(on, &desc).expect("never a raise");
+        let sampler = || {
+            let made = device.new_sampler_state(&SamplerDesc::default());
+            made.expect("never a raise")
+        };
+        let made = || {
+            let made = (texture(), sampler());
+            (made.0.expect("a texture"), made.1.expect("a sampler state"))
+        };
+        // Each class's takes of indices given back and give-backs, since the test's start.
+        let counts = |own: &OwnIndices| [own.taken_again(), own.given_back()];
+        let classes = || [counts(device.indices()), counts(device.sampler_indices())];
+        let base = classes();
+        let since = || {
+            let now = classes();
+            [0usize, 1].map(|c| [0usize, 1].map(|k| now[c][k] - base[c][k]))
+        };
+
+        // Process 1: its queue, its shared event, named, and the two the buffer binds.
+        dec.set_context(Some(1));
+        let queue = RgfxQueueCreate {
+            header: header(RGFX_CMD_QUEUE_CREATE, size_of::<RgfxQueueCreate>()),
+            obj_id: obj(1),
+            ..RgfxQueueCreate::default()
+        };
+        assert_eq!(dec.decode(&device, queue.as_bytes()).unwrap(), Ok(()));
+        let event = RgfxSharedEventCreate {
+            header: header(
+                RGFX_CMD_SHARED_EVENT_CREATE,
+                size_of::<RgfxSharedEventCreate>(),
+            ),
+            obj_id: obj(3),
+            initial_value: 0,
+        };
+        assert_eq!(dec.decode(&device, event.as_bytes()).unwrap(), Ok(()));
+        let named = RgfxSharedEventName {
+            header: header(RGFX_CMD_SHARED_EVENT_NAME, size_of::<RgfxSharedEventName>()),
+            obj_id: obj(3),
+            name: 5,
+            listen_queue_obj_id: obj(1),
+        };
+        let listen: super::super::shares::ListenSink = Arc::new(|_: &RgfxEventSignalled| true);
+        assert_eq!(
+            dec.name_shared_event(named.as_bytes(), Some(listen)),
+            (Some(0), RGFX_STATUS_OK)
+        );
+        device.indices().leave_fresh(3);
+        device.sampler_indices().leave_fresh(3);
+        let (spare, read) = (made(), made());
+        let spare_at = (spare.0.resource_index(), spare.1.resource_index());
+        let read_at = (read.0.resource_index(), read.1.resource_index());
+        let (read_texture, read_sampler) = read;
+        let texture_in = dec.insert(obj(10), ObjHandle::Texture(read_texture));
+        assert_eq!(texture_in.unwrap(), Ok(()));
+        let sampler_in = dec.insert(obj(11), ObjHandle::Sampler(read_sampler));
+        assert_eq!(sampler_in.unwrap(), Ok(()));
+        let mut ops = event_op(RGFX_OP_WAIT_EVENT, obj(3), 1);
+        ops.extend(op(
+            RGFX_OP_ENCODER_BEGIN_COMPUTE,
+            RgfxComputePassDesc::default().as_bytes(),
+        ));
+        let mut textures = RgfxComputeOpSetTextures {
+            location: 0,
+            length: 1,
+        }
+        .as_bytes()
+        .to_vec();
+        let binding = RgfxComputeTextureBinding {
+            texture_obj_id: obj(10),
+        };
+        textures.extend_from_slice(binding.as_bytes());
+        ops.extend(op(RGFX_OP_COMPUTE_SET_TEXTURES, &textures));
+        let mut samplers = RgfxComputeOpSetSamplerStates {
+            location: 0,
+            length: 1,
+        }
+        .as_bytes()
+        .to_vec();
+        let binding = RgfxComputeSamplerBinding {
+            sampler_obj_id: obj(11),
+        };
+        samplers.extend_from_slice(binding.as_bytes());
+        ops.extend(op(RGFX_OP_COMPUTE_SET_SAMPLER_STATES, &samplers));
+        ops.extend(op(RGFX_OP_ENCODER_END, &[]));
+        let buffer = command_buffer_on(obj(1), obj(20), &ops);
+        assert_eq!(dec.decode(&device, &buffer).unwrap(), Ok(()));
+        dec.set_context(None);
+        assert_eq!(since(), [[0, 0]; 2]);
+
+        // Its close, as a `CONTEXT_CLOSE` makes it, the buffer waiting: the close worker lets go
+        // of the two, giving their indices back, and the drain answers once the buffer is done.
+        let (_, closed) = dec.close_tables(&device, 1);
+        let drained = Arc::new(AtomicBool::new(false));
+        let flag = Arc::clone(&drained);
+        let answer = Box::new(move || flag.store(true, Ordering::Release));
+        let drain = dec.drain_context(1, true, answer);
+        dec.let_go_later(closed, drain, |closed| closed.let_go());
+        dec.closes_let_go();
+        assert_eq!(since(), [[0, 1]; 2]);
+        // The spare of each is given back after them, the buffer committed before it too: the
+        // takes get the last fresh index, then none.
+        drop(spare);
+        let fresh = made();
+        let (t, s) = (texture(), sampler());
+        assert!(
+            t.is_none() && s.is_none(),
+            "an index taken while a buffer committed before its give-back runs"
+        );
+        assert!(
+            !drained.load(Ordering::Acquire),
+            "drained before the buffer ran"
+        );
+        assert_eq!(since(), [[0, 2]; 2]);
+
+        // The unname sets the event past every value: the buffer runs and completes, and its
+        // indices are taken again.
+        let unname = RgfxSharedEventUnname {
+            header: header(
+                RGFX_CMD_SHARED_EVENT_UNNAME,
+                size_of::<RgfxSharedEventUnname>(),
+            ),
+            reserved_10: 0,
+            name: 5,
+        };
+        dec.unname_shared_event(unname.as_bytes());
+        let start = Instant::now();
+        while !drained.load(Ordering::Acquire) {
+            assert!(
+                start.elapsed() < Duration::from_secs(10),
+                "the closed process's buffer never finished"
+            );
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        let last = made();
+        assert_eq!((last.0.resource_index(), last.1.resource_index()), read_at);
+        let again = made();
+        assert_eq!(
+            (again.0.resource_index(), again.1.resource_index()),
+            spare_at
+        );
+        assert_eq!(since(), [[2, 2]; 2]);
+        drop((fresh, again, last));
+    }
+
     /// Through the decoder on `P`: a buffer fills a buffer, signals shared event 7 to 1, waits
     /// for 7 to reach 2, and fills it again, as a guest whose CPU waits for the signal before it
-    /// sets 2 encodes it. Whether the value 1 reached the guest within 5 s of the commit, before
-    /// the buffer completed; then the CPU sets 2, whatever came: whether the buffer completed
-    /// within 10 s of that, and whether the value went ahead of its completion, once.
+    /// sets 2 encodes it. Whether the value 1 reached the guest before the buffer completed,
+    /// which it cannot before 2 is set; then the CPU sets 2, whatever came: whether the buffer
+    /// completed within 10 s of that, and whether the value went ahead of its completion, once.
     #[allow(clippy::disallowed_methods)] // test scaffolding: real-time waits for the GPU's work
     fn a_cpu_wait_for_a_mid_buffer_signal<P: crate::platform::ApiPlatform>() -> (bool, bool, bool) {
         use std::time::{Duration, Instant};
@@ -6657,10 +9007,9 @@ mod tests {
         assert_eq!(dec.decode(&device, &cb).unwrap(), Ok(()));
         let signalled = (RGFX_EVT_EVENT_SIGNALLED, 7, 1);
         let completed = (RGFX_EVT_CB_COMPLETE, 20, 0);
-        let start = Instant::now();
-        while !posted.lock().contains(&signalled) && start.elapsed() < Duration::from_secs(5) {
-            std::thread::sleep(Duration::from_millis(1));
-        }
+        // The buffer completes only once the CPU sets 2 below, so the signal is waited for
+        // however long the host takes: one that comes only at the buffer's end never comes here.
+        crate::graphics::tests::eventually(|| posted.lock().contains(&signalled));
         let early = {
             let posted = posted.lock();
             posted.contains(&signalled) && !posted.contains(&completed)
@@ -6693,7 +9042,7 @@ mod tests {
     #[test]
     fn on_vulkan_a_cpu_wait_for_a_mid_buffer_signal_is_released_before_the_buffer_ends() {
         let (early, finished, once) =
-            a_cpu_wait_for_a_mid_buffer_signal::<reims_vgpu_vulkan::VulkanPlatform>();
+            a_cpu_wait_for_a_mid_buffer_signal::<reims_vgpu_vulkan::RtPlatform>();
         assert!(early, "the signal came only at the buffer's end, or never");
         assert!(finished && once);
     }
@@ -6701,7 +9050,7 @@ mod tests {
     /// Through the decoder on `P`, as the host takes two queues' rings on threads of their own:
     /// buffer A of queue 1 fills a tracked buffer, and buffer B of queue 2, committed plainly
     /// after A by the guest, names A in its `COMMIT_ORDER` and copies the buffer out. B is taken
-    /// first, on a thread of its own; A is begun 50 ms on and committed 100 ms after that, and
+    /// first, on a thread of its own; A is begun and committed once B waits for A's commit, and
     /// its message ends, raising its queue's commit mark, once the platform has scheduled it. The
     /// bytes B copied.
     #[allow(clippy::disallowed_methods)] // test scaffolding: real-time waits for the GPU's work
@@ -6784,6 +9133,7 @@ mod tests {
 
         let mut first = dec.decoders().sender(None, dec.sinks.clone());
         let mut second = dec.decoders().sender(None, dec.sinks.clone());
+        let marks = Arc::clone(&dec.queue_counts(1).expect("queue 1").order);
         std::thread::scope(|scope| {
             let device = &device;
             let taken_first = scope.spawn(|| {
@@ -6796,12 +9146,12 @@ mod tests {
                 second.end_message();
                 done
             });
-            std::thread::sleep(Duration::from_millis(50));
+            let waits = crate::graphics::tests::eventually(|| marks.commit.has_waiters());
+            assert!(waits, "B never waited for A's commit");
             let begun = first
                 .begin_taken(device, &a, Some(1), false)
                 .unwrap()
                 .unwrap();
-            std::thread::sleep(Duration::from_millis(100));
             assert_eq!(
                 first.finish_command_buffer(device, &a, begun).unwrap(),
                 Ok(())
@@ -6842,9 +9192,8 @@ mod tests {
     /// submitted (docs/graphics-kext/dgpu-oracle.md, Q6 and Q7).
     #[test]
     fn on_vulkan_a_plain_commit_on_another_queue_sees_the_writes_of_the_buffer_it_names() {
-        let bytes = a_plain_commit_after_a_named_buffer_of_another_queue::<
-            reims_vgpu_vulkan::VulkanPlatform,
-        >();
+        let bytes =
+            a_plain_commit_after_a_named_buffer_of_another_queue::<reims_vgpu_vulkan::RtPlatform>();
         assert!(
             bytes.iter().all(|&b| b == 0x5a),
             "committed before the buffer it names"
@@ -7004,7 +9353,7 @@ mod tests {
     #[test]
     fn on_vulkan_an_order_behind_a_held_buffer_holds_back_no_record() {
         let (posted, waited, mut completed, bytes) =
-            an_order_behind_a_held_buffer::<reims_vgpu_vulkan::VulkanPlatform>();
+            an_order_behind_a_held_buffer::<reims_vgpu_vulkan::RtPlatform>();
         assert_eq!(posted, [RGFX_EVT_CB_SUBMITTED, RGFX_EVT_CB_SCHEDULED]);
         assert!(waited, "B ran before the buffer it names");
         completed.sort_unstable();
@@ -7172,17 +9521,21 @@ mod tests {
         [words[0], words[1], words[2], words[3]]
     }
 
-    /// The sub-encoders' draws under `Disabled` write nothing, as every Mac's do: the count at 16
-    /// is the square's 4096 samples, and the words at 0 and 24 keep their bytes. The runtime
-    /// writes nothing under `Disabled` at any offset; the M3 Max writes 0 at 24 for `Disabled` sent
-    /// at those offsets (measured), which [`render::visibility_offset`] keeps it from.
+    /// rt builds the sub-encoders' three `setVisibilityResultMode:offset:`: the counting mode at
+    /// 16 writes the square's 4096 samples there, as every Mac does, and the two `Disabled` modes
+    /// write nothing at 0 and 24, those words keeping their bytes ([`render::visibility_offset`]
+    /// keeps the M3 Max from writing 0 at either). Nothing is refused or left unbuilt.
     #[test]
-    fn on_vulkan_sub_encoders_after_a_count_write_nothing_under_disabled() {
+    fn on_vulkan_rt_s_sub_encoders_write_the_count_every_mac_writes() {
         let fill = u64::from_ne_bytes([0xee; 8]);
+        let codes = ["rt-refused-gap", "rt-unbuilt-render-command"];
+        let before = codes.map(crate::platform::counted);
         assert_eq!(
-            sub_encoders_after_a_count::<reims_vgpu_vulkan::VulkanPlatform>(),
+            sub_encoders_after_a_count::<reims_vgpu_vulkan::RtPlatform>(),
             [fill, fill, 4096, fill]
         );
+        let after = codes.map(crate::platform::counted);
+        assert_eq!([after[0] - before[0], after[1] - before[1]], [0, 0]);
     }
 
     /// A `BUFFER_CREATE` of `length` bytes, id `obj_id`, at `gpu_address` (0: where the host
@@ -7205,22 +9558,29 @@ mod tests {
     /// platform. Its device is the process's, and so are its addresses: under `cargo test`, whose
     /// tests share one process, `on_vulkan_a_pin_meets_no_range_of_a_texture_buffer`'s pin was
     /// refused in 4 of 20 one-process runs of `graphics::decode` (measured on the M3 Max), where
-    /// `on_vulkan_the_host_s_own_ranges_lie_below_every_unit`'s pin at the range's base, 96 KiB,
+    /// `on_vulkan_the_host_s_own_ranges_lie_outside_every_unit`'s pin at the range's base, 96 KiB,
     /// covers its address.
     static CONTEXT_RANGE_PINS: Mutex<()> = Mutex::new(());
 
-    /// A decoder on the Vulkan platform with a queue (1), and, as a process in slot 0 picks
-    /// (`RgfxIdSpace`, next fit from the slot's base, a pick of Metal's span of a pin), a
-    /// device-placed 1 MiB texture buffer (10) at the slot's first pick, which the host takes no
-    /// pin of: the runtime makes its bytes at an address it picks itself.
+    /// A decoder on the Vulkan platform, the guest's texture ids kept on its device as a graphics
+    /// device keeps them, with a queue (1), and, as a process in slot 0 picks (`RgfxIdSpace`, next
+    /// fit from the slot's base, a pick of Metal's span of a pin), a device-placed 1 MiB texture
+    /// buffer (10) at the slot's first pick, which the host takes no pin of. rt makes a texture
+    /// buffer only over a buffer its consumer places, so the host makes it over a 1 MiB buffer of
+    /// its own (`reims_vgpu_vulkan::rt_platform::texture`'s `make_texture_buffer`), at rt's
+    /// address for it: made, the guest's index its own, and not rt's own refusal
+    /// (`rt-refused-ours`). What the tests that start from it pin about the ranges the host
+    /// placed covers that buffer's.
     fn decoder_with_a_texture_buffer() -> (
-        GraphicsDecoder<reims_vgpu_vulkan::VulkanPlatform>,
-        <reims_vgpu_vulkan::VulkanPlatform as Platform>::Device,
+        GraphicsDecoder<reims_vgpu_vulkan::RtPlatform>,
+        <reims_vgpu_vulkan::RtPlatform as Platform>::Device,
     ) {
         use crate::platform::ApiPlatform as _;
         use reims_vgpu_graphics::wire::RGFX_CONTEXT_VA_BASE;
-        let platform = reims_vgpu_vulkan::VulkanPlatform::process();
+        use reims_vgpu_vulkan::core::platform::resource::{GpuResource as _, Texture as _};
+        let platform = reims_vgpu_vulkan::RtPlatform::process();
         let device = platform.metal_device(None).unwrap();
+        crate::graphics::reserve_guest_texture_ids(platform.as_ref(), &device);
         let mut dec = GraphicsDecoder::new(
             Arc::clone(&platform),
             Arc::new(crate::platform::test_region(&*platform, 0x10000)),
@@ -7260,13 +9620,25 @@ mod tests {
             },
             ..RgfxTextureCreate::default()
         };
-        assert_eq!(dec.decode(&device, texture.as_bytes()).unwrap(), Ok(()));
+        let refused = crate::platform::counted("rt-refused-ours");
+        assert_eq!(
+            dec.decode(&device, texture.as_bytes()).unwrap(),
+            Ok(()),
+            "the device's texture buffer, over a buffer of the host's own"
+        );
+        assert_eq!(crate::platform::counted("rt-refused-ours"), refused);
+        let Some(ObjHandle::Texture(made)) = dec.object(10) else {
+            panic!("no texture buffer 10");
+        };
+        let answers = (made.texture_type(), made.width(), made.resource_index());
+        assert_eq!(answers, (9, 1 << 18, 1));
+        assert_eq!(made.storage_mode(), 0, "Shared, the descriptor's");
         (dec, device)
     }
 
     /// A guest's pin meets no range the Vulkan platform's runtime placed for itself: a buffer
-    /// pinned at the pick after a texture buffer's is made, though the runtime made the texture
-    /// buffer's bytes where it picks.
+    /// pinned at the pick after a texture buffer's is made, the texture buffer made over a buffer
+    /// of the host's own, whose range is among those the pin must miss.
     #[test]
     fn on_vulkan_a_pin_meets_no_range_of_a_texture_buffer() {
         use reims_vgpu_graphics::wire::RGFX_CONTEXT_VA_BASE;
@@ -7277,12 +9649,102 @@ mod tests {
         assert_eq!(dec.decode(&device, buffer.as_bytes()).unwrap(), Ok(()));
     }
 
-    /// The host's own ranges lie below the guest's GPU addresses: a buffer the host places
-    /// itself lies below them, and, with it, a queue's and a texture buffer's ranges made, the
-    /// first pick of every unit the kext hands the contexts out in and the last unit's last pick
-    /// are made.
+    /// The pins of `picks` (address, length), each after a pin at the guest's first pick and a
+    /// queue's range made and a texture buffer made over a buffer of the host's own
+    /// (`decoder_with_a_texture_buffer`), whose range the pins meet as any of the host's: each made,
+    /// in no block the rt platform's device knows, at rt's address, counted under rt's code
+    /// (`rt-gpu-address-unpinned`), the guest's among them.
+    fn pins_in_no_known_block_lie_at_rt_s_own(picks: &[(u64, u64)]) {
+        use reims_vgpu_graphics::wire::RGFX_CONTEXT_VA_BASE;
+        use reims_vgpu_vulkan::core::platform::resource::Buffer as _;
+        let _pins = CONTEXT_RANGE_PINS.lock();
+        let _pool = reims_vgpu_vulkan::core::rt::Pool::here();
+        let (mut dec, device) = decoder_with_a_texture_buffer();
+        let unpinned = crate::platform::counted("rt-gpu-address-unpinned");
+        let guest = buffer_at(11, RGFX_CONTEXT_VA_BASE + 0x8000, 0x1_0000);
+        assert_eq!(dec.decode(&device, guest.as_bytes()).unwrap(), Ok(()));
+        for (obj_id, &(at, length)) in (20..).zip(picks) {
+            let pinned = buffer_at(obj_id, at, length);
+            assert_eq!(
+                dec.decode(&device, pinned.as_bytes()).unwrap(),
+                Ok(()),
+                "the pin at {at:#x}"
+            );
+            let Some(ObjHandle::Buffer(buffer)) = dec.object(obj_id) else {
+                panic!("no buffer {obj_id}");
+            };
+            assert_ne!(
+                buffer.gpu_address(),
+                at,
+                "rt's address for the pin at {at:#x}"
+            );
+        }
+        assert_eq!(
+            crate::platform::counted("rt-gpu-address-unpinned") - unpinned,
+            1 + picks.len() as u64
+        );
+    }
+
+    /// The GPU addresses the host gives the Shared pool's blocks where their source has none
+    /// (`pool::addresses`, `[2^45, 2^46)`, the testkit's) lie in no block the rt platform's device
+    /// knows, whose pool's blocks lie at rt's addresses: pins of a pool block's span there, at the
+    /// first picks and at the last, are made at rt's address, counted
+    /// ([`pins_in_no_known_block_lie_at_rt_s_own`]).
     #[test]
-    fn on_vulkan_the_host_s_own_ranges_lie_below_every_unit() {
+    fn on_vulkan_pins_at_the_host_s_pool_addresses_lie_at_rt_s_own() {
+        use crate::pool::{HOST_BASE, HOST_END};
+        // Blocks of 64 KiB and 16 MiB, each a span of its pages and a guard page.
+        pins_in_no_known_block_lie_at_rt_s_own(&[
+            (HOST_BASE, 0x1_0000),
+            (HOST_BASE + 0x1_8000, 16 << 20),
+            (HOST_END - 0x1_8000, 0x1_0000),
+        ]);
+    }
+
+    /// The GPU addresses the host gives the contexts' Private blocks where their source has none
+    /// (`pool::addresses`, `[2^44, 2^45)`) lie in no block the rt platform's device knows, as the
+    /// pool's do: pins of a block's span there, at the first picks and at the last, and one at
+    /// the pool's first pick, are made at rt's address, counted
+    /// ([`pins_in_no_known_block_lie_at_rt_s_own`]).
+    #[test]
+    fn on_vulkan_pins_at_the_host_s_private_addresses_lie_at_rt_s_own() {
+        use crate::pool::{HOST_BASE, PRIVATE_BASE, PRIVATE_END};
+        // Blocks of 64 KiB and 16 MiB, each a span of its pages and a guard page; the last
+        // Private block's span ends where the pool's first starts.
+        pins_in_no_known_block_lie_at_rt_s_own(&[
+            (PRIVATE_BASE, 0x1_0000),
+            (PRIVATE_BASE + 0x1_8000, 16 << 20),
+            (PRIVATE_END - 0x1_8000, 0x1_0000),
+            (HOST_BASE, 0x1_0000),
+        ]);
+    }
+
+    /// The GPU addresses the host gives the pages blocks' views where the guest took
+    /// `IMPORT_ADDRESSES` (`pool::addresses`, `[2^43, 2^44)`) lie in no block the rt platform's
+    /// device knows, as the Private blocks' do: pins of a view's span there, at the first picks
+    /// and at the last, and one at the Private blocks' first pick, are made at rt's address,
+    /// counted ([`pins_in_no_known_block_lie_at_rt_s_own`]).
+    #[test]
+    fn on_vulkan_pins_at_the_host_s_import_addresses_lie_at_rt_s_own() {
+        use crate::pool::{IMPORT_BASE, IMPORT_END, PRIVATE_BASE};
+        // Views of 64 KiB and 16 MiB, each a span of its pages and a guard page; the last view's
+        // span ends where the Private blocks' first starts.
+        pins_in_no_known_block_lie_at_rt_s_own(&[
+            (IMPORT_BASE, 0x1_0000),
+            (IMPORT_BASE + 0x1_8000, 16 << 20),
+            (IMPORT_END - 0x1_8000, 0x1_0000),
+            (PRIVATE_BASE, 0x1_0000),
+        ]);
+    }
+
+    /// The host's own ranges lie outside the guest's GPU addresses: a buffer the host places
+    /// itself meets none of `[RGFX_CONTEXT_VA_BASE, RGFX_CONTEXT_VA_END)`, and, with it, a queue's
+    /// range made and a texture buffer made over a buffer of the host's own, the first pick of
+    /// every unit the kext hands the contexts out in and the last unit's last pick are made. On rt the buffer lies at the
+    /// driver's device address, below the range on some drivers and above its end on others
+    /// (`reims_vgpu_vulkan::rt_platform::buffer`, "A pinned address").
+    #[test]
+    fn on_vulkan_the_host_s_own_ranges_lie_outside_every_unit() {
         use reims_vgpu_graphics::wire::{
             RGFX_CONTEXT_VA_BASE, RGFX_CONTEXT_VA_END, RGFX_CONTEXT_VA_UNIT, RGFX_CONTEXT_VA_UNITS,
         };
@@ -7295,7 +9757,12 @@ mod tests {
         let Some(ObjHandle::Buffer(buffer)) = dec.object(11) else {
             panic!("no buffer 11");
         };
-        assert!(buffer.gpu_address() < RGFX_CONTEXT_VA_BASE);
+        let (at, end) = (buffer.gpu_address(), buffer.gpu_address() + buffer.length());
+        assert!(
+            end <= RGFX_CONTEXT_VA_BASE || at >= RGFX_CONTEXT_VA_END,
+            "the host's buffer at {at:#x}..{end:#x} meets the contexts' range \
+             {RGFX_CONTEXT_VA_BASE:#x}..{RGFX_CONTEXT_VA_END:#x}"
+        );
         // A pick of 64 KiB holds 96 KiB: its four pages, the guard page, rounded up to 32 KiB.
         let units = u64::from(RGFX_CONTEXT_VA_UNITS);
         let last = RGFX_CONTEXT_VA_END - 0x1_8000;
@@ -7714,6 +10181,68 @@ mod tests {
             p.world().complete_all(CompleteOn::Caller);
             assert_eq!(p.call_log().sels_since(mark), without, "case {i}");
         }
+    }
+
+    /// With the trace on, a command buffer's begin's end, its walk's start (with its op bytes and
+    /// the counts of its ops, encoders, dispatches and fence updates and waits) and its end after
+    /// its commit are each an event of its queue and seqno, in that order, on the thread that
+    /// carries it out; a buffer whose walk faults has no end.
+    #[test]
+    fn a_traced_buffer_marks_its_begin_walk_and_end() {
+        use reims_vgpu_graphics::ops::compute::RGFX_OP_COMPUTE_DISPATCH_THREADGROUPS;
+        use reims_vgpu_vulkan::core::trace;
+        // nextest runs each test in a process of its own, whose trace file is this one
+        let path = std::env::temp_dir().join(format!("rvg-cbtrace-{}.txt", std::process::id()));
+        assert!(trace::to_file(&path));
+        trace::set_clock(|| 5);
+        let (p, mut dec) = setup();
+        let device = p.device();
+        let mut blit = op(RGFX_OP_ENCODER_BEGIN_BLIT, &[]);
+        blit.extend(op(RGFX_OP_ENCODER_END, &[]));
+        let message = command_buffer_message(310, 7, &blit);
+        assert_eq!(dec.decode(&device, &message).unwrap(), Ok(()));
+        // The walk faults at the unknown op: the ops after it are counted, never walked.
+        let mut faults = op(RGFX_OP_ENCODER_BEGIN_RENDER, &begin_render_body());
+        faults.extend(op(0x1fff, &[0u8; 8]));
+        for tag in [
+            RGFX_OP_COMPUTE_DISPATCH_THREADGROUPS,
+            RGFX_OP_COMPUTE_UPDATE_FENCE,
+            RGFX_OP_BLIT_WAIT_FOR_FENCE,
+            RGFX_OP_RENDER_WAIT_FOR_FENCE,
+            RGFX_OP_ENCODER_END,
+        ] {
+            faults.extend(op(tag, &[0u8; 8]));
+        }
+        let message = command_buffer_message(311, 8, &faults);
+        assert!(dec.decode(&device, &message).is_err());
+        trace::flush_before_death();
+        let text = std::fs::read_to_string(&path).unwrap();
+        std::fs::remove_file(&path).unwrap();
+        let events: Vec<(&str, &str)> = text
+            .lines()
+            .filter_map(|l| {
+                let mut fields = l.splitn(3, ' ');
+                let (_, thread, rest) = (fields.next()?, fields.next()?, fields.next()?);
+                let kind = rest.split(' ').next()?;
+                ["cbbegun", "cenc", "cbwalked"]
+                    .contains(&kind)
+                    .then_some((thread, rest))
+            })
+            .collect();
+        let thread = events[0].0;
+        assert!(events.iter().all(|(t, _)| *t == thread), "{events:?}");
+        let rests: Vec<&str> = events.iter().map(|(_, rest)| *rest).collect();
+        let faulted = format!("cenc 1 8 {} 7 1 1 1 2", faults.len());
+        assert_eq!(
+            rests,
+            [
+                "cbbegun 1 7",
+                "cenc 1 7 16 2 1 0 0 0",
+                "cbwalked 1 7",
+                "cbbegun 1 8",
+                faulted.as_str()
+            ]
+        );
     }
 
     /// A render op with no open encoder faults the exec.
@@ -8362,6 +10891,52 @@ mod tests {
         }
     }
 
+    /// On the Vulkan platform, a buffer a decoder's table stores is told the guest's id for it
+    /// (`super::tables`'s `name_for_loss`): as the guest's destroy lets go of it, its device's
+    /// history of released ranges records it by that id, whose bits from 40 are its context, with
+    /// the range it had.
+    #[test]
+    #[allow(clippy::disallowed_methods)] // test scaffolding: a real-time wait for the release
+    fn on_vulkan_a_destroyed_buffer_s_release_names_its_guest_id_and_context() {
+        use reims_vgpu_graphics::wire::RGFX_CONTEXT_OBJ_ID_SHIFT;
+        use reims_vgpu_vulkan::RtPlatform;
+        use reims_vgpu_vulkan::core::platform::resource::Buffer as _;
+        use reims_vgpu_vulkan::rt_platform::fault::ObjectKind;
+
+        use crate::platform::ApiPlatform as _;
+
+        let _pool = reims_vgpu_vulkan::core::rt::Pool::here();
+        // A platform of the test's own, whose device goes before the process exits.
+        let platform = crate::rt_test_end::platform();
+        let device = platform.metal_device(None).unwrap();
+        let mut dec = GraphicsDecoder::<RtPlatform>::new(
+            Arc::clone(&platform),
+            Arc::new(crate::platform::test_region(&*platform, 0x10000)),
+        );
+        let id = (3 << RGFX_CONTEXT_OBJ_ID_SHIFT) | 0x21;
+        assert_eq!(dec.decode(&device, &buffer_create(id)).unwrap(), Ok(()));
+        let Some(ObjHandle::Buffer(buffer)) = dec.object(id) else {
+            panic!("no buffer {id:#x}");
+        };
+        let range = (buffer.gpu_address(), buffer.length());
+        assert_eq!(dec.decode(&device, &destroy(id)).unwrap(), Ok(()));
+        let released = || {
+            let (kept, _) = device.releases().kept();
+            kept.into_iter().find(|release| release.id == id)
+        };
+        let mut waited = 0;
+        while released().is_none() && waited < 1000 {
+            std::thread::sleep(std::time::Duration::from_millis(10));
+            waited += 1;
+        }
+        let entry = released().expect("the buffer's release in its device's history");
+        assert_eq!(
+            (entry.kind, entry.context(), entry.storage),
+            (ObjectKind::Buffer, 3, 0)
+        );
+        assert_eq!((entry.gpu_address, entry.len), range);
+    }
+
     fn destroy(obj_id: u64) -> Vec<u8> {
         reims_vgpu_graphics::wire::RgfxObjectDestroy {
             header: RgfxMsgHeader {
@@ -8483,6 +11058,182 @@ mod tests {
         assert_eq!(walker.decode(&device, &message).unwrap(), Ok(()));
     }
 
+    /// Queue 1's ring as a removal from its context's table reads it: the highest seqno of a
+    /// command buffer published on it, taken or not, which the test sets.
+    fn buffers_published(dec: &GraphicsDecoder<FakePlatform>) -> Arc<std::sync::atomic::AtomicU64> {
+        let published = Arc::new(std::sync::atomic::AtomicU64::new(0));
+        let read = Arc::clone(&published);
+        dec.queue_buffers_made(1, Arc::new(move || Some(read.load(Ordering::SeqCst))));
+        published
+    }
+
+    /// The platform's buffer `obj_id` names in `dec`'s tables, its view of them let go of.
+    fn platform_buffer(dec: &mut GraphicsDecoder<FakePlatform>, obj_id: u64) -> ObjId {
+        let id = match dec.object(obj_id) {
+            Some(ObjHandle::Buffer(b)) => b.id(),
+            _ => panic!("no buffer {obj_id}"),
+        };
+        dec.end_message();
+        id
+    }
+
+    /// Whether the platform still holds buffer `id`.
+    fn holds(p: &FakePlatform, id: ObjId) -> bool {
+        p.world().live("MTLBuffer").contains(&id)
+    }
+
+    /// A destroy ring 0 carries out while a command buffer its process posted before it on a
+    /// queue's ring is not yet committed (here, not yet taken) keeps the object for it, though the
+    /// buffer's view, taken after the destroy, does not name it (its work reaches objects through
+    /// argument buffers and heaps it names no entry of): the platform lets go of the object once
+    /// that buffer is committed, before the buffer completes. The destroy holds up nothing.
+    #[test]
+    fn a_destroy_waits_for_the_commit_of_a_buffer_posted_before_it() {
+        let (p, mut dec) = setup();
+        let device = p.device();
+        let published = buffers_published(&dec);
+        let buffer = platform_buffer(&mut dec, 3);
+        let mut ring0 = dec.sender(None, super::super::Sinks::default());
+        let mut queue = dec.sender(Some(0), super::super::Sinks::default());
+        drop(dec);
+        // Buffer 7 is on queue 1's ring as ring 0 takes the destroy.
+        published.store(7, Ordering::SeqCst);
+        assert_eq!(ring0.decode(&device, &destroy(3)).unwrap(), Ok(()));
+        ring0.end_message();
+        assert_eq!(kept(&ring0), 1, "kept for the buffer posted before it");
+        assert!(
+            holds(&p, buffer),
+            "let go of before the buffer posted first"
+        );
+        // Its view, taken now, does not name it; its commit lets it go.
+        let message = command_buffer_message(100, 7, &[]);
+        assert_eq!(queue.decode(&device, &message).unwrap(), Ok(()));
+        queue.end_message();
+        assert_eq!(kept(&ring0), 0);
+        assert!(!holds(&p, buffer), "kept past the buffer's commit");
+        p.world().complete_all(CompleteOn::Caller);
+        // A destroy with every buffer published committed waits for nothing.
+        let other = platform_buffer(&mut ring0, 2);
+        assert_eq!(ring0.decode(&device, &destroy(2)).unwrap(), Ok(()));
+        assert_eq!(kept(&ring0), 0);
+        assert!(!holds(&p, other));
+    }
+
+    /// A make behind a destroy that waits for a buffer's commit is carried out at once, as is one
+    /// over a live id, whose old object then waits for the same buffer: neither is held, and both
+    /// old objects go at the buffer's commit.
+    #[test]
+    fn a_make_behind_a_waiting_destroy_is_not_held() {
+        let (p, mut dec) = setup();
+        let device = p.device();
+        let published = buffers_published(&dec);
+        let destroyed = platform_buffer(&mut dec, 3);
+        let replaced = platform_buffer(&mut dec, 2);
+        let mut ring0 = dec.sender(None, super::super::Sinks::default());
+        let mut queue = dec.sender(Some(0), super::super::Sinks::default());
+        drop(dec);
+        published.store(7, Ordering::SeqCst);
+        assert_eq!(ring0.decode(&device, &destroy(3)).unwrap(), Ok(()));
+        let objects = ring0.object_count();
+        assert_eq!(ring0.decode(&device, &buffer_create(6)).unwrap(), Ok(()));
+        assert_eq!(ring0.object_count(), objects + 1, "made at once");
+        assert!(ring0.object(6).is_some());
+        ring0.end_message();
+        // Made again over a live id: the new one at once, the old one kept for the buffer.
+        assert_eq!(ring0.decode(&device, &buffer_create(2)).unwrap(), Ok(()));
+        ring0.end_message();
+        assert_ne!(platform_buffer(&mut ring0, 2), replaced, "the new one");
+        assert_eq!(kept(&ring0), 2);
+        assert!(holds(&p, destroyed) && holds(&p, replaced));
+        let message = command_buffer_message(100, 7, &[]);
+        assert_eq!(queue.decode(&device, &message).unwrap(), Ok(()));
+        queue.end_message();
+        assert_eq!(kept(&ring0), 0);
+        assert!(!holds(&p, destroyed) && !holds(&p, replaced));
+    }
+
+    /// A command buffer that fails, as one refused at its decode does, still raises its queue's
+    /// commit mark as its message ends: a destroy that waits for it waits no more, rather than until
+    /// its queue ends.
+    #[test]
+    fn a_destroy_waits_no_more_for_a_buffer_that_failed() {
+        let (p, mut dec) = setup();
+        let device = p.device();
+        let published = buffers_published(&dec);
+        let buffer = platform_buffer(&mut dec, 3);
+        let mut ring0 = dec.sender(None, super::super::Sinks::default());
+        let mut queue = dec.sender(Some(0), super::super::Sinks::default());
+        drop(dec);
+        published.store(7, Ordering::SeqCst);
+        assert_eq!(ring0.decode(&device, &destroy(3)).unwrap(), Ok(()));
+        assert!(holds(&p, buffer));
+        // It names buffer 9, which its process never made.
+        let message = command_buffer_message(100, 7, &draw_ops(9, 0, 0));
+        assert!(!matches!(queue.decode(&device, &message), Ok(Ok(()))));
+        queue.end_message();
+        assert_eq!(kept(&ring0), 0);
+        assert!(!holds(&p, buffer), "kept past the failed buffer's end");
+    }
+
+    /// A destroy that waits for a buffer of a queue that then ends (its destroy) waits no more:
+    /// the queue commits nothing more, and no view is open.
+    #[test]
+    fn a_destroy_waits_no_more_for_the_buffers_of_a_queue_that_ended() {
+        let (p, mut dec) = setup();
+        let device = p.device();
+        let published = buffers_published(&dec);
+        let buffer = platform_buffer(&mut dec, 3);
+        let mut ring0 = dec.sender(None, super::super::Sinks::default());
+        drop(dec);
+        published.store(7, Ordering::SeqCst);
+        assert_eq!(ring0.decode(&device, &destroy(3)).unwrap(), Ok(()));
+        assert!(holds(&p, buffer));
+        assert_eq!(ring0.decode(&device, &destroy(1)).unwrap(), Ok(()));
+        assert_eq!(kept(&ring0), 0);
+        assert!(!holds(&p, buffer), "kept past its queue's end");
+    }
+
+    /// A context's close with a command buffer begun and one published behind it, never begun:
+    /// the objects go once the begun buffer is done with them (its view closes after its commit),
+    /// one its process destroyed before the close among them, which waited for the buffer behind;
+    /// none is kept for the buffer that never comes.
+    #[test]
+    fn a_close_keeps_the_objects_for_the_buffers_in_flight() {
+        let (p, mut dec) = setup();
+        let device = p.device();
+        let published = buffers_published(&dec);
+        let destroyed = platform_buffer(&mut dec, 2);
+        let named = platform_buffer(&mut dec, 3);
+        let mut ring0 = dec.sender(None, super::super::Sinks::default());
+        let mut queue = dec.sender(Some(0), super::super::Sinks::default());
+        drop(dec);
+        let message = command_buffer_message(100, 8, &[]);
+        let begun = queue
+            .begin_taken(&device, &message, Some(1), false)
+            .unwrap()
+            .unwrap();
+        published.store(9, Ordering::SeqCst);
+        assert_eq!(ring0.decode(&device, &destroy(2)).unwrap(), Ok(()));
+        ring0.end_message();
+        let (_, closed) = ring0.close_tables(&device, 0);
+        closed.let_go();
+        assert!(
+            holds(&p, destroyed) && holds(&p, named),
+            "let go of under the begun buffer"
+        );
+        assert_eq!(
+            queue
+                .finish_command_buffer(&device, &message, begun)
+                .unwrap(),
+            Ok(())
+        );
+        queue.end_message();
+        assert!(
+            !holds(&p, destroyed) && !holds(&p, named),
+            "kept past the begun buffer"
+        );
+    }
+
     /// The ids [`each_named`] reads off an op stream: its compute ops' in stream order, each run's
     /// records each, nil ids, ops that name nothing and ops of other groups left out.
     #[test]
@@ -8511,6 +11262,69 @@ mod tests {
         ));
         ops.extend(op(RGFX_OP_ENCODER_END, &[]));
         assert_eq!(named(&ops), [7, 11, 12, 31]);
+    }
+
+    /// The ids [`each_named`] reads off a render pass: its render ops' in stream order, each time
+    /// an op names one, nil ids, ops that name nothing and the begin's attachments left out.
+    #[test]
+    fn a_stream_s_render_names_come_in_order() {
+        let mut ops = op(RGFX_OP_ENCODER_BEGIN_RENDER, &begin_render_body());
+        ops.extend(op(
+            RGFX_OP_RENDER_SET_RENDER_PIPELINE_STATE,
+            RgfxOpSetRenderPipelineState { pipeline_obj_id: 7 }.as_bytes(),
+        ));
+        for buffer_obj_id in [11, 0, 11] {
+            ops.extend(op(
+                RGFX_OP_RENDER_SET_VERTEX_BUFFER,
+                RgfxOpSetVertexBuffer {
+                    buffer_obj_id,
+                    offset: 0,
+                    index: 0,
+                }
+                .as_bytes(),
+            ));
+            ops.extend(op(
+                RGFX_OP_RENDER_DRAW_PRIMITIVES,
+                RgfxOpDrawPrimitives {
+                    primitive_type: 3,
+                    vertex_start: 0,
+                    vertex_count: 3,
+                }
+                .as_bytes(),
+            ));
+        }
+        ops.extend(op(
+            RGFX_OP_RENDER_SET_FRAGMENT_TEXTURE,
+            RgfxOpSetFragmentTexture {
+                texture_obj_id: 21,
+                index: 0,
+            }
+            .as_bytes(),
+        ));
+        ops.extend(op(
+            RGFX_OP_RENDER_DRAW_INDEXED_PRIMITIVES,
+            RgfxOpDrawIndexedPrimitives {
+                primitive_type: 3,
+                index_count: 3,
+                index_type: 0,
+                index_buffer_obj_id: 12,
+                index_buffer_offset: 0,
+            }
+            .as_bytes(),
+        ));
+        ops.extend(op(RGFX_OP_ENCODER_END, &[]));
+        assert_eq!(named(&ops), [7, 11, 11, 21, 12]);
+        let mut unknown = op(RGFX_OP_ENCODER_BEGIN_RENDER, &begin_render_body());
+        unknown.extend(op(0x1fff, &[0; 8]));
+        unknown.extend(op(
+            RGFX_OP_RENDER_SET_RENDER_PIPELINE_STATE,
+            RgfxOpSetRenderPipelineState { pipeline_obj_id: 7 }.as_bytes(),
+        ));
+        assert_eq!(
+            named(&unknown),
+            Vec::<u64>::new(),
+            "a render op the walk does not decode"
+        );
     }
 
     /// [`each_named`] reads no further than the walk decodes: an op whose head counts more records
@@ -8775,6 +11589,99 @@ mod tests {
         drop(device);
     }
 
+    /// A release's read of what was in flight (`decode::InFlightRead`) counts the holds on the
+    /// other contexts' drains, an open context's and a closed one's alike, and none on the
+    /// releasing context's own: one for a command buffer committed and not complete, through the
+    /// drain it holds and the later ones that drain holds, and none once it completed; and the
+    /// releasing context's queues with a buffer posted on their rings and not yet committed
+    #[test]
+    fn a_release_s_read_counts_other_contexts_holds_and_its_own_uncommitted_queues() {
+        use crate::trail::InFlight;
+
+        let (p, dec) = setup();
+        let device = p.device();
+        let published = buffers_published(&dec);
+        let ring0 = dec.sender(None, super::super::Sinks::default());
+        let mut walker = dec.sender(Some(0), super::super::Sinks::default());
+        let read = |context| ring0.in_flight_read(context).read();
+        let counts = |others, uncommitted| {
+            Some(InFlight {
+                others,
+                uncommitted,
+            })
+        };
+        assert_eq!(read(0), counts(0, 0));
+        assert_eq!(read(1), counts(0, 0));
+
+        // Buffer 1 is on queue 1's ring, not yet taken: context 0's own queue is uncommitted.
+        published.store(1, Ordering::SeqCst);
+        assert_eq!(read(0), counts(0, 1));
+        assert_eq!(read(1), counts(0, 0), "another context's queue");
+        let message = command_buffer_message(100, 1, &render_ops());
+        assert_eq!(walker.decode(&device, &message).unwrap(), Ok(()));
+        walker.end_message();
+        assert_eq!(p.world().committed().len(), 1);
+        // Committed and in flight: a hold for context 1's release, none for context 0's own.
+        assert_eq!(read(1), counts(1, 0));
+        assert_eq!(read(0), counts(0, 0));
+
+        // Drained: the buffer holds the earlier drain, which holds the context's new one.
+        drop(ring0.drain_context(0, false, Box::new(|| ())));
+        assert_eq!(read(1), counts(1, 0), "after a drain");
+        // Closed: its last drain, which the closed contexts keep weakly, is held so still.
+        assert!(ring0.drop_context(&device, 0) > 0);
+        drop(ring0.drain_context(0, true, Box::new(|| ())));
+        assert_eq!(ring0.context_states(), 0);
+        assert_eq!(read(1), counts(1, 0), "after the close");
+
+        p.world().complete_all(CompleteOn::Caller);
+        assert_eq!(read(1), counts(0, 0), "held past the buffer's completion");
+        drop(device);
+    }
+
+    /// An `OBJECT_DESTROY` of an object at the platform's own address (no pin, where the platform
+    /// places pins only in its blocks) is counted under its kind's code while a command buffer of
+    /// its context is posted on a ring and not yet committed, or committed and not yet complete,
+    /// and not with none in flight (`unkept`, "Destroys in flight").
+    #[test]
+    fn a_destroy_at_the_platform_s_address_counts_only_while_a_buffer_runs() {
+        use super::super::unkept;
+
+        let (p, dec) = setup();
+        dec.set_pins_in_blocks();
+        let device = p.device();
+        let published = buffers_published(&dec);
+        let mut ring0 = dec.sender(None, super::super::Sinks::default());
+        let mut walker = dec.sender(Some(0), super::super::Sinks::default());
+        let code = unkept::Kind::Buffer.codes().destroyed_in_flight;
+        let before = crate::platform::counted(code);
+        let counted = || crate::platform::counted(code) - before;
+        for obj_id in 20..24 {
+            assert_eq!(
+                ring0.decode(&device, &buffer_create(obj_id)).unwrap(),
+                Ok(())
+            );
+        }
+        assert_eq!(ring0.decode(&device, &destroy(20)).unwrap(), Ok(()));
+        assert_eq!(counted(), 0, "none in flight");
+
+        // Buffer 1 is on queue 1's ring, not yet taken.
+        published.store(1, Ordering::SeqCst);
+        assert_eq!(ring0.decode(&device, &destroy(21)).unwrap(), Ok(()));
+        assert_eq!(counted(), 1, "a buffer posted");
+        let message = command_buffer_message(100, 1, &render_ops());
+        assert_eq!(walker.decode(&device, &message).unwrap(), Ok(()));
+        walker.end_message();
+        assert_eq!(p.world().committed().len(), 1);
+        assert_eq!(ring0.decode(&device, &destroy(22)).unwrap(), Ok(()));
+        assert_eq!(counted(), 2, "a buffer committed and not complete");
+
+        p.world().complete_all(CompleteOn::Caller);
+        assert_eq!(ring0.decode(&device, &destroy(23)).unwrap(), Ok(()));
+        assert_eq!(counted(), 2, "none in flight once it completed");
+        drop(device);
+    }
+
     /// A context's close during a walk of its command buffer drops its objects at once, the walk
     /// naming them as at its begin; they are let go of once it ends, and a drain the close begins
     /// is answered once the buffer's completion handler has run.
@@ -8844,6 +11751,7 @@ mod tests {
         let mut ring0 = dec.sender(Some(0), super::super::Sinks::default());
         let mut other = dec.sender(Some(2), super::super::Sinks::default());
         let gate = Gate::on(&dec, 0);
+        let sequencer = Arc::clone(&dec.shared.sequencer);
         drop(dec);
         let range = |obj_id| {
             reims_vgpu_graphics::wire::RgfxBufferDidModifyRange {
@@ -8894,7 +11802,8 @@ mod tests {
                     .unwrap(),
                 Err(DecodeError::BadReference)
             );
-            std::thread::sleep(std::time::Duration::from_millis(50));
+            let held = crate::graphics::tests::eventually(|| sequencer.holds_up(0));
+            assert!(held, "never waited for the answer's ticket");
             assert!(commits().is_empty(), "committed before the answered buffer");
             assert!(!b.is_finished());
             gate.open();
@@ -8931,6 +11840,8 @@ mod tests {
     fn splitting() -> Split {
         let (p, mut dec) = setup();
         dec.set_context(Some(0));
+        // The cuts themselves: no part completes as these tests walk.
+        dec.set_cut_behind_work(true);
         p.world().split_command_buffers();
         let clock = Arc::clone(&p);
         dec.set_walk_hook(Some(Arc::new(move |_| {
@@ -9061,10 +11972,12 @@ mod tests {
         let message = command_buffer_message(310, 40, &ops);
         assert_eq!(dec.decode(&device, &message).unwrap(), Ok(()));
         assert!(p.call_log().calls_to("split").is_empty());
+        let committed = p.world().committed();
+        assert_eq!(committed.len(), 1, "a platform that keeps it whole");
         assert_eq!(
-            p.world().committed().len(),
-            1,
-            "a platform that keeps it whole"
+            p.world().joins_next(committed[0]),
+            Some(false),
+            "its commit the whole's, unmarked"
         );
 
         let Split { p, mut dec, .. } = splitting();
@@ -9330,6 +12243,692 @@ mod tests {
         assert_eq!(*posted.lock(), [(RGFX_EVT_CB_COMPLETE, 350, RGFX_CB_OK)]);
     }
 
+    /// No part is cut at an encoder's end that only framing ops follow ([`super::super::split`],
+    /// "Where a part is cut"): a buffer whose last encoder is followed by a signal of a shared
+    /// event and its ask for its submission (`SUBMITTED`, which the bundle puts last on every
+    /// buffer of a queue that presents) is committed in a part for each encoder, its last part
+    /// holding its last encoder and the signal, rather than in one more part with no work. The
+    /// signal still follows the last encoder's work, and goes to the guest ahead of the buffer's
+    /// completion; a cut or a deal whose last encoder is followed by an encoder still cuts there.
+    #[test]
+    fn no_part_is_cut_where_no_encoder_follows() {
+        use reims_vgpu_vulkan::core::platform::types::CommandBufferStatus;
+        let Split {
+            p, mut dec, posted, ..
+        } = splitting();
+        let device = p.device();
+        create_events(&p, &mut dec, 0);
+        let signals = Arc::clone(&posted);
+        dec.set_signal_sink(Arc::new(move |m| {
+            let value = u32::try_from(m.value).unwrap();
+            signals.lock().push((m.header.r#type, m.obj_id, value));
+        }));
+        let tail = [
+            event_op(RGFX_OP_SIGNAL_EVENT, 7, 2),
+            op(RGFX_OP_SUBMITTED, &[]),
+        ]
+        .concat();
+        let ops = [passes(3), tail.clone()].concat();
+        let mark = p.call_log().mark();
+        let message = command_buffer_message(355, 85, &ops);
+        assert_eq!(dec.decode(&device, &message).unwrap(), Ok(()));
+        assert_eq!(p.call_log().calls_to("split").len(), 2, "a cut a pass");
+        let parts = p.world().committed();
+        assert_eq!(parts.len(), 3, "a part a pass, none of the tail alone");
+        let signalled: Vec<_> = (p.call_log().since(mark).into_iter())
+            .filter(|c| c.sel == "encodeSignalEvent:value:")
+            .map(|c| c.obj)
+            .collect();
+        assert_eq!(signalled, [parts[2]], "the signal in the last pass's part");
+        posted.lock().clear();
+        for part in &parts[..2] {
+            let ok = CommandBufferStatus::COMPLETED;
+            assert!(p.world().complete(*part, ok, None, CompleteOn::Caller));
+        }
+        assert!(posted.lock().is_empty(), "posted before its last part");
+        p.world().complete_all(CompleteOn::Caller);
+        assert_eq!(
+            *posted.lock(),
+            [
+                (RGFX_EVT_EVENT_SIGNALLED, 7, 2),
+                (RGFX_EVT_CB_COMPLETE, 355, RGFX_CB_OK),
+            ]
+        );
+
+        // Dealt to two threads, a chunk an encoder: the last chunk holds the last pass and the
+        // ask, so 8 parts, as without the ask.
+        dec.set_deal_min_bytes(Some(0));
+        dec.set_deal_chunk_bytes(Some(0));
+        dec.set_helper_first(true);
+        let ops = [passes(8), op(RGFX_OP_SUBMITTED, &[])].concat();
+        let mark = p.call_log().mark();
+        let message = command_buffer_message(356, 86, &ops);
+        assert_eq!(dec.decode(&device, &message).unwrap(), Ok(()));
+        let sels = p.call_log().sels_since(mark);
+        assert_eq!(sels.iter().filter(|s| **s == "part").count(), 7);
+        assert_eq!(sels.iter().filter(|s| **s == "commitPart").count(), 7);
+        assert!(!sels.contains(&"split"), "no cut inside a chunk");
+        assert_eq!(p.world().committed().len(), 8, "a part a pass");
+        posted.lock().clear();
+        p.world().complete_all(CompleteOn::Caller);
+        assert_eq!(*posted.lock(), [(RGFX_EVT_CB_COMPLETE, 356, RGFX_CB_OK)]);
+
+        // Where a deal is cut.
+        let pass = render_ops().len();
+        let at = |passes: &[usize]| Some(passes.iter().map(|n| n * pass).collect::<Vec<_>>());
+        let asked = [passes(8), op(RGFX_OP_SUBMITTED, &[])].concat();
+        assert_eq!(
+            deal(&asked, 0, 0, 64),
+            at(&[1, 2, 3, 4, 5, 6, 7]),
+            "no cut after the last encoder"
+        );
+        assert_eq!(
+            deal(&asked, 0, 0, 2),
+            at(&[5]),
+            "2 chunks, cut at the first encoder's end past half the stream"
+        );
+        let long = pass_of(
+            &(0..64)
+                .map(|i| draw_ops(2, 16 * i, i))
+                .collect::<Vec<_>>()
+                .concat(),
+        );
+        let last_long = [passes(7), long, op(RGFX_OP_SUBMITTED, &[])].concat();
+        assert_eq!(
+            deal(&last_long, 0, 0, 2),
+            None,
+            "2 chunks at most, the first encoder's end past half the stream the last's"
+        );
+
+        // What follows an encoder's end.
+        assert!(!encoder_follows(&[]));
+        assert!(!encoder_follows(&tail));
+        assert!(!encoder_follows(&event_op(RGFX_OP_WAIT_EVENT, 7, 2)));
+        assert!(encoder_follows(&[tail.clone(), blit_ops()].concat()));
+        assert!(encoder_follows(&[tail.clone(), render_ops()].concat()));
+        let compute = op(RGFX_OP_ENCODER_BEGIN_COMPUTE, &[]);
+        assert!(encoder_follows(&[tail.clone(), compute].concat()));
+        let mut short = tail.clone();
+        short.truncate(tail.len() - 4);
+        assert!(encoder_follows(&short), "a stream that does not parse");
+        assert!(
+            encoder_follows(
+                &render_ops()[op(RGFX_OP_ENCODER_BEGIN_RENDER, &begin_render_body()).len()..]
+            ),
+            "an encoder's op, which the walk faults at"
+        );
+    }
+
+    /// Whether each of `parts` is marked to join the next one's completion
+    /// (`CommandBuffer::set_completion_joins_next`).
+    fn marks(p: &FakePlatform, parts: &[ObjId]) -> Vec<bool> {
+        (parts.iter())
+            .map(|part| p.world().joins_next(*part).expect("a live command buffer"))
+            .collect()
+    }
+
+    /// A command buffer's parts but its last are marked to join the next one's completion, each
+    /// where it waits for and signals no event ([`super::super::split`], "Its parts'
+    /// completions"): a part that signals an event, plain or shared, goes unmarked, and so does
+    /// the last, which carries the buffer's records. A marked part's completion posts nothing the
+    /// guest sees, however late it comes, and a fault in one fails the buffer as before.
+    #[test]
+    fn a_buffer_s_parts_but_its_last_join_the_next_completion_unless_they_signal() {
+        use reims_vgpu_vulkan::core::platform::types::{CommandBufferStatus, NsErrorText};
+        let Split {
+            p, mut dec, posted, ..
+        } = splitting();
+        let device = p.device();
+        create_events(&p, &mut dec, 0);
+        let signals = Arc::clone(&posted);
+        dec.set_signal_sink(Arc::new(move |m| {
+            let value = u32::try_from(m.value).unwrap();
+            signals.lock().push((m.header.r#type, m.obj_id, value));
+        }));
+        let ok = CommandBufferStatus::COMPLETED;
+
+        let message = command_buffer_message(390, 120, &passes(4));
+        assert_eq!(dec.decode(&device, &message).unwrap(), Ok(()));
+        let parts = p.world().committed();
+        assert_eq!(marks(&p, &parts), [true, true, true, false]);
+        posted.lock().clear();
+        for part in &parts[..3] {
+            assert!(p.world().complete(*part, ok, None, CompleteOn::Caller));
+            assert!(
+                posted.lock().is_empty(),
+                "a marked part's completion posts nothing"
+            );
+        }
+        p.world().complete_all(CompleteOn::Caller);
+        assert_eq!(*posted.lock(), [(RGFX_EVT_CB_COMPLETE, 390, RGFX_CB_OK)]);
+
+        // A part that signals the plain event 6, and one that signals the shared event 7, which
+        // the guest has as the event reaches it: neither is marked.
+        let ops = [
+            blit_ops(),
+            event_op(RGFX_OP_SIGNAL_EVENT, 6, 1),
+            blit_ops(),
+            event_op(RGFX_OP_SIGNAL_EVENT, 7, 2),
+            blit_ops(),
+            blit_ops(),
+        ]
+        .concat();
+        let mark = p.call_log().mark();
+        let message = command_buffer_message(391, 121, &ops);
+        assert_eq!(dec.decode(&device, &message).unwrap(), Ok(()));
+        let parts = p.world().committed();
+        let signalled: Vec<_> = (p.call_log().since(mark).into_iter())
+            .filter(|c| c.sel == "encodeSignalEvent:value:")
+            .map(|c| c.obj)
+            .collect();
+        assert_eq!(signalled, parts[1..3], "each signal in a part of its own");
+        assert_eq!(marks(&p, &parts), [true, false, false, false]);
+        posted.lock().clear();
+        assert!(p.world().complete(parts[0], ok, None, CompleteOn::Caller));
+        assert!(posted.lock().is_empty());
+        for part in &parts[1..3] {
+            assert!(p.world().complete(*part, ok, None, CompleteOn::Caller));
+        }
+        assert_eq!(*posted.lock(), [(RGFX_EVT_EVENT_SIGNALLED, 7, 2)]);
+        p.world().complete_all(CompleteOn::Caller);
+        posted.lock().clear();
+
+        // A marked part fails: the buffer's error, as before.
+        let message = command_buffer_message(392, 122, &passes(3));
+        assert_eq!(dec.decode(&device, &message).unwrap(), Ok(()));
+        let parts = p.world().committed();
+        assert_eq!(marks(&p, &parts), [true, true, false]);
+        posted.lock().clear();
+        let error = NsErrorText {
+            domain: "MTLCommandBufferErrorDomain".to_owned(),
+            code: 3,
+            description: "Page Fault".to_owned(),
+        };
+        let failed = CommandBufferStatus::ERROR;
+        assert!(
+            p.world()
+                .complete(parts[1], failed, Some(error), CompleteOn::Caller)
+        );
+        assert!(posted.lock().is_empty());
+        p.world().complete_all(CompleteOn::Caller);
+        assert_eq!(
+            *posted.lock(),
+            [(
+                RGFX_EVT_CB_COMPLETE,
+                392,
+                reims_vgpu_graphics::wire::RGFX_CB_PAGE_FAULT
+            )]
+        );
+    }
+
+    /// The first part of a command buffer that waits on the GPU from its begin, for a buffer of
+    /// another queue it runs after (its `SURFACE_ORDER`), is not marked to join the next one's
+    /// completion; its later parts but the last are.
+    #[test]
+    fn a_first_part_that_waits_from_its_begin_is_not_marked() {
+        use reims_vgpu_graphics::ops::{RGFX_OP_SURFACE_ORDER, RgfxSurfaceOrderWait};
+        let Split { p, mut dec, .. } = splitting();
+        let device = p.device();
+        let queue = RgfxQueueCreate {
+            header: RgfxMsgHeader {
+                r#type: RGFX_CMD_QUEUE_CREATE,
+                size: size_of::<RgfxQueueCreate>() as u32,
+                seqno: 0,
+            },
+            obj_id: 6,
+            ..RgfxQueueCreate::default()
+        };
+        assert_eq!(dec.decode(&device, queue.as_bytes()).unwrap(), Ok(()));
+        let order = |waits: &[RgfxSurfaceOrderWait]| op(RGFX_OP_SURFACE_ORDER, waits.as_bytes());
+        // Queue 6's buffer, committed and not finished.
+        let read = command_buffer_on(6, 200, &order(&[]));
+        assert_eq!(dec.decode(&device, &read).unwrap(), Ok(()));
+        let mut ops = order(&[RgfxSurfaceOrderWait {
+            queue_obj_id: 6,
+            seqno: 200,
+        }]);
+        ops.extend(passes(3));
+        let mark = p.call_log().mark();
+        let message = command_buffer_message(393, 123, &ops);
+        assert_eq!(dec.decode(&device, &message).unwrap(), Ok(()));
+        let committed = p.world().committed();
+        let parts = &committed[1..];
+        let waited: Vec<_> = (p.call_log().since(mark).into_iter())
+            .filter(|c| c.sel == "encodeWaitForEvent:value:")
+            .map(|c| c.obj)
+            .collect();
+        assert_eq!(waited, parts[..1], "the wait in its first part");
+        assert_eq!(marks(&p, parts), [false, true, false]);
+    }
+
+    /// A walk behind a command buffer its queue committed and has not yet seen complete cuts its
+    /// parts by their estimated GPU time, and deals a buffer behind one in two chunks, one a
+    /// thread ([`super::super::split`], "How many parts"): behind its own first part, with nothing
+    /// to estimate its GPU time from, it cuts each [`SPLIT_AFTER`] as with nothing out; with each
+    /// part seen complete as the walk goes, it cuts at each encoder's end as before; behind an
+    /// earlier buffer of its queue whose walks measured a low rate of GPU time to walk time it
+    /// cuts none, and behind one whose walks measured a high one it cuts at each encoder's end;
+    /// a part cut behind such work is committed unmarked, so its completion is seen at its own
+    /// end; dealt behind one, it is two parts, and dealt with nothing out, a part each chunk. The
+    /// guest has each buffer's `CB_COMPLETE` once, after its last part, as before.
+    #[test]
+    fn a_walk_behind_incomplete_work_cuts_its_parts_by_their_estimated_gpu_time() {
+        let Split {
+            p, mut dec, posted, ..
+        } = splitting();
+        dec.set_cut_behind_work(false);
+        let device = p.device();
+        let ok = (RGFX_EVT_CB_COMPLETE, RGFX_CB_OK);
+        let rate = Arc::clone(&dec.queue_counts(1).expect("queue 1").rate);
+
+        // Behind its own first part, nothing estimated: a part each encoder, its first marked and
+        // the others, cut behind it, not.
+        let cut = dec.parts_cut();
+        let message = command_buffer_message(400, 130, &passes(4));
+        assert_eq!(dec.decode(&device, &message).unwrap(), Ok(()));
+        assert_eq!(dec.parts_cut() - cut, 3, "a part each encoder but the last");
+        let parts = p.world().committed();
+        assert_eq!(marks(&p, &parts), [true, false, false, false]);
+        p.world().complete_all(CompleteOn::Caller);
+        assert_eq!(answered(&posted).last(), Some(&ok));
+
+        // Each part seen complete as the walk goes: a part each encoder, as before.
+        let world = Arc::clone(&p);
+        dec.set_walk_hook(Some(Arc::new(move |_| {
+            world.virtual_clock().advance(SPLIT_AFTER);
+            world.world().complete_all(CompleteOn::Caller);
+        })));
+        let cut = dec.parts_cut();
+        let message = command_buffer_message(401, 131, &passes(4));
+        assert_eq!(dec.decode(&device, &message).unwrap(), Ok(()));
+        assert_eq!(dec.parts_cut() - cut, 3, "a part each encoder but the last");
+        p.world().complete_all(CompleteOn::Caller);
+        assert_eq!(answered(&posted).last(), Some(&ok));
+        let clock = Arc::clone(&p);
+        dec.set_walk_hook(Some(Arc::new(move |_| {
+            clock.virtual_clock().advance(SPLIT_AFTER);
+        })));
+
+        // Behind an earlier buffer of its queue, not yet complete: whole where its queue's walks
+        // measured a GPU time a tenth of their walk's, which a part reaches only at 160 ms of walk.
+        rate.set(0.1);
+        let earlier = command_buffer_message(402, 132, &blit_ops());
+        assert_eq!(dec.decode(&device, &earlier).unwrap(), Ok(()));
+        let cut = dec.parts_cut();
+        let message = command_buffer_message(403, 133, &passes(4));
+        assert_eq!(dec.decode(&device, &message).unwrap(), Ok(()));
+        assert_eq!(dec.parts_cut() - cut, 0, "no part");
+        assert_eq!(
+            p.world().committed().len(),
+            2,
+            "the earlier buffer and this one"
+        );
+        p.world().complete_all(CompleteOn::Caller);
+        let completes: Vec<_> = (answered(&posted).into_iter())
+            .filter(|(kind, _)| *kind == RGFX_EVT_CB_COMPLETE)
+            .collect();
+        assert_eq!(completes, [ok, ok]);
+
+        // Where they measured a GPU time 100 times their walk's, a part reaches 16 ms at 160 µs of
+        // walk: a part each encoder, none marked.
+        rate.set(100.0);
+        let earlier = command_buffer_message(404, 134, &blit_ops());
+        assert_eq!(dec.decode(&device, &earlier).unwrap(), Ok(()));
+        let cut = dec.parts_cut();
+        let message = command_buffer_message(405, 135, &passes(4));
+        assert_eq!(dec.decode(&device, &message).unwrap(), Ok(()));
+        assert_eq!(dec.parts_cut() - cut, 3, "a part each encoder but the last");
+        let parts = p.world().committed();
+        assert_eq!(marks(&p, &parts[1..]), [false, false, false, false]);
+        p.world().complete_all(CompleteOn::Caller);
+        let completes: Vec<_> = (answered(&posted).into_iter())
+            .filter(|(kind, _)| *kind == RGFX_EVT_CB_COMPLETE)
+            .collect();
+        assert_eq!(completes, [ok, ok]);
+
+        // Dealt, a chunk each encoder: behind an earlier buffer, two parts, one a thread; with
+        // nothing out, a part each chunk.
+        dec.set_deal_min_bytes(Some(0));
+        dec.set_deal_chunk_bytes(Some(0));
+        dec.set_helper_first(true);
+        let earlier = command_buffer_message(406, 136, &blit_ops());
+        assert_eq!(dec.decode(&device, &earlier).unwrap(), Ok(()));
+        let message = command_buffer_message(407, 137, &passes(8));
+        assert_eq!(dec.decode(&device, &message).unwrap(), Ok(()));
+        assert_eq!(
+            p.world().committed().len(),
+            3,
+            "the earlier buffer and two parts"
+        );
+        p.world().complete_all(CompleteOn::Caller);
+        let message = command_buffer_message(408, 138, &passes(8));
+        assert_eq!(dec.decode(&device, &message).unwrap(), Ok(()));
+        assert_eq!(p.world().committed().len(), 8, "a part each chunk");
+        p.world().complete_all(CompleteOn::Caller);
+        let completes: Vec<_> = (answered(&posted).into_iter())
+            .filter(|(kind, _)| *kind == RGFX_EVT_CB_COMPLETE)
+            .collect();
+        assert_eq!(completes, [ok, ok, ok]);
+    }
+
+    /// [`splitting`], its walks paced on the thread that decodes them, as a lane's are.
+    fn pacing() -> Split {
+        let split = splitting();
+        split.dec.set_pace_anywhere(true);
+        split
+    }
+
+    /// Waits, in real time, until `p` has `n` command buffers or more committed and not
+    /// complete, and answers them.
+    fn committed_at_least(p: &FakePlatform, n: usize) -> Vec<ObjId> {
+        let mut waited = std::time::Duration::ZERO;
+        loop {
+            let committed = p.world().committed();
+            if committed.len() >= n {
+                return committed;
+            }
+            assert!(
+                waited < std::time::Duration::from_secs(10),
+                "{} committed",
+                committed.len()
+            );
+            std::thread::sleep(std::time::Duration::from_millis(1));
+            waited += std::time::Duration::from_millis(1);
+        }
+    }
+
+    /// Whether a walk of `decoders` waits after a cut for its parts to be seen complete
+    /// ([`Decoders::pace_waits`](super::super::Decoders::pace_waits)), polled until one does.
+    fn pace_waiting(decoders: &super::super::Decoders<FakePlatform>) -> bool {
+        crate::graphics::tests::eventually(|| decoders.pace_waits() > 0)
+    }
+
+    /// A paced walk waits after a cut while its parts out run far ahead of the GPU
+    /// ([`super::super::split`], "How far ahead of the GPU"): with nothing to estimate their GPU
+    /// time from, once two parts or more are out and walked over [`PACE_UNKNOWN_WALK`]; it goes
+    /// on as a part is seen complete, and, its parts' GPU time a small share of their walk's, cuts
+    /// and commits the rest without waiting again. Its queue keeps the rate measured. The guest
+    /// has one `CB_COMPLETE`, after its last part.
+    #[test]
+    fn a_paced_walk_waits_while_its_parts_run_far_ahead_of_the_gpu() {
+        let Split {
+            p, mut dec, posted, ..
+        } = pacing();
+        let device = p.device();
+        let rate = Arc::clone(&dec.queue_counts(1).expect("queue 1").rate);
+        let decoders = dec.decoders();
+        let message = command_buffer_message(410, 140, &passes(8));
+        std::thread::scope(|scope| {
+            let walk = scope.spawn(|| dec.decode(&device, &message).unwrap());
+            let out = committed_at_least(&p, 2);
+            assert!(pace_waiting(&decoders), "never waited for its parts");
+            let held = p.world().committed();
+            assert!(!walk.is_finished(), "waits with {} parts out", held.len());
+            assert!(held.len() < 8, "{} parts out", held.len());
+            // A tenth of a millisecond of GPU time against at least 250 µs of walk.
+            assert!(p.world().set_gpu_times(out[0], 1_000, 101_000));
+            assert!(p.world().complete(
+                out[0],
+                CommandBufferStatus::COMPLETED,
+                None,
+                CompleteOn::Caller
+            ));
+            assert_eq!(walk.join().unwrap(), Ok(()));
+        });
+        assert_eq!(p.world().committed().len(), 7, "the rest committed");
+        assert!(
+            rate.get().is_some_and(|r| r > 0.0 && r < 1.0),
+            "{:?}",
+            rate.get()
+        );
+        p.world().complete_all(CompleteOn::Caller);
+        let completes: Vec<_> = (answered(&posted).into_iter())
+            .filter(|(kind, _)| *kind == RGFX_EVT_CB_COMPLETE)
+            .collect();
+        assert_eq!(completes, [(RGFX_EVT_CB_COMPLETE, RGFX_CB_OK)]);
+    }
+
+    /// A paced walk whose parts' estimated GPU time stays low waits after a cut while the oldest
+    /// of its parts out was committed [`PACE_AHEAD`] ago or more ([`super::super::split`], "How
+    /// far ahead of the GPU"): its queue's walks measured a GPU time a hundredth of their walk's,
+    /// and its ops walk 4 ms each, so its parts reach that age with a fraction of a millisecond
+    /// estimated. It goes on once they are seen complete. The guest has one `CB_COMPLETE`, after
+    /// its last part.
+    #[test]
+    fn a_paced_walk_waits_while_its_oldest_part_out_is_a_refresh_old() {
+        use std::sync::atomic::AtomicU64;
+        let Split {
+            p, mut dec, posted, ..
+        } = pacing();
+        let device = p.device();
+        let step = Arc::new(AtomicU64::new(4_000_000));
+        let clock = Arc::clone(&p);
+        let steps = Arc::clone(&step);
+        dec.set_walk_hook(Some(Arc::new(move |_| {
+            let ns = steps.load(std::sync::atomic::Ordering::Relaxed);
+            clock.virtual_clock().advance(Duration::from_nanos(ns));
+        })));
+        dec.queue_counts(1).expect("queue 1").rate.set(0.01);
+        let decoders = dec.decoders();
+        let message = command_buffer_message(415, 145, &passes(8));
+        std::thread::scope(|scope| {
+            let walk = scope.spawn(|| dec.decode(&device, &message).unwrap());
+            committed_at_least(&p, 2);
+            assert!(pace_waiting(&decoders), "never waited for its parts");
+            let held = p.world().committed();
+            assert!(!walk.is_finished(), "waits with {} parts out", held.len());
+            assert!(held.len() < 8, "{} parts out", held.len());
+            // The rest walks in no time, so it is one part.
+            step.store(0, std::sync::atomic::Ordering::Relaxed);
+            for part in held {
+                assert!(p.world().set_gpu_times(part, 1_000, 2_000));
+                assert!(p.world().complete(
+                    part,
+                    CommandBufferStatus::COMPLETED,
+                    None,
+                    CompleteOn::Caller
+                ));
+            }
+            assert_eq!(walk.join().unwrap(), Ok(()));
+        });
+        p.world().complete_all(CompleteOn::Caller);
+        let completes: Vec<_> = (answered(&posted).into_iter())
+            .filter(|(kind, _)| *kind == RGFX_EVT_CB_COMPLETE)
+            .collect();
+        assert_eq!(completes, [(RGFX_EVT_CB_COMPLETE, RGFX_CB_OK)]);
+    }
+
+    /// What ends a paced walk's wait at once ([`super::super::split`], "How far ahead of the
+    /// GPU").
+    #[derive(Clone, Copy, Debug)]
+    enum PaceEnd {
+        /// A reset of the device begins.
+        Reset,
+        /// The buffer's queue ends.
+        QueueEnd,
+        /// A part out fails.
+        Fault,
+        /// [`PACE_WAIT_MOST`] passes.
+        Bound,
+    }
+
+    /// A paced walk's wait ends at once where a reset of the device begins, its queue ends, a part
+    /// out fails or [`PACE_WAIT_MOST`] passes, none of its parts seen complete; it then walks on
+    /// unpaced to its end, cutting and committing the rest as a walk did before it was paced, so
+    /// nothing is left half-committed. The guest has one `CB_COMPLETE`, after its last part, with
+    /// the failed part's error.
+    #[test]
+    fn a_paced_walk_s_wait_ends_at_a_reset_its_queue_s_end_a_fault_or_its_bound() {
+        use reims_vgpu_vulkan::core::platform::types::NsErrorText;
+        for end in [
+            PaceEnd::Reset,
+            PaceEnd::QueueEnd,
+            PaceEnd::Fault,
+            PaceEnd::Bound,
+        ] {
+            let Split {
+                p, mut dec, posted, ..
+            } = pacing();
+            let device = p.device();
+            let shared = Arc::clone(&dec.shared);
+            let marks = Arc::clone(&dec.queue_counts(1).expect("queue 1").order);
+            let decoders = dec.decoders();
+            let message = command_buffer_message(420, 150, &passes(8));
+            std::thread::scope(|scope| {
+                let walk = scope.spawn(|| dec.decode(&device, &message).unwrap());
+                let out = committed_at_least(&p, 2);
+                assert!(
+                    pace_waiting(&decoders),
+                    "{end:?}: never waited for its parts"
+                );
+                assert!(!walk.is_finished(), "{end:?}: waits");
+                match end {
+                    PaceEnd::Reset => shared.commit_cancel.begin(),
+                    PaceEnd::QueueEnd => marks.commit.end(),
+                    PaceEnd::Fault => assert!(p.world().complete(
+                        out[0],
+                        CommandBufferStatus::ERROR,
+                        Some(NsErrorText {
+                            domain: "MTLCommandBufferErrorDomain".to_owned(),
+                            code: 3,
+                            description: "Page Fault".to_owned(),
+                        }),
+                        CompleteOn::Caller
+                    )),
+                    PaceEnd::Bound => p.virtual_clock().advance(PACE_WAIT_MOST),
+                }
+                assert_eq!(walk.join().unwrap(), Ok(()), "{end:?}");
+            });
+            let left = p.world().committed().len();
+            let expected = if matches!(end, PaceEnd::Fault) { 7 } else { 8 };
+            assert_eq!(left, expected, "{end:?}: every part committed");
+            p.world().complete_all(CompleteOn::Caller);
+            let status = if matches!(end, PaceEnd::Fault) {
+                reims_vgpu_graphics::wire::RGFX_CB_PAGE_FAULT
+            } else {
+                RGFX_CB_OK
+            };
+            let completes: Vec<_> = (answered(&posted).into_iter())
+                .filter(|(kind, _)| *kind == RGFX_EVT_CB_COMPLETE)
+                .collect();
+            assert_eq!(completes, [(RGFX_EVT_CB_COMPLETE, status)], "{end:?}");
+        }
+    }
+
+    /// A walk that waits for an event by an op, or signals one, is never paced
+    /// ([`super::super::split`], "How far ahead of the GPU"): a part's completion may wait for a
+    /// buffer committed only after the walk's last part (one of its context's, which waits at the
+    /// split's gate). One that signals in its first part cuts and commits every part with none
+    /// seen complete; a buffer that waits for an event its context's other queue signals is
+    /// committed whole, walked with nothing seen complete, and the signalling buffer is committed
+    /// after it.
+    #[test]
+    fn a_walk_that_waits_for_or_signals_an_event_by_an_op_is_not_paced() {
+        let Split { p, mut dec, .. } = pacing();
+        let device = p.device();
+        create_events(&p, &mut dec, 0);
+        create_queue(&p, &mut dec, 9);
+
+        // Signals plain event 6 in its first part.
+        let mut ops = event_op(RGFX_OP_SIGNAL_EVENT, 6, 1);
+        ops.extend(passes(8));
+        let message = command_buffer_message(434, 162, &ops);
+        assert_eq!(dec.decode(&device, &message).unwrap(), Ok(()));
+        assert_eq!(p.world().committed().len(), 8, "8 parts");
+        p.world().complete_all(CompleteOn::Caller);
+
+        // Waits for shared event 7, which queue 9 of its context signals after it.
+        let mut ops = event_op(RGFX_OP_WAIT_EVENT, 7, 1);
+        ops.extend(passes(8));
+        let message = command_buffer_message(436, 163, &ops);
+        assert_eq!(dec.decode(&device, &message).unwrap(), Ok(()));
+        assert_eq!(p.world().committed().len(), 1, "whole");
+        let mut ops = event_op(RGFX_OP_SIGNAL_EVENT, 7, 1);
+        ops.extend(render_ops());
+        let signal = command_buffer_on(9, 437, &ops);
+        assert_eq!(dec.decode(&device, &signal).unwrap(), Ok(()));
+        assert_eq!(
+            p.world().committed().len(),
+            2,
+            "the signal committed after it"
+        );
+        p.world().complete_all(CompleteOn::Caller);
+    }
+
+    /// A walk that waits from its begin for another queue's buffer is paced, and goes on unpaced
+    /// once a buffer of its context waits for its last commit ([`super::super::split`], "How far
+    /// ahead of the GPU"): the next buffer of that queue, of the same context, waits at the
+    /// split's gate, which ends the walk's wait within a slice with none of its parts seen
+    /// complete. The walk cuts and commits the rest, and the other queue's buffer is committed
+    /// after its last part.
+    #[test]
+    fn a_paced_walk_goes_on_unpaced_once_a_buffer_of_its_context_waits_for_it() {
+        use reims_vgpu_graphics::ops::{RGFX_OP_SURFACE_ORDER, RgfxSurfaceOrderWait};
+        let Split { p, mut dec, .. } = pacing();
+        let device = p.device();
+        create_queue(&p, &mut dec, 9);
+        // Queue 9's buffer, committed and not complete, which the walk waits for from its begin.
+        let order = |waits: &[RgfxSurfaceOrderWait]| op(RGFX_OP_SURFACE_ORDER, waits.as_bytes());
+        let read = command_buffer_on(9, 440, &order(&[]));
+        assert_eq!(dec.decode(&device, &read).unwrap(), Ok(()));
+        let mut ops = order(&[RgfxSurfaceOrderWait {
+            queue_obj_id: 9,
+            seqno: 440,
+        }]);
+        ops.extend(passes(8));
+        let message = command_buffer_message(441, 170, &ops);
+        let later = command_buffer_on(9, 442, &render_ops());
+        let mut other = dec.sender(Some(0), super::super::Sinks::default());
+        let commits = || {
+            (p.call_log().calls().into_iter())
+                .filter(|c| c.sel == "commit" || c.sel == "split")
+                .filter_map(|c| c.thread)
+                .filter(|t| t == "parts" || t == "other")
+                .collect::<Vec<_>>()
+        };
+        let decoders = dec.decoders();
+        std::thread::scope(|scope| {
+            let walk = std::thread::Builder::new()
+                .name("parts".into())
+                .spawn_scoped(scope, || dec.decode(&p.device(), &message).unwrap())
+                .unwrap();
+            committed_at_least(&p, 3);
+            assert!(
+                pace_waiting(&decoders),
+                "paced from its begin's wait: never waited"
+            );
+            assert!(!walk.is_finished(), "paced from its begin's wait");
+            let out = commits().len();
+            assert!(out < 8, "{out} parts out");
+            let b = std::thread::Builder::new()
+                .name("other".into())
+                .spawn_scoped(scope, || other.decode(&p.device(), &later).unwrap())
+                .unwrap();
+            assert_eq!(walk.join().unwrap(), Ok(()));
+            assert_eq!(b.join().unwrap(), Ok(()));
+        });
+        assert_eq!(
+            commits(),
+            [vec!["parts".to_owned(); 8], vec!["other".to_owned()]].concat(),
+            "every part, none seen complete, then the other queue's buffer"
+        );
+        p.world().complete_all(CompleteOn::Caller);
+    }
+
+    /// Makes queue `obj_id` of `dec`'s context.
+    fn create_queue(p: &FakePlatform, dec: &mut GraphicsDecoder<FakePlatform>, obj_id: u64) {
+        let queue = RgfxQueueCreate {
+            header: RgfxMsgHeader {
+                r#type: RGFX_CMD_QUEUE_CREATE,
+                size: size_of::<RgfxQueueCreate>() as u32,
+                seqno: 0,
+            },
+            obj_id,
+            ..RgfxQueueCreate::default()
+        };
+        assert_eq!(dec.decode(&p.device(), queue.as_bytes()).unwrap(), Ok(()));
+    }
+
     /// `n` passes of [`render_ops`].
     fn passes(n: usize) -> Vec<u8> {
         (0..n).map(|_| render_ops()).collect::<Vec<_>>().concat()
@@ -9352,13 +12951,14 @@ mod tests {
     /// call of the platform's but the command buffers' makes, commits, parts and handlers, which a
     /// dealt walk makes otherwise than a whole one.
     fn walk_calls(p: &FakePlatform, mark: u64) -> Vec<(bool, Shape, Option<ObjId>)> {
-        const NOT_THE_WALK: [&str; 6] = [
+        const NOT_THE_WALK: [&str; 7] = [
             "commandBuffer",
             "commit",
             "split",
             "part",
             "commitPart",
             "fold",
+            "setCompletionJoinsNext",
         ];
         (p.call_log().since(mark).into_iter())
             .filter(|c| !NOT_THE_WALK.contains(&c.sel) && !c.sel.contains("Handler"))
@@ -9743,12 +13343,35 @@ mod tests {
         assert_eq!(answered(&posted), answered_whole);
     }
 
-    /// What finding the cuts costs ([`deal`]): nothing measurable on a stream under the least
-    /// bytes, which it does not read; a read of each op's header on a long one. Printed (run
-    /// with `--no-capture`).
+    /// [`deal`] answers a stream under the least bytes from its length alone, so it reads none of
+    /// it: `None` whatever it holds, the ops of a stream it deals at its own length as much as
+    /// bytes no walk parses. At the least bytes it reads the stream, and its answer follows what
+    /// the stream holds. What that costs is [`deal_costs`]'s measurement.
     #[test]
-    #[allow(clippy::disallowed_methods)] // a measurement: the wall clock's time
     fn deal_reads_nothing_of_a_short_stream() {
+        let dealt = passes(107);
+        let least = dealt.len();
+        let unparsed = vec![0xff; least];
+        let deal_at =
+            |ops: &[u8], min_bytes| deal(ops, min_bytes, DEAL_CHUNK_BYTES, TAKE_IN_FLIGHT_MAX);
+        assert!(deal_at(&dealt, least).is_some(), "read: it deals");
+        assert_eq!(deal_at(&unparsed, least), None, "read: it does not parse");
+        for (ops, what) in [
+            (&dealt[..], "it deals"),
+            (&unparsed[..], "it does not parse"),
+        ] {
+            assert_eq!(deal_at(ops, least + 1), None, "a byte short, where {what}");
+        }
+        assert_eq!(deal_at(&[], least), None, "no ops");
+    }
+
+    /// What finding the cuts costs ([`deal`]): nothing measurable on a stream under the least
+    /// bytes, which it does not read ([`deal_reads_nothing_of_a_short_stream`]); a read of each
+    /// op's header on a long one. Printed: run it by name with `--no-capture`, in a release build.
+    #[test]
+    #[ignore = "a measurement, run by hand in a release build with --no-capture"]
+    #[allow(clippy::disallowed_methods)] // a measurement: the wall clock's time
+    fn deal_costs() {
         use std::hint::black_box;
         let short = passes(2);
         let long = passes(107);
@@ -9776,7 +13399,6 @@ mod tests {
             long.len(),
             cuts.map_or(0, |c| c.len() + 1)
         );
-        assert!(short_ns < 50.0, "{short_ns} ns a short stream");
     }
 
     /// A command buffer dealt to two threads answers as one walked whole, whichever thread is
@@ -9812,18 +13434,20 @@ mod tests {
         dec.set_deal_min_bytes(Some(0));
         dec.set_deal_chunk_bytes(Some(0));
         dec.set_helper_first(true);
-        // The helper ahead, this thread's walk held 2 ms an op; then this thread ahead, the
-        // helper's held so, so this thread waits for each of its chunks.
-        for (seqno, ahead) in [(361, true), (362, false)] {
-            let clock = Arc::clone(&p);
+        // The helper started first, the two walks then in whatever order they run; then the
+        // helper's walk held at its first op until this thread waits for one of its chunks.
+        for (seqno, held) in [(361, false), (362, true)] {
+            let (clock, decoders) = (Arc::clone(&p), dec.decoders());
+            let waits = dec.deal_waits();
             dec.set_walk_hook(Some(Arc::new(move |_| {
                 let helper = std::thread::current().name() == Some("reims-vgpu.graphics-helper");
-                if helper != ahead {
-                    std::thread::sleep(std::time::Duration::from_millis(2));
+                if helper && held {
+                    // Bounded: a walk that never waits ends the hold, and the check below fails.
+                    crate::graphics::tests::eventually(|| decoders.deal_waits() > waits);
                 }
                 clock.virtual_clock().advance(SPLIT_AFTER);
             })));
-            let (begun, waits, mark) = (dec.walks_begun(), dec.deal_waits(), p.call_log().mark());
+            let (begun, mark) = (dec.walks_begun(), p.call_log().mark());
             assert_eq!(
                 dec.decode(&device, &command_buffer_message(seqno, 91, &ops))
                     .unwrap(),
@@ -9843,7 +13467,7 @@ mod tests {
                 calls.len() / 2,
                 "the odd chunks on a helper"
             );
-            if !ahead {
+            if held {
                 assert!(
                     dec.deal_waits() > waits,
                     "this thread waited for the helper"
@@ -9855,6 +13479,11 @@ mod tests {
             assert!(!sels.contains(&"split"), "no cut inside a chunk");
             let parts = p.world().committed();
             assert_eq!(parts, cbs_of(&dealt), "each chunk a part, in their order");
+            assert_eq!(
+                marks(&p, &parts),
+                [true, true, true, true, true, true, true, false],
+                "every part but the last joins the next one's completion"
+            );
             assert_eq!(
                 answered(&posted),
                 [(RGFX_EVT_CB_SCHEDULED, RGFX_CB_OK)],
@@ -9899,6 +13528,110 @@ mod tests {
                 )
             ]
         );
+    }
+
+    /// A command buffer's names for its work, which the platform keeps for the line of a lost
+    /// device that loses it in flight ([`WorkNames`]): its object id, and the first compute and
+    /// the first render pipeline state its encoders set, in their order, whether it is walked
+    /// whole, cut in parts or dealt to two threads, a helper walking its chunks first; each of its
+    /// parts holds the same names. A pipeline state set to nil is none, and a buffer that sets
+    /// none names none.
+    #[test]
+    fn a_command_buffer_names_its_first_pipeline_states_in_its_encoders_order() {
+        use reims_vgpu_graphics::ops::compute::{
+            RGFX_OP_COMPUTE_SET_COMPUTE_PIPELINE_STATE, RgfxComputeOpSetComputePipelineState,
+        };
+        use reims_vgpu_vulkan::core::platform::resource::Library as _;
+        use reims_vgpu_vulkan::core::platform::values::RenderPipelineDesc;
+        // Compute pipeline states 70 and 71, and render ones 80 and 81.
+        let pipelines = |p: &FakePlatform, dec: &mut GraphicsDecoder<FakePlatform>| {
+            let device = p.device();
+            let library = device.new_library(&[0; 8]).unwrap().unwrap().unwrap();
+            let f = library.new_function(OnFault::Die, "f").unwrap().unwrap();
+            for id in [70, 71] {
+                let state = device.new_compute_pipeline_state_for_function(Some(&f));
+                let state = ObjHandle::ComputePipeline(state.unwrap().unwrap());
+                assert_eq!(dec.insert(id, state).unwrap(), Ok(()));
+            }
+            for id in [80, 81] {
+                let state = device.new_render_pipeline_state(&RenderPipelineDesc {
+                    label: None,
+                    vertex: &f,
+                    fragment: &f,
+                    color0_pixel_format: 80,
+                    resource_index: None,
+                });
+                let state = ObjHandle::RenderPipeline(state.unwrap().unwrap());
+                assert_eq!(dec.insert(id, state).unwrap(), Ok(()));
+            }
+        };
+        let compute = |pipeline_obj_id: u64| {
+            let pass = RgfxComputePassDesc::default();
+            let mut ops = op(RGFX_OP_ENCODER_BEGIN_COMPUTE, pass.as_bytes());
+            let set = RgfxComputeOpSetComputePipelineState { pipeline_obj_id };
+            ops.extend(op(
+                RGFX_OP_COMPUTE_SET_COMPUTE_PIPELINE_STATE,
+                set.as_bytes(),
+            ));
+            ops.extend(op(RGFX_OP_ENCODER_END, &[]));
+            ops
+        };
+        let render = |pipeline_obj_id: u64| {
+            let mut ops = op(RGFX_OP_ENCODER_BEGIN_RENDER, &begin_render_body());
+            let set = RgfxOpSetRenderPipelineState { pipeline_obj_id };
+            ops.extend(op(RGFX_OP_RENDER_SET_RENDER_PIPELINE_STATE, set.as_bytes()));
+            ops.extend(draw_ops(2, 0, 0));
+            ops.extend(op(RGFX_OP_ENCODER_END, &[]));
+            ops
+        };
+        // The parts committed, the names they share, then completed.
+        let named = |p: &FakePlatform| {
+            let parts = p.world().committed();
+            let names: Vec<Arc<WorkNames>> = (parts.iter())
+                .map(|part| p.world().work_names(*part).expect("named"))
+                .collect();
+            assert!(
+                names.iter().all(|n| Arc::ptr_eq(n, &names[0])),
+                "its parts share its names"
+            );
+            p.world().complete_all(CompleteOn::Caller);
+            (parts.len(), names[0].cb(), names[0].firsts())
+        };
+        let ops = [render(0), compute(71), compute(70), render(81), render(80)].concat();
+
+        let (p, mut dec) = setup();
+        pipelines(&p, &mut dec);
+        let device = p.device();
+        let message = command_buffer_message(400, 40, &ops);
+        assert_eq!(dec.decode(&device, &message).unwrap(), Ok(()));
+        assert_eq!(named(&p), (1, 400, (71, 81)), "walked whole");
+        let message = command_buffer_message(401, 41, &[render(0), render(0)].concat());
+        assert_eq!(dec.decode(&device, &message).unwrap(), Ok(()));
+        assert_eq!(named(&p), (1, 401, (0, 0)), "none set");
+
+        let Split { p, mut dec, .. } = splitting();
+        pipelines(&p, &mut dec);
+        let device = p.device();
+        let message = command_buffer_message(402, 42, &ops);
+        assert_eq!(dec.decode(&device, &message).unwrap(), Ok(()));
+        assert_eq!(named(&p), (5, 402, (71, 81)), "a part an encoder");
+
+        // A chunk a pass, the helper's, the odd ones, walked first: the first render pipeline
+        // state set is the second chunk's, though this thread may set the third's first.
+        let Split { p, mut dec, .. } = dealing();
+        pipelines(&p, &mut dec);
+        let device = p.device();
+        let mut passes = vec![render(0), render(81), render(80)];
+        passes.resize(8, render(0));
+        let message = command_buffer_message(403, 43, &passes.concat());
+        let mark = p.call_log().mark();
+        assert_eq!(dec.decode(&device, &message).unwrap(), Ok(()));
+        let helped = walk_calls(&p, mark)
+            .iter()
+            .filter(|(helper, ..)| *helper)
+            .count();
+        assert!(helped > 0, "the helper walked chunks of it");
+        assert_eq!(named(&p), (8, 403, (0, 81)), "dealt");
     }
 
     /// A dealt buffer's chunks go to the two threads the longest first, each to the thread dealt
@@ -10140,6 +13873,13 @@ mod tests {
                 cbs[..=failing as usize],
                 "{seqno}: the parts before it, then the whole"
             );
+            let mut marked = vec![true; failing as usize];
+            marked.push(false);
+            assert_eq!(
+                marks(&p, &parts),
+                marked,
+                "{seqno}: the parts before it marked, the whole not"
+            );
             records.lock().clear();
             let error = NsErrorText {
                 domain: "MTLCommandBufferErrorDomain".to_owned(),
@@ -10318,5 +14058,33 @@ mod tests {
         reims_vgpu_vulkan::exit_gate::arm();
         drop(walker);
         crate::graphics::tests::host_exit(0);
+    }
+
+    /// A stream holds a record of command predication where it holds an `ENCODE_START_*` op, and
+    /// only then ([`Take::predicates`]): its command buffer is told before its walk that it holds
+    /// none otherwise (`CommandBuffer::holds_no_predication`).
+    #[test]
+    fn a_stream_predicates_only_where_it_holds_a_start_record() {
+        use reims_vgpu_graphics::ops::compute::RGFX_OP_COMPUTE_DISPATCH_THREADGROUPS;
+        let begin = op(RGFX_OP_ENCODER_BEGIN_COMPUTE, &[0; 8]);
+        let end = op(RGFX_OP_ENCODER_END, &[]);
+        let plain = [
+            begin.clone(),
+            op(RGFX_OP_COMPUTE_DISPATCH_THREADGROUPS, &[0; 48]),
+            end.clone(),
+        ]
+        .concat();
+        let taken = take(&plain);
+        assert!(taken.work && !taken.predicates);
+        for (tag, body) in [
+            (RGFX_OP_COMPUTE_ENCODE_START_IF, &[0u8; 24][..]),
+            (RGFX_OP_COMPUTE_ENCODE_START_WHILE, &[0; 24]),
+            (RGFX_OP_COMPUTE_ENCODE_START_ELSE, &[]),
+            (RGFX_OP_COMPUTE_ENCODE_START_DO_WHILE, &[]),
+        ] {
+            let ops = [begin.clone(), op(tag, body), end.clone()].concat();
+            let taken = take(&ops);
+            assert!(taken.work && taken.predicates, "{tag:#x}");
+        }
     }
 }

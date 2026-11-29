@@ -1,14 +1,19 @@
-//! reims-ctl: creates, boots and manages x86-64 macOS VMs on Linux, on the QEMU
-//! scripts/install-ctl.sh builds with reims-vgpu. With no command it opens its interactive
-//! interface.
+//! reims-ctl: creates, boots and manages macOS VMs on the QEMU scripts/install-ctl.sh builds with
+//! reims-vgpu: x86-64 VMs on Linux and Windows, and arm64 VMs, restored from an IPSW (restore.rs)
+//! and booted by Ambrosia (ambrosia.rs), on arm64 Macs, arm64 Linux and Linux on x86-64. With no
+//! command it opens its interactive interface.
 
+mod ambrosia;
 mod cli;
 mod copy;
 mod create;
+mod disks;
+mod downloads;
 mod form;
 mod gpu;
 mod host;
 mod install;
+mod ipsw;
 mod logs;
 mod macos;
 mod migrate;
@@ -19,6 +24,7 @@ mod prebuilt;
 mod qemu;
 mod qmp;
 mod reims_util;
+mod restore;
 mod runtime;
 #[cfg(test)]
 mod testenv;

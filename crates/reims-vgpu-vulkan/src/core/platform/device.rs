@@ -28,7 +28,15 @@ use super::{Handle, Platform};
 use crate::core::raise::{OnFault, RaiseResult};
 
 /// A deallocator Metal calls once when a no-copy buffer is freed (the
-/// `newBufferWithBytesNoCopy:…deallocator:` block). `None` is a nil block.
+/// `newBufferWithBytesNoCopy:…deallocator:` block), and the one a heap over host memory takes
+/// ([`GpuDevice::new_heap_over_host_memory`]): it runs once the platform no longer reads or
+/// writes the bytes, which may be well after the object went (the Vulkan platform runs it from
+/// rt's release of its import of them), so it holds what keeps them mapped. `None` is a nil block.
+/// Where a buffer's or a heap's make answers nil, the platform drops its deallocator unrun before
+/// the make returns, on the caller's thread, as Metal runs none for an object it does not make:
+/// what it holds goes then, as had the make never been asked. Its captures are the host's holds
+/// (the guest's own deallocator never reaches the host), so a caller hands it none whose drop
+/// takes a lock the caller holds across the make.
 pub type NoCopyDeallocator = Box<dyn FnOnce() + Send>;
 
 thread_local! {
@@ -83,8 +91,8 @@ pub trait GpuDevice<P: Platform>: Handle {
     -> RaiseResult<SizeAndAlign>;
     /// sel: newBufferWithBytesNoCopy:length:options:deallocator: — (nil
     /// deallocator),. Wraps host memory with no copy: `bytes` is the pointer and the length, and
-    /// its constructor's contract keeps it mapped until Metal runs `deallocator`, or, with no
-    /// deallocator, for as long as the buffer lives.
+    /// its constructor's contract keeps it mapped until the platform runs `deallocator`, which may
+    /// be well after the buffer went, or, with no deallocator, for the rest of the process.
     /// Reached both under a handler and with none: `on` says which this call is.
     fn new_buffer_over_host_memory(
         &self,
@@ -104,6 +112,37 @@ pub trait GpuDevice<P: Platform>: Handle {
         length: u64,
         options: u64,
     ) -> RaiseResult<Option<P::Buffer>>;
+    /// No Metal counterpart: a buffer as [`new_buffer_of_length`](GpuDevice::new_buffer_of_length)'s,
+    /// the host's own, whose bytes its maker writes before anything reads them: the platform need
+    /// not zero them. The graphics lane's staged copies of the IOSurface device caches stage
+    /// through one (`decode::surface_cache`, "Staged copies"); nothing the guest names is made
+    /// so. The default makes the buffer as `new_buffer_of_length` does. Reached both under a
+    /// handler and with none: `on` says which this call is.
+    fn new_scratch_buffer_of_length(
+        &self,
+        on: OnFault,
+        length: u64,
+        options: u64,
+    ) -> RaiseResult<Option<P::Buffer>> {
+        self.new_buffer_of_length(on, length, options)
+    }
+    /// No Metal counterpart: a Private buffer as [`new_buffer_of_length`](GpuDevice::new_buffer_of_length)'s,
+    /// the host's own, whose memory the platform may make only at its first use, as zeros
+    /// ([`Buffer::make_memory`](super::resource::Buffer::make_memory)): the graphics lane's
+    /// device caches in the per-shape form, whose bytes the guest's textures hold in images of
+    /// their own, so that a cache no copy reaches holds no memory of it (`decode::surface_cache`,
+    /// "Deferred memory"). Until then its length and options are its own, its contents NULL and
+    /// its GPU address 0; nothing the guest names lies at that address. The default makes the
+    /// buffer as `new_buffer_of_length` does. Reached both under a handler and with none: `on`
+    /// says which this call is.
+    fn new_deferred_buffer_of_length(
+        &self,
+        on: OnFault,
+        length: u64,
+        options: u64,
+    ) -> RaiseResult<Option<P::Buffer>> {
+        self.new_buffer_of_length(on, length, options)
+    }
     /// No Metal counterpart: a buffer as [`new_buffer_of_length`](GpuDevice::new_buffer_of_length)'s,
     /// in an allocation of its own whose memory another API imports
     /// ([`Buffer::export_memory`](super::resource::Buffer::export_memory)): the host's video
@@ -170,6 +209,74 @@ pub trait GpuDevice<P: Platform>: Handle {
         let _ = (on, length, options, aligned_byte);
         Ok(None)
     }
+    /// No Metal counterpart: a buffer as
+    /// [`new_exportable_buffer_of_length`](GpuDevice::new_exportable_buffer_of_length)'s, for
+    /// `handle` [`SurfaceHandle::DmaBuf`](super::resource::SurfaceHandle::DmaBuf) as
+    /// [`new_dma_buf_buffer_of_length_padding_unobserved`](GpuDevice::new_dma_buf_buffer_of_length_padding_unobserved)'s,
+    /// whose memory the platform may make only at its first use, as a deferred buffer's
+    /// ([`new_deferred_buffer_of_length`](GpuDevice::new_deferred_buffer_of_length)): the graphics
+    /// lane's device caches for the host's video in the per-shape form, whose pictures land in a
+    /// surface of their own as a rule, so that a cache whose buffer no decode and no copy reaches
+    /// holds no memory of it (`decode::surface_cache`, "Deferred memory"). Its memory is zeros as
+    /// the platform makes it, ahead of the platform's next work; another API's write ahead of
+    /// that work is the caller's to order after zeros of its own. An export of it
+    /// ([`Buffer::export_memory`](super::resource::Buffer::export_memory),
+    /// [`Buffer::export_dma_buf`](super::resource::Buffer::export_dma_buf)) makes it where it is
+    /// not made. Where the platform refuses the export as it makes the memory, the memory is made
+    /// as a deferred buffer's, counted, and the buffer exports nothing. Until then its length and
+    /// options are its own, its contents NULL and its GPU address 0. `Ok(None)` where the platform
+    /// makes none, and the caller makes the buffer as any other. The default makes the buffer as
+    /// the make for `handle` does, its memory at once. Reached both under a handler and with
+    /// none: `on` says which this call is.
+    #[cfg(unix)]
+    fn new_deferred_exportable_buffer_of_length(
+        &self,
+        on: OnFault,
+        length: u64,
+        options: u64,
+        aligned_byte: Option<u64>,
+        handle: super::resource::SurfaceHandle,
+    ) -> RaiseResult<Option<P::Buffer>> {
+        match handle {
+            super::resource::SurfaceHandle::OpaqueFd => {
+                self.new_exportable_buffer_of_length(on, length, options, aligned_byte)
+            }
+            super::resource::SurfaceHandle::DmaBuf => self
+                .new_dma_buf_buffer_of_length_padding_unobserved(on, length, options, aligned_byte),
+        }
+    }
+    /// No Metal counterpart: a surface of `desc`'s planes, each a texture of the platform's,
+    /// whose memory another API imports through `desc.handle`
+    /// ([`ExportedSurface`](super::resource::ExportedSurface)): the host's video writes its
+    /// pictures into the IOSurface device caches' plane images so. The memory's bytes are
+    /// undefined. `Ok(None)` where the platform makes none (the default, and a device that
+    /// exports no such memory or makes no such plane), and the caller keeps the planes in images
+    /// of its own. Reached both under a handler and with none: `on` says which this call is.
+    #[cfg(unix)]
+    fn new_exported_surface(
+        &self,
+        on: OnFault,
+        desc: &super::resource::SurfaceDesc<'_>,
+    ) -> RaiseResult<Option<super::resource::ExportedSurface<P>>> {
+        let _ = (on, desc);
+        Ok(None)
+    }
+    /// No Metal counterpart: a surface of `planes`, each plane a texture of the platform's over
+    /// the shared Direct3D 11 texture its handle names, which another API writes
+    /// ([`ImportedSurface`](super::resource::ImportedSurface)). The host's video on Windows
+    /// draws its pictures into the IOSurface device caches' plane images this way. The answer is
+    /// `Ok(None)` where the platform makes none: the default, and a device that imports no such
+    /// texture. The caller then keeps the planes in images of its own. Reached both under a
+    /// handler and with none: `on` says which this call is.
+    #[cfg(windows)]
+    fn import_d3d11_surface(
+        &self,
+        on: OnFault,
+        planes: &[super::resource::D3d11PlaneDesc<'_>],
+    ) -> RaiseResult<Option<super::resource::ImportedSurface<P>>> {
+        let _ = (on, planes);
+        Ok(None)
+    }
     /// sel: newCommandQueue
     /// Never nil-checked. No path reaches it under a handler: a raise inside it dies at the send.
     fn new_command_queue(&self) -> Option<P::CommandQueue>;
@@ -178,39 +285,40 @@ pub trait GpuDevice<P: Platform>: Handle {
     /// platform would otherwise share one between command queues, lest another queue's long command
     /// buffer hold theirs back. Made so: WindowServer's in the graphics lane
     /// (`RGFX_QUEUE_UNSHARED`), so that no other process's work queues on the GPU ahead of its
-    /// frames; and the host's own: a graphics display's window sink's and its mirror's, whose draws
-    /// and syncs are on a present's path; the IOSurface device caches' transfer queue, whose fills
-    /// a present of a surface and a frame drawn from a cache wait for; and the decoder's release
+    /// frames; and the host's own: a graphics display's window sink's, whose draws are on a
+    /// present's path; the IOSurface device caches' transfer queue, whose fills
+    /// a present of a surface and a frame drawn from a cache wait for; those caches' rounds' queue,
+    /// on which the later rounds of a copy out longer than the two pieces it circulates go, each
+    /// once the host has moved the round before it out of its piece; and the decoder's release
     /// queue, which signals a closed context's plain events, so that no command buffer of the
     /// guest's, nor one waiting on another GPU queue, holds it up. A platform that shares no GPU
     /// queue between command queues answers `new_command_queue`'s queue. Never nil-checked; a raise
     /// inside it dies at the call, as one inside `newCommandQueue` does.
     fn new_command_queue_unshared(&self) -> Option<P::CommandQueue>;
-    /// No Metal counterpart: a queue as [`new_command_queue`](GpuDevice::new_command_queue)'s
-    /// whose command buffers carry blits between the device's buffers alone, run by a copy
-    /// engine of the GPU apart from the engine its render and compute work runs on (a queue
-    /// family of transfers alone), so that its copies neither wait behind another queue's
-    /// command buffers nor take that engine's time while they cross the GPU's link: the window's
-    /// mirror's copies into host memory (`reims_vgpu::graphics::mirror`). `None` where the
-    /// platform has no such queue to give, the default: the Vulkan platform's runtime gives a
-    /// program no queue on a copy engine.
-    fn new_command_queue_for_copies(&self) -> Option<P::CommandQueue> {
-        None
-    }
     /// No Metal counterpart: how many times the platform recovered the device's GPU so far, its
     /// lost device made again behind the same device object (the Vulkan platform's runtime makes
     /// a new `VkDevice`, `device-recovered`). The textures, pipelines and pooled buffers made
     /// before a recovery do not carry the host's own work on: the host makes those it keeps for
     /// its own draws (a display's ramps, tables and pipelines) again once this changes. A
     /// `Private` buffer's contents are lost (it reads zero), but a `Private` one made for
-    /// another API's import ([`Self::new_exportable_buffer_of_length`],
-    /// [`Self::new_dma_buf_buffer_of_length_padding_unobserved`]) is carried over its own memory,
+    /// another API's import (`Self::new_exportable_buffer_of_length`,
+    /// `Self::new_dma_buf_buffer_of_length_padding_unobserved`) is carried over its own memory,
     /// which that API's imports reach still, and keeps what the memory holds; one the runtime
     /// cannot carry so (an opaque descriptor's dedicated allocation) is refused where used. 0,
     /// never changing, on a platform whose device is not recovered (the default).
     fn recoveries(&self) -> u64 {
         0
     }
+    /// No Metal counterpart: the host's reset of the device begins, and waits for the work of the
+    /// guest's that began before it (`reims-vgpu`'s graphics device's reset). The platform ends at
+    /// once every wait of a call of the device's for a compile that runs outside the process (a
+    /// stage's fill, [`stage`](super::stage)), cancels what runs it, and starts none until
+    /// [`Self::reset_ends`]: a dispatch held on one is refused, so the reset waits for no compile.
+    /// Nothing by default, where no call waits so.
+    fn reset_begins(&self) {}
+    /// No Metal counterpart: the reset [`Self::reset_begins`] began has ended: a compile outside
+    /// the process starts again where a call asks for one. Nothing by default.
+    fn reset_ends(&self) {}
     /// No Metal counterpart: whether the device copies between its buffers and the guest's RAM
     /// by the RAM's host addresses ([`BlitEncoder::copy_from_guest_ram`],
     /// [`BlitEncoder::copy_to_guest_ram`]), so a copy of guest pages needs no view of them.
@@ -266,6 +374,14 @@ pub trait GpuDevice<P: Platform>: Handle {
     /// it, on a GPU of any memory. The default is 0.
     fn linear_row_alignment(&self) -> u64 {
         0
+    }
+    /// No Metal counterpart: whether the host's GPU is an integrated one, as the platform
+    /// answers: on the Vulkan platform, whether its driver reports the physical device's type as
+    /// `INTEGRATED_GPU`, and no for every other type (discrete, virtual, CPU, other). The graphics
+    /// lane tells the guest in the device info (`integrated`), which nothing in the guest reads.
+    /// The default is no.
+    fn is_integrated(&self) -> bool {
+        false
     }
     /// No Metal counterpart: the bytes apart the device's own linear 2D images of one level lay
     /// `rows` rows of `row_bytes` bytes of texels each, as the platform answers, where it lays
@@ -361,6 +477,11 @@ pub trait GpuDevice<P: Platform>: Handle {
     /// size. The graphics lane's deferred surfaces take a quarter of it, read once at its device's
     /// start.
     fn own_memory_budget(&self) -> u64;
+    /// The bytes of the GPU's memory heaps, every one of them summed, as the platform answers: on
+    /// the Vulkan platform their sizes, not their budgets, whatever memory lies under each. The
+    /// graphics lane sizes the guest's Shared pool's range of guest physical addresses from it,
+    /// once at its device's start.
+    fn memory_heaps_total(&self) -> u64;
     /// Whether the device makes compute pipelines of OpenCL mode
     /// ([`FullComputePipelineDesc::open_cl_mode`]): on the Vulkan platform, whose runtime links
     /// such a kernel as Metal does. The graphics lane offers `OPENCL_MODE` where it does.
@@ -385,13 +506,16 @@ pub trait GpuDevice<P: Platform>: Handle {
     /// as its memory, zero-copy, as Metal makes one over one address range (`setAddressRanges:`
     /// SPI): a resource placed at an offset lies in `bytes` from that offset, and the CPU's and
     /// the GPU's writes there are each other's. `bytes` starts on a page and covers the heap's
-    /// size rounded up to Metal's 16 KiB page, and its constructor's contract keeps it mapped for
-    /// as long as the heap lives. Nil where the platform makes no heap over it, as for
-    /// `new_heap`.
+    /// size rounded up to Metal's 16 KiB page, and its constructor's contract keeps it mapped
+    /// until the platform runs `deallocator`, once it reads and writes them no more: as the heap
+    /// goes, or later, where its import of their pages outlives the heap (the Vulkan platform's).
+    /// With no deallocator, `bytes` stays mapped for the rest of the process. Nil where the
+    /// platform makes no heap over it, as for `new_heap`, `deallocator` then dropped unrun.
     fn new_heap_over_host_memory(
         &self,
         bytes: HostRange<'_>,
         desc: &HeapDesc,
+        deallocator: Option<NoCopyDeallocator>,
     ) -> RaiseResult<HeapMade<P>>;
     /// sel: newSamplerStateWithDescriptor: — from a sampler descriptor made from `desc`.
     fn new_sampler_state(&self, desc: &SamplerDesc) -> RaiseResult<Option<P::SamplerState>>;

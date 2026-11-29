@@ -27,11 +27,12 @@
 
 use std::any::{Any, TypeId};
 use std::borrow::BorrowMut;
+use std::cell::Cell;
 use std::marker::PhantomData;
 use std::sync::atomic::{AtomicBool, AtomicI64, AtomicU64, Ordering};
 use std::sync::{Arc, Weak};
 
-use crate::core::platform::values::{PagesInPlace, PagesPlane};
+use crate::core::platform::values::{BufferDeallocator, PagesInPlace, PagesPlane};
 use crate::core::sync::{Condvar, Mutex, MutexGuard};
 
 use super::calllog::{Arg, CallLog, Event, ReleaseContext};
@@ -44,10 +45,13 @@ use super::impls::icb::{IcbCommandModel, IcbModel};
 use super::impls::rate_map::{RateMapDescriptorModel, RateMapModel};
 use super::impls::resource::PipelineModel;
 use super::script::{HeldCall, Script, Step};
+use super::stages::FakeStages;
 use super::vm::FakeVm;
 use crate::core::host::HostPtr;
 use crate::core::num;
-use crate::core::platform::command::{CompletedHandler, CompletedInfo, ScheduledHandler};
+use crate::core::platform::command::{
+    CompletedHandler, CompletedInfo, ScheduledHandler, WorkNames,
+};
 use crate::core::platform::device::NoCopyDeallocator;
 use crate::core::platform::event::Notification;
 use crate::core::platform::os::{Clock, Deadline};
@@ -195,6 +199,12 @@ pub struct BufferModel {
     pub deallocator: Option<NoCopyDeallocator>,
     /// A descriptor-made buffer's deallocator `(contents, length)`, run when the buffer dies.
     pub desc_deallocator: Option<DescDeallocator>,
+    /// A deferred buffer's ([`GpuDevice::new_deferred_buffer_of_length`]): whether its memory was
+    /// made ([`Buffer::make_memory`]); `None` for any other buffer.
+    ///
+    /// [`GpuDevice::new_deferred_buffer_of_length`]: crate::core::platform::device::GpuDevice::new_deferred_buffer_of_length
+    /// [`Buffer::make_memory`]: crate::core::platform::resource::Buffer::make_memory
+    pub deferred: Option<bool>,
     /// Common resource state.
     pub common: ResourceCommon,
 }
@@ -305,7 +315,7 @@ pub struct TextureModel {
 }
 
 /// A heap's model.
-#[derive(Debug, Default)]
+#[derive(Default)]
 pub struct HeapModel {
     /// `size`.
     pub size: u64,
@@ -315,8 +325,23 @@ pub struct HeapModel {
     pub gpu_address: u64,
     /// Memory the fake owns for a CPU-visible heap.
     pub mem: Option<Arc<RawRegion>>,
+    /// A heap over host memory's deallocator, run when the heap dies.
+    pub deallocator: Option<NoCopyDeallocator>,
     /// Common resource state.
     pub common: ResourceCommon,
+}
+
+impl std::fmt::Debug for HeapModel {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("HeapModel")
+            .field("size", &self.size)
+            .field("options", &self.options)
+            .field("gpu_address", &self.gpu_address)
+            .field("mem", &self.mem)
+            .field("deallocator", &self.deallocator.is_some())
+            .field("common", &self.common)
+            .finish()
+    }
 }
 
 /// A command buffer's model.
@@ -346,6 +371,17 @@ pub struct CommandBufferModel {
     /// `GPUStartTime` and `GPUEndTime` in nanoseconds, which its completed handlers learn
     /// ([`World::set_gpu_times`]); `None`, the default, for none.
     pub gpu_times_ns: Option<(u64, u64)>,
+    /// Marked to join the next command buffer's completion
+    /// (`CommandBuffer::set_completion_joins_next`), as it was last set; read by
+    /// [`World::joins_next`]. The fake completes it as told all the same.
+    pub joins_next: bool,
+    /// The guest's names for its work (`CommandBuffer::names_work`), as its caller named them or
+    /// the command buffer it was cut from held them; read by [`World::work_names`].
+    pub work_names: Option<Arc<WorkNames>>,
+    /// The error a command of it failed it with, the first kept: a dispatch its stage's fill
+    /// skipped, as the rt platform fails its command buffer with `Internal` (1). A completion
+    /// with no error of its own ends with this one, its status an error ([`complete_obj`]).
+    pub failed: Option<NsErrorText>,
 }
 
 impl std::fmt::Debug for CommandBufferModel {
@@ -357,6 +393,7 @@ impl std::fmt::Debug for CommandBufferModel {
             .field("seen", &self.seen.len())
             .field("scheduled", &self.scheduled.len())
             .field("submission", &self.submission.len())
+            .field("failed", &self.failed)
             .finish_non_exhaustive()
     }
 }
@@ -388,6 +425,8 @@ pub enum Model {
     Heap(HeapModel),
     /// A command buffer.
     CommandBuffer(CommandBufferModel),
+    /// A compute encoder: the command buffer that made it.
+    ComputeEncoder(ObjId),
     /// An `MTLEvent` or `MTLSharedEvent`: its signalled value.
     Event {
         /// The signalled value.
@@ -576,16 +615,93 @@ impl Drop for FakeObj {
                 context: ReleaseContext::here(),
             });
         }
-        // A buffer's deallocator runs when Metal destroys the buffer.
+        // A buffer's deallocator runs when Metal destroys the buffer, and so does a heap's over
+        // host memory, unless the world runs them late.
         let model = std::mem::take(&mut self.state.get_mut().model);
-        if let Model::Buffer(mut b) = model {
-            if let Some(d) = b.deallocator.take() {
-                d();
+        match model {
+            Model::Buffer(mut b) => {
+                if let Some(d) = b.deallocator.take() {
+                    self.world.deallocate(d);
+                }
+                if let Some(d) = b.desc_deallocator.take() {
+                    let (contents, length) = (b.contents, b.length);
+                    self.world
+                        .deallocate(Box::new(move || (d.0)(contents, length)));
+                }
             }
-            if let Some(d) = b.desc_deallocator.take() {
-                (d.0)(b.contents, b.length);
+            Model::Heap(mut h) => {
+                if let Some(d) = h.deallocator.take() {
+                    self.world.deallocate(d);
+                }
             }
+            _ => {}
         }
+    }
+}
+
+thread_local! {
+    /// How many deallocators this thread runs inside each other ([`run_deallocator`]).
+    static DEALLOCATING: Cell<usize> = const { Cell::new(0) };
+}
+
+/// Runs `deallocator`, counted as running on its thread while it does ([`DEALLOCATING`]), so a
+/// handle it lets go of is noted ([`World::handles_dropped_in_deallocators`]): the Vulkan
+/// platform runs a no-copy buffer's or heap's deallocator from rt's release of its import of the
+/// bytes, which makes no call into rt and drops no handle of rt's (metal2vulkan-runtime's
+/// `import.rs`), so what a deallocator holds of the platform's goes elsewhere.
+fn run_deallocator(deallocator: NoCopyDeallocator) {
+    struct Running;
+    impl Drop for Running {
+        fn drop(&mut self) {
+            DEALLOCATING.set(DEALLOCATING.get() - 1);
+        }
+    }
+    DEALLOCATING.set(DEALLOCATING.get() + 1);
+    let _running = Running;
+    deallocator();
+}
+
+/// A watch on a deallocator handed to a no-copy make, for a test of what a refused make lets go
+/// of (core's `NoCopyDeallocator`): whether the deallocator ran, and on which thread what it
+/// holds was dropped.
+#[derive(Debug, Default)]
+pub struct DeallocatorWatch {
+    ran: AtomicBool,
+    dropped_on: Mutex<Option<std::thread::ThreadId>>,
+}
+
+/// What a watched deallocator holds: it notes the thread it is dropped on.
+struct Watched(Arc<DeallocatorWatch>);
+
+impl Drop for Watched {
+    fn drop(&mut self) {
+        *self.0.dropped_on.lock() = Some(std::thread::current().id());
+    }
+}
+
+impl DeallocatorWatch {
+    /// A watch of no deallocator yet.
+    pub fn new() -> Arc<DeallocatorWatch> {
+        Arc::default()
+    }
+
+    /// A deallocator the watch watches: it holds the watch's capture, and notes its run.
+    pub fn deallocator(self: &Arc<Self>) -> NoCopyDeallocator {
+        let watched = Watched(Arc::clone(self));
+        Box::new(move || watched.0.ran.store(true, Ordering::SeqCst))
+    }
+
+    /// [`Self::deallocator`] as a buffer descriptor's, which takes the bytes and the length.
+    pub fn buffer_deallocator(self: &Arc<Self>) -> BufferDeallocator {
+        let watched = Watched(Arc::clone(self));
+        Box::new(move |_, _| watched.0.ran.store(true, Ordering::SeqCst))
+    }
+
+    /// Whether the deallocator was dropped unrun, and on this thread: it never ran, and what it
+    /// holds went here.
+    pub fn dropped_unrun_here(&self) -> bool {
+        let here = Some(std::thread::current().id());
+        !self.ran.load(Ordering::SeqCst) && *self.dropped_on.lock() == here
     }
 }
 
@@ -655,8 +771,13 @@ impl<K: Kind> Handle for Fk<K> {
 
 impl<K: Kind> Drop for Fk<K> {
     /// A release: the death [`World::die_at_release`] set for the object and the hold
-    /// [`World::hold_at_release`] set for it, where the thread is not unwinding already.
+    /// [`World::hold_at_release`] set for it, where the thread is not unwinding already. One
+    /// inside a deallocator is noted ([`World::handles_dropped_in_deallocators`]).
     fn drop(&mut self) {
+        if DEALLOCATING.get() > 0 {
+            let at = (K::CLASS, self.id());
+            self.obj().world.dropped_in_deallocators.lock().push(at);
+        }
         if !std::thread::panicking() && self.obj().world.take_release_death(self.id()) {
             crate::core::raise::Raise::platform("release")
                 .with_detail("the platform died letting go of the object")
@@ -856,6 +977,13 @@ pub struct World {
     release_dies: Mutex<Vec<ObjId>>,
     /// The objects whose next release holds its thread ([`World::hold_at_release`]).
     release_holds: Mutex<Vec<(ObjId, HeldCall)>>,
+    /// The deallocators of the objects that died while they run late
+    /// ([`World::run_deallocators_late`]), in the order the objects died; `None` while they run at
+    /// the death.
+    late_deallocators: Mutex<Option<Vec<NoCopyDeallocator>>>,
+    /// The handles let go of while a deallocator ran, each its class and object, in the order
+    /// they went ([`World::handles_dropped_in_deallocators`]).
+    dropped_in_deallocators: Mutex<Vec<(&'static str, ObjId)>>,
     /// Committed command buffers whose work the platform has not taken, in commit order, while
     /// submissions are held ([`World::hold_submissions`]); `None` while they are not.
     held_submissions: Mutex<Option<Vec<Arc<FakeObj>>>>,
@@ -872,11 +1000,12 @@ pub struct World {
     ///
     /// [`GpuDevice::copies_guest_ram`]: crate::core::platform::device::GpuDevice::copies_guest_ram
     guest_ram_copies: AtomicBool,
-    /// Whether the devices' [`GpuDevice::new_command_queue_for_copies`] gives a queue
-    /// ([`World::give_copy_queues`]).
-    ///
-    /// [`GpuDevice::new_command_queue_for_copies`]: crate::core::platform::device::GpuDevice::new_command_queue_for_copies
-    copy_queues: AtomicBool,
+    /// Whether the devices' `GpuDevice::new_exported_surface` makes a surface
+    /// ([`World::give_exported_surfaces`]).
+    exported_surfaces: AtomicBool,
+    /// Whether the surfaces the devices make answer their planes not in place
+    /// ([`World::copy_exported_surfaces`]).
+    exported_surfaces_copied: AtomicBool,
     /// What the devices' [`GpuDevice::recoveries`] answers ([`World::recover`]).
     ///
     /// [`GpuDevice::recoveries`]: crate::core::platform::device::GpuDevice::recoveries
@@ -902,6 +1031,85 @@ pub struct World {
     ///
     /// [`GpuDevice::fresh_surface_never_in_place`]: crate::core::platform::device::GpuDevice::fresh_surface_never_in_place
     fresh_never_in_place: Mutex<(Option<String>, Vec<FreshAsked>)>,
+    /// Whether the devices keep no pin of a buffer or heap they make ([`World::drop_pins`]).
+    pins_drop: AtomicBool,
+    /// How many pins the devices dropped ([`World::dropped_pins`]).
+    pins_dropped: AtomicU64,
+    /// Each dispatch made ahead, in the order the calls came ([`World::prepared`]).
+    prepared: Mutex<Vec<Prepared>>,
+    /// The holds the next makes ahead wait in, one each, in order ([`World::hold_prepare`]).
+    prepare_holds: Mutex<std::collections::VecDeque<HeldCall>>,
+    /// The keys the compute states answer of their dispatches ([`World::dispatch_variant`]).
+    variants: Mutex<Variants>,
+    /// The platform's stage fills ([`World::stages`]).
+    stages: FakeStages,
+    /// Each pipeline state's finish, in the order the calls came ([`World::finished`]).
+    finished: Mutex<Vec<Finished>>,
+}
+
+/// One call of a pipeline state's finish
+/// ([`ComputePipeline::finish`](crate::core::platform::resource::ComputePipeline::finish),
+/// [`RenderPipeline::finish`](crate::core::platform::resource::RenderPipeline::finish)): the
+/// state, and the name of the thread that made it. Kept beside the call log, not in it, as a
+/// make ahead is ([`Prepared`]).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Finished {
+    /// The pipeline state.
+    pub state: ObjId,
+    /// The name of the thread the call was made on, `None` for an unnamed one.
+    pub thread: Option<String>,
+}
+
+/// The fake's key of the pipeline a compute dispatch runs
+/// ([`ComputePipeline::dispatch_variant`](crate::core::platform::resource::ComputePipeline::dispatch_variant)):
+/// by default one of each state and dispatch, as a [`Prepared`] holds them, numbered from 0 in
+/// the order first asked; where the test gave its keys ([`World::key_dispatches`]), the number
+/// it gave.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
+pub struct FakeVariant(pub u64);
+
+/// A test's keys of the compute states' dispatches ([`World::key_dispatches`]).
+type KeyOf = Box<dyn Fn(&Prepared) -> Option<u64> + Send>;
+
+/// What the compute states answer of their dispatches' keys ([`World::dispatch_variant`]).
+#[derive(Default)]
+struct Variants {
+    /// Each state and dispatch asked of, with its default key's number.
+    asked: std::collections::HashMap<Prepared, u64>,
+    /// The test's keys, where it gave them.
+    given: Option<KeyOf>,
+    /// The numbers of the keys answered as made ([`World::variants_made`]).
+    made: std::collections::HashSet<u64>,
+}
+
+/// One call of a compute state's
+/// [`prepare_dispatch`](crate::core::platform::resource::ComputePipeline::prepare_dispatch): the
+/// state and the call's arguments. Kept beside the call log, not in it: the call reaches nothing
+/// the guest sees, and a pre-pass makes it on a thread of its own, at no fixed place among the
+/// logged calls.
+#[derive(Clone, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
+pub struct Prepared {
+    /// The compute state.
+    pub state: ObjId,
+    /// The dispatch's grid.
+    pub dispatch: PreparedGrid,
+    /// Its threads per threadgroup.
+    pub threads: (u64, u64, u64),
+    /// The threadgroup memory lengths, as (index, length) pairs.
+    pub lengths: Vec<(u64, u64)>,
+    /// The imageblock size, as (width, height).
+    pub imageblock: (u64, u64),
+}
+
+/// A [`Prepared`] call's dispatch, ordered so a test can sort the calls several threads made.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
+pub enum PreparedGrid {
+    /// `dispatchThreads:threadsPerThreadgroup:`'s threads per grid.
+    Threads(u64, u64, u64),
+    /// `dispatchThreadgroups:threadsPerThreadgroup:`'s threadgroups per grid.
+    Threadgroups(u64, u64, u64),
+    /// An indirect dispatch of threadgroups.
+    ThreadgroupsIndirect,
 }
 
 /// A surface's pages as host addresses, as runs, in its order.
@@ -941,18 +1149,117 @@ impl World {
             on_new: Mutex::new(Vec::new()),
             release_dies: Mutex::new(Vec::new()),
             release_holds: Mutex::new(Vec::new()),
+            late_deallocators: Mutex::new(None),
+            dropped_in_deallocators: Mutex::new(Vec::new()),
             held_submissions: Mutex::new(None),
             release_at_commit: AtomicBool::new(false),
             notifications: Mutex::new(Vec::new()),
             splits: AtomicBool::new(false),
             guest_ram_copies: AtomicBool::new(false),
-            copy_queues: AtomicBool::new(false),
+            exported_surfaces: AtomicBool::new(false),
+            exported_surfaces_copied: AtomicBool::new(false),
             recoveries: AtomicU64::new(0),
             linear_rows: AtomicU64::new(0),
             surface_pages: Mutex::new((PagesInPlace::Yes, Vec::new())),
             never_in_place: Mutex::new((None, Vec::new())),
             fresh_never_in_place: Mutex::new((None, Vec::new())),
+            pins_drop: AtomicBool::new(false),
+            pins_dropped: AtomicU64::new(0),
+            prepared: Mutex::new(Vec::new()),
+            prepare_holds: Mutex::new(std::collections::VecDeque::new()),
+            variants: Mutex::new(Variants::default()),
+            stages: FakeStages::new(),
+            finished: Mutex::new(Vec::new()),
         })
+    }
+
+    /// The platform's stage fills: what its refusals of a stage hand the stage to
+    /// ([`super::stages`]).
+    pub fn stages(&self) -> &FakeStages {
+        &self.stages
+    }
+
+    /// The compute states' makes ahead so far, in the order the calls came ([`Prepared`]).
+    pub fn prepared(&self) -> Vec<Prepared> {
+        self.prepared.lock().clone()
+    }
+
+    /// The pipeline states' finishes so far, in the order the calls came ([`Finished`]).
+    pub fn finished(&self) -> Vec<Finished> {
+        self.finished.lock().clone()
+    }
+
+    /// Notes a finish of pipeline state `state`, on the calling thread.
+    pub(crate) fn note_finished(&self, state: ObjId) {
+        let thread = std::thread::current().name().map(str::to_owned);
+        self.finished.lock().push(Finished { state, thread });
+    }
+
+    /// Holds the next make ahead not held yet in `held`, after it is noted, until the test lets
+    /// it go, as a driver's cold pipeline make holds its thread.
+    pub fn hold_prepare(&self, held: HeldCall) {
+        self.prepare_holds.lock().push_back(held);
+    }
+
+    /// Notes a make ahead, then holds its thread where the test asked ([`World::hold_prepare`]).
+    pub(crate) fn note_prepared(&self, prepared: Prepared) {
+        self.prepared.lock().push(prepared);
+        let held = self.prepare_holds.lock().pop_front();
+        if let Some(held) = held {
+            held.hold();
+        }
+    }
+
+    /// Has the compute states answer, from now on, the key `key_of` gives of each dispatch, as
+    /// a [`Prepared`] holds it, and none where it gives `None`, as a state that would make
+    /// nothing for the dispatch answers ([`FakeVariant`]). Until then each state and dispatch
+    /// has a key of its own.
+    pub fn key_dispatches(&self, key_of: impl Fn(&Prepared) -> Option<u64> + Send + 'static) {
+        self.variants.lock().given = Some(Box::new(key_of));
+    }
+
+    /// Has the compute states answer the keys numbered `keys` as made from now on, as a platform
+    /// answers a key whose pipeline it made ([`World::dispatch_variant`]). The fake's makes
+    /// ahead make nothing, so no key is made until then.
+    pub fn variants_made(&self, keys: impl IntoIterator<Item = u64>) {
+        self.variants.lock().made.extend(keys);
+    }
+
+    /// The key a compute state answers of its dispatch `prepared` ([`World::key_dispatches`]),
+    /// and whether it is made ([`World::variants_made`]).
+    pub(crate) fn dispatch_variant(&self, prepared: Prepared) -> Option<(FakeVariant, bool)> {
+        let mut variants = self.variants.lock();
+        let key = match &variants.given {
+            Some(key_of) => key_of(&prepared)?,
+            None => {
+                let next = u64::try_from(variants.asked.len()).unwrap_or(u64::MAX);
+                *variants.asked.entry(prepared).or_insert(next)
+            }
+        };
+        Some((FakeVariant(key), variants.made.contains(&key)))
+    }
+
+    /// Has the devices keep no pin of a buffer or heap they make from now on, where `on`: each
+    /// such object lies at an address of the fake's own, and each pin dropped is counted
+    /// ([`World::dropped_pins`]), as a platform that keeps a pin only inside a block it knows
+    /// places one outside them. Every pin kept at first.
+    pub fn drop_pins(&self, on: bool) {
+        self.pins_drop.store(on, Ordering::SeqCst);
+    }
+
+    /// The pin a device keeps of `pin` for a buffer or heap it makes ([`World::drop_pins`]):
+    /// `pin`, or none, counted, while pins are dropped.
+    pub fn kept_pin(&self, pin: Option<u64>) -> Option<u64> {
+        if pin.is_some() && self.pins_drop.load(Ordering::SeqCst) {
+            self.pins_dropped.fetch_add(1, Ordering::SeqCst);
+            return None;
+        }
+        pin
+    }
+
+    /// How many pins the devices dropped ([`World::drop_pins`]).
+    pub fn dropped_pins(&self) -> u64 {
+        self.pins_dropped.load(Ordering::SeqCst)
     }
 
     /// Has the devices answer `answer` to [`GpuDevice::surface_pages_in_place`] from now on;
@@ -1087,18 +1394,30 @@ impl World {
         self.guest_ram_copies.load(Ordering::SeqCst)
     }
 
-    /// Has the devices give a queue for copies ([`GpuDevice::new_command_queue_for_copies`]),
-    /// logged under [`COPY_QUEUE`], or not, as the platform's default answers; not at first.
-    ///
-    /// [`GpuDevice::new_command_queue_for_copies`]: crate::core::platform::device::GpuDevice::new_command_queue_for_copies
-    /// [`COPY_QUEUE`]: super::impls::device::COPY_QUEUE
-    pub fn give_copy_queues(&self, on: bool) {
-        self.copy_queues.store(on, Ordering::SeqCst);
+    /// Has the devices make an exported surface (`GpuDevice::new_exported_surface`, on Unix
+    /// hosts), each plane a texture logged under `impls::device::EXPORTED_SURFACE_PLANE`, or none,
+    /// as the platform's default answers; none at first.
+    pub fn give_exported_surfaces(&self, on: bool) {
+        self.exported_surfaces.store(on, Ordering::SeqCst);
     }
 
-    /// Whether the devices give a queue for copies ([`World::give_copy_queues`]).
-    pub fn gives_copy_queues(&self) -> bool {
-        self.copy_queues.load(Ordering::SeqCst)
+    /// Whether the devices make an exported surface ([`World::give_exported_surfaces`]).
+    pub fn gives_exported_surfaces(&self) -> bool {
+        self.exported_surfaces.load(Ordering::SeqCst)
+    }
+
+    /// Has the exported surfaces the devices make ([`World::give_exported_surfaces`]) answer
+    /// their planes not in place (`SurfaceMemory::in_place`), as a platform that makes a surface
+    /// in its copy form, each plane its copy that it moves the bytes into and back; in place at
+    /// first.
+    pub fn copy_exported_surfaces(&self, on: bool) {
+        self.exported_surfaces_copied.store(on, Ordering::SeqCst);
+    }
+
+    /// Whether the devices' exported surfaces answer their planes not in place
+    /// ([`World::copy_exported_surfaces`]).
+    pub fn copies_exported_surfaces(&self) -> bool {
+        self.exported_surfaces_copied.load(Ordering::SeqCst)
     }
 
     /// Has the devices answer one recovery more ([`GpuDevice::recoveries`]), as a device whose
@@ -1212,6 +1531,50 @@ impl World {
     /// long to free the object's memory or an import of the guest's pages.
     pub fn hold_at_release(&self, id: ObjId, held: HeldCall) {
         self.release_holds.lock().push((id, held));
+    }
+
+    /// Runs the deallocator of each object that dies from now on (a no-copy buffer's, a heap's
+    /// over host memory) only at [`World::run_late_deallocators`], not at its death, as a
+    /// platform does whose import of the bytes outlives the object: the Vulkan platform runs it
+    /// from rt's release of its import, once rt freed it, which may be well after the last
+    /// release of the object.
+    pub fn run_deallocators_late(&self) {
+        let mut late = self.late_deallocators.lock();
+        if late.is_none() {
+            *late = Some(Vec::new());
+        }
+    }
+
+    /// Runs the deallocators held since [`World::run_deallocators_late`], in the order their
+    /// objects died, with no lock held; how many ran. Later deaths still hold theirs.
+    pub fn run_late_deallocators(&self) -> usize {
+        let held = self.late_deallocators.lock().as_mut().map(std::mem::take);
+        let held = held.unwrap_or_default();
+        let ran = held.len();
+        for deallocator in held {
+            run_deallocator(deallocator);
+        }
+        ran
+    }
+
+    /// The handles let go of while a deallocator ran, on its thread, each its class and object,
+    /// in the order they went: what the Vulkan platform's deallocators may not do, as rt runs them
+    /// from its release of an import, which drops no handle of rt's ([`run_deallocator`]).
+    pub fn handles_dropped_in_deallocators(&self) -> Vec<(&'static str, ObjId)> {
+        self.dropped_in_deallocators.lock().clone()
+    }
+
+    /// Runs `deallocator` at an object's death, or holds it where deallocators run late
+    /// ([`World::run_deallocators_late`]).
+    fn deallocate(&self, deallocator: NoCopyDeallocator) {
+        let mut late = self.late_deallocators.lock();
+        match late.as_mut() {
+            Some(held) => held.push(deallocator),
+            None => {
+                drop(late);
+                run_deallocator(deallocator);
+            }
+        }
     }
 
     /// The hold this release of object `id` waits in ([`World::hold_at_release`]): once.
@@ -1449,6 +1812,26 @@ impl World {
         true
     }
 
+    /// Whether the command buffer `id` is marked to join the next one's completion
+    /// ([`CommandBufferModel::joins_next`]); `None` if no such live buffer.
+    pub fn joins_next(&self, id: ObjId) -> Option<bool> {
+        let h = self.find(id)?;
+        match &h.obj().state.lock().model {
+            Model::CommandBuffer(m) => Some(m.joins_next),
+            _ => None,
+        }
+    }
+
+    /// The guest's names for the work of command buffer `id` ([`CommandBufferModel::work_names`]);
+    /// `None` where it holds none, or for no such live buffer.
+    pub fn work_names(&self, id: ObjId) -> Option<Arc<WorkNames>> {
+        let h = self.find(id)?;
+        match &h.obj().state.lock().model {
+            Model::CommandBuffer(m) => m.work_names.clone(),
+            _ => None,
+        }
+    }
+
     /// Completes every committed buffer successfully, in commit order.
     pub fn complete_all(&self, on: CompleteOn) -> usize {
         let ids = self.committed();
@@ -1560,17 +1943,24 @@ pub(crate) fn completion_read(info: CompletedInfo) -> CompletedInfo {
     info
 }
 
-/// [`World::complete`]'s body.
+/// [`World::complete`]'s body. A buffer a command of it failed ([`CommandBufferModel::failed`])
+/// and completed with no error ends with that one, its status an error.
 pub fn complete_obj(
     cb: &Arc<FakeObj>,
     status: CommandBufferStatus,
     error: Option<NsErrorText>,
     on: CompleteOn,
 ) {
-    let (handlers, signals, read_dies, gpu_times_ns) = {
+    let (handlers, signals, read_dies, gpu_times_ns, status, error) = {
         let mut s = cb.state.lock();
         let Model::CommandBuffer(m) = &mut s.model else {
             return;
+        };
+        let (status, error) = match (&m.failed, error) {
+            (Some(failed), None) if status == CommandBufferStatus::COMPLETED => {
+                (CommandBufferStatus::ERROR, Some(failed.clone()))
+            }
+            (_, error) => (status, error),
         };
         m.status = status;
         m.error = error.clone();
@@ -1581,6 +1971,8 @@ pub fn complete_obj(
             std::mem::take(&mut m.signal_on_complete),
             m.read_dies.take(),
             m.gpu_times_ns,
+            status,
+            error,
         )
     };
     for (ev, v) in &signals {

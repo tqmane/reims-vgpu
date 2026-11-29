@@ -27,7 +27,11 @@ tests/
                             build and tools name
 scripts/                    what a person installing reims-ctl runs
   install-ctl.sh            builds and installs reims-ctl and its QEMU (and
-                            reims-util, on Linux)
+                            reims-util, on Linux and Windows); on Windows,
+                            in MSYS2's CLANG64 shell
+  install.ps1               on Windows: installs MSYS2 and Git for Windows
+                            with winget, turns on the Windows Hypervisor
+                            Platform, then runs install-ctl.sh in CLANG64
 scripts/internal/           what developing the project runs
   dev-env.sh                the environment a developer's builds run in,
                             through kache where it is installed (below)
@@ -49,8 +53,9 @@ docs/
   qemu.md                   QEMU on the library: its build, VM boots and
                             what they measured
   lessons.md                traps that tests, reviews and boots found
-  accuracy-ledger.md        what the Vulkan platform's defaults trade
-                            against Metal's answers, and the switches
+  accuracy-ledger.md        where the Vulkan platform's answers can
+                            differ from Metal's, and what it has not
+                            built or rt refuses
   graphics-kext/            the reims-graphics device: its design, the dGPU
                             oracle and the benchmark
   video/                    the device's host video: what it answers, its
@@ -65,11 +70,25 @@ LICENSE                     the license, and LICENSES/ its texts (README.md, Lic
 
 - **`cargo xtask check`** runs the lints, rustfmt, clippy and every unit test. Run it once before a
   branch that changes code merges.
-- **Unit tests** sit beside the code. A test of the Metal or the Vulkan platform runs on the host's
-  GPU, and on a Mac the Vulkan platform's tests compare its answers with Metal's
-  ([testing.md](testing.md)).
+- **Unit tests** sit beside the code. A test of the Vulkan platform runs on an rt device of the
+  host's GPU ([testing.md](testing.md)).
 - **VM boots** are the only check of what a guest's frameworks choose and of QEMU's side of the C
   API ([qemu.md](qemu.md), "Booting a guest to check a change").
+- **The guest's kext sets against old releases**: a rebuild of `guest/prebuilt` or
+  `guest/prebuilt-arm64e` runs `make -C guest kc-check KC=<Boot KC> KC64=<kernelcache>` on a Mac
+  against the oldest release of each set, x86-64 11.7.11 and arm64 14.6.1, and the newest. It
+  fails where a kext imports a name that release's kernel collection does not define, which the
+  newest SDK's headers make easy and a boot of only the newest releases does not see
+  ([lessons.md](lessons.md)). 11.7.11 stands for 12 here: 12.7.6's IOHIDDevice defines every name
+  11.7.11's does and lacks the same ones (measured 2026-11-16). 12.7.6 is not a superset in
+  general: it drops other names 11.7.11 defines, none that the sets import today, so a set that
+  starts importing from another class runs the check on 12.7.6 too. The collections are the
+  guests' own, read from a VM and kept local,
+  never committed: an x86-64 guest's `/System/Library/KernelCollections/BootKernelExtensions.kc`
+  (`scp` from the running guest), and an arm64 guest's kernelcache, from its Preboot volume's
+  `<volume UUID>/boot/<hash>/System/Library/Caches/com.apple.kernelcaches/kernelcache` (on an APFS
+  clone of the VM's `disk.img`, attached with `hdiutil attach -nomount -readonly -imagekey
+  diskimage-class=CRawDiskImage` and the Preboot volume mounted read-only).
 
 A change that means to alter behaviour changes the tests that hold it in the same commit, so the
 diff shows exactly what changed for the guest and the host.
@@ -84,7 +103,7 @@ doc holds its area's ordering contracts and the measured platform facts it relie
 
 | crate | path | role |
 |---|---|---|
-| `reims-vgpu-vulkan` | `crates/reims-vgpu-vulkan` | `core` (`src/core.rs`, `src/core/`), what the platform and the device share, generic over `P: Platform`: the platform traits, the runtime, raises and deaths, the testkit, using nothing else of the crate; and the `Platform` over metal2vulkan's runtime, the library's only one: on Linux, and on macOS over MoltenVK, a build for development and tests; its OS services (on macOS Mach VM, threads and the Objective-C message layer the window's AppKit side sends through), and the library's shaders (`src/gpu/shaders.metal`) |
+| `reims-vgpu-vulkan` | `crates/reims-vgpu-vulkan` | `core` (`src/core.rs`, `src/core/`), what the platform and the device share, generic over `P: Platform`: the platform traits, the runtime, raises and deaths, the testkit, using nothing else of the crate; and the `Platform` over metal2vulkan-runtime, `RtPlatform` (`src/rt_platform.rs`, `src/rt_platform/`), the library's only one: on Linux and Windows, and on macOS on Mesa's KosmicKrisp; the pick of the host's GPU (`src/device_choice.rs`); its OS services (on macOS Mach VM, threads and the Objective-C message layer the window's AppKit side sends through), and the library's shaders (`src/gpu/shaders.metal`) |
 | `reims-vgpu-window` | `crates/reims-vgpu-window` | the device's own window: AppKit's or SDL3's on macOS, SDL3's on Linux, its input and the host's screens; knows nothing of devices or displays. `features.md` lists what the window does, each entry deliberate |
 | `reims-vgpu` | `crates/reims-vgpu` | the public Rust API: the reims-graphics device over the platform, its Metal-call decoder and its window; the process's platform |
 | `reims-vgpu-c` | `crates/reims-vgpu-c` | the C API (`rvg_*`, `include/reims_vgpu.h`), which QEMU links; `cdylib`, `staticlib` and `rlib` |
@@ -118,8 +137,10 @@ cargo xtask metallibs      # on a Mac: the Vulkan platform's metallibs and their
 `cargo xtask check` tests with every feature but `reims-vgpu-c/vulkan`, which puts the C API on the
 Vulkan platform, and lints with every feature too. On a Mac it also clippy-checks the Linux target,
 and, where Rosetta is installed, runs core's tests (the Vulkan crate's unit tests below `core::`)
-as `x86_64-apple-darwin`. Its cargo steps run in the environment it was started in, incremental as
-cargo's dev and test profiles are, so a check run again after a fix rebuilds what the fix changed.
+as `x86_64-apple-darwin`. On the Mac and on Linux it clippy-checks the Windows target,
+`x86_64-pc-windows-gnullvm`, too. Its cargo steps run in the environment it was started in,
+incremental as cargo's dev and test profiles are, so a check run again after a fix rebuilds what
+the fix changed.
 
 #### Building through kache
 
@@ -169,8 +190,7 @@ package's test processes (`OUT_DIR` where the package has a build script), and
 directory in its place (measured with cargo 1.98.1 and nextest 0.9.140). `env!` of any of them
 compiles the worktree's path into the test. `include_bytes!` and `include_str!` compile in a file's
 bytes, which kache keys by content, so a test includes a fixture unless the fixture's bytes name the
-worktree: the Vulkan tests read their import metallibs, whose install names are paths in `OUT_DIR`,
-at run time. These are built again in each worktree:
+worktree, and then reads it at run time. These are built again in each worktree:
 - `xtask` and its tests: the binary finds the repository from where it was built
   (`env!("CARGO_MANIFEST_DIR")`), so a run of another tree's binary acts on the tree that built it;
 - on a Mac, the Vulkan crate's build script, whose import metallibs name its `OUT_DIR`: a
@@ -267,6 +287,23 @@ The library is built on the Vulkan platform, its only one (architecture 11.3); `
 names it for the builds that pass it, and any other platform is refused. `CARGO_TARGET_DIR` moves
 every output, the dist tree included, out of `target`.
 
+#### The link order
+
+On Linux the archive lays out the library's functions that `crates/reims-vgpu-c/link-order.txt`
+lists ahead of the rest of its code, in the list's order: `dist` renames each one's section to
+`.text.sorted.NNNNNN`, which GNU ld's default script sorts by name ahead of `.text`, and prints how
+many of the list's functions it placed (`xtask/src/dist/order.rs`). The list names functions as GNU
+`nm -C` prints them, without crate disambiguators, so a new metal2vulkan pin keeps it; a function
+renamed or removed since is skipped, and a stale list costs only the order's speed, never the
+build. To refresh it, on a Linux host: build the tree's dist and QEMU linked by lld (`make qemu
+QEMU_CONFIGURE=--extra-ldflags=-fuse-ld=lld`); record QEMU's threads with the LBR's taken branches
+while the guest's desktop works (`perf record -e cycles:u -j any,u,save_type -p <QEMU>` over window
+drags and Apps opening and closing); count each call or jump between two of the binary's functions
+into a call graph, one `caller callee count` a line, which lld reads; link QEMU again with
+`-Wl,--call-graph-ordering-file=<graph>`, so lld clusters callers with their callees; then
+`cargo xtask link-order <that qemu-system-x86_64> <graph>` rewrites the list from that binary's
+order.
+
 ### Profiles
 
 Set in `Cargo.toml` (architecture 2.3):
@@ -294,9 +331,9 @@ Set in `Cargo.toml` (architecture 2.3):
 - `macos-sdl` (`reims-vgpu-window`, forwarded by `reims-vgpu` and `reims-vgpu-c`), on by default:
   SDL3's window on macOS, which `REIMS_VGPU_WINDOW_IMPL=sdl` opens in place of AppKit's. Without it
   the macOS library has no SDL.
-- `reims-vgpu-window/sdl-no-link`: SDL left unbuilt, for the Linux target's clippy on a Mac.
-- `reims-vgpu-vulkan/testkit`: `core::testkit` for other crates' tests and the Vulkan crate's
-  integration tests.
+- `reims-vgpu-window/sdl-no-link`: SDL left unbuilt, for the Linux and Windows targets' clippy on
+  another OS.
+- `reims-vgpu-vulkan/testkit`: `core::testkit` for other crates' tests.
 - `reims-vgpu/testkit`: the same, through the public crate, and each handle's core object.
 
 [api.md](api.md) section 2 lists the device's settings and the environment variables the library

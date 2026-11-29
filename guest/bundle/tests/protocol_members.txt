@@ -255,7 +255,7 @@ functionHandleWithName: metal raises an unrecognized selector, as the AMD 5300M'
 gpuResourceID implemented
 imageblockMemoryLengthForDimensions: unsupported imageblock memory queries (not in the host's reflection)
 maxTotalThreadsPerThreadgroup implemented
-newComputePipelineStateWithAdditionalBinaryFunctions:error: unsupported binary functions
+newComputePipelineStateWithAdditionalBinaryFunctions:error: partial binary functions, where the host makes no function pointers
 newComputePipelineStateWithBinaryFunctions:error: unsupported binary functions
 newIntersectionFunctionTableWithDescriptor: unsupported ray tracing
 newVisibleFunctionTableWithDescriptor: partial function pointers, where the host makes none
@@ -283,8 +283,8 @@ newArgumentEncoderWithBufferIndex:reflection: implemented
 options implemented
 patchControlPointCount implemented
 patchType implemented
-stageInputAttributes unsupported a function's stage-in attributes (its reflection is not read)
-vertexAttributes unsupported a function's vertex attributes (its reflection is not read)
+stageInputAttributes implemented
+vertexAttributes implemented
 
 [RgfxFunctionArrayLibrary]
 functionNames implemented
@@ -431,15 +431,15 @@ argumentBuffersSupport implemented
 bufferRobustnessSupport base %base-spi
 commandBufferErrorOptions base %base-spi
 commandQueueLimit base %base-spi
-compileVisibleFunction:withDescriptor:completionHandler: partial function pointers
-compileVisibleFunction:withDescriptor:destinationBinaryArchive:error: unsupported function pointers
-compileVisibleFunction:withDescriptor:error: unsupported function pointers
+compileVisibleFunction:withDescriptor:completionHandler: partial function pointers, where the host makes none
+compileVisibleFunction:withDescriptor:destinationBinaryArchive:error: partial function pointers, where the host makes none
+compileVisibleFunction:withDescriptor:error: partial function pointers, where the host makes none
 compilerPropagatesThreadPriority: base %base-creator
 convertSparsePixelRegions:toTileRegions:withTileSize:alignmentMode:numRegions: base %base-spi
 convertSparseTileRegions:toPixelRegions:withTileSize:numRegions: base %base-spi
 copyIOSurfaceSharedTextureProperties: implemented
 counterSets base %base-spi
-currentAllocatedSize unsupported the device's allocation count (answers 0)
+currentAllocatedSize implemented
 currentCommandQueueCount base %base-spi
 currentPerformanceState base %base-spi
 dedicatedMemorySize base %base-spi
@@ -461,8 +461,8 @@ familyName implemented class 2 (the Macs diverge): the device name without the v
 featureProfile implemented
 featureQueries base %base-spi
 functionHandleWithBinaryFunction: unsupported function pointers
-functionHandleWithFunction: unsupported function pointers
-functionHandleWithFunction:resourceIndex: unsupported function pointers
+functionHandleWithFunction: metal raises an unrecognized selector, as the AMD 5300M's and the Intel 630's devices do, though they answer respondsToSelector: YES (measured: macOS 26.7.1, tools/oracle/oracle_binfn.m)
+functionHandleWithFunction:resourceIndex: metal raises an unrecognized selector, as the AMD 5300M's and the Intel 630's devices do, though they answer respondsToSelector: YES (measured: macOS 26.7.1, tools/oracle/oracle_binfn.m)
 genericAddressSpaceDispatchInfo base %base-spi
 getBVHBuilderLock base %base-spi
 getCompilerConnectionManager: base %base-spi
@@ -665,8 +665,8 @@ newIndirectArgumentEncoderWithArguments: absent %absent-as-metal
 newIndirectArgumentEncoderWithLayout: unsupported argument buffers of a layout object
 newIndirectCommandBufferWithDescriptor:maxCommandCount:options: partial indirect command buffers where the host offers none (INDIRECT_COMMAND_BUFFERS)
 newIndirectCommandBufferWithDescriptor:maxCount:options: implemented
-newIndirectComputeCommandEncoderWithBuffer: unsupported indirect command encoders (none on the wire)
-newIndirectRenderCommandEncoderWithBuffer: unsupported indirect command encoders (none on the wire)
+newIndirectComputeCommandEncoderWithBuffer: unsupported indirect command encoders (the bundle answers nil, as Metal's device does)
+newIndirectRenderCommandEncoderWithBuffer: unsupported indirect command encoders (the bundle answers nil, as Metal's device does)
 newIntersectionFunctionTableWithDescriptor: unsupported ray tracing
 newLateEvalEvent unsupported late-evaluated events (none on the wire)
 newLibraryWithCIFilters:imageFilterFunctionInfo:error: implemented
@@ -687,7 +687,7 @@ newLibraryWithStitchedDescriptor:completionHandler: implemented
 newLibraryWithStitchedDescriptor:error: implemented
 newLibraryWithStitchedDescriptorSPI:error: implemented
 newLibraryWithURL:error: implemented
-newLogStateWithDescriptor:error: unsupported shader log states (none on the wire)
+newLogStateWithDescriptor:error: unsupported shader log states (none on the wire or in the host's runtime)
 newMTL4CommandQueue unsupported the Metal 4 API
 newMTL4CommandQueueWithDescriptor:error: unsupported the Metal 4 API
 newMotionEstimationPipelineWithDescriptor: absent motion estimation pipelines: of the oracles only the AMD device answers it; the M3 and Intel ones do not (measured, respondsToSelector:)
@@ -771,12 +771,12 @@ setPluginData: base %base-spi
 setRawBVHBuilderPtr: base %base-spi
 setRequiresLegacyCompilerProcessesCount: base %base-spi
 setShaderDebugInfoCaching: base %base-spi
-setShouldMaximizeConcurrentCompilation: base %base-spi
+setShouldMaximizeConcurrentCompilation: implemented
 setWritableHeapsEnabled: base %base-spi
 setupMPSFunctionTable: absent %absent-as-metal
 shaderDebugInfoCaching base %base-spi
 sharedMemorySize base %base-spi
-shouldMaximizeConcurrentCompilation base %base-spi
+shouldMaximizeConcurrentCompilation implemented
 singleFPConfig implemented
 sizeOfCounterHeapEntry: unsupported Metal 4 counter heaps
 sparseTexturesSupport base %base-spi
@@ -823,7 +823,7 @@ supportsBufferlessClientStorageTexture base %base-spi
 supportsCMPIndirectCommandBuffers implemented
 supportsColorSpaceConversionMatrixSelection base %base-spi
 supportsCombinedMSAAStoreAndResolveAction implemented
-supportsCommandBufferJump base %spi-unverified
+supportsCommandBufferJump base the IOGPU base answers NO, which stands, though the M3 Max, the AMD 5300M and the Intel 630 answer YES (measured, tools/base_answers_probe.m): it gates GPU-side control flow, MPSGraph's if and while ops and MPSImage's while loops, which encode encodeStartIf: and encodeStartWhile: only on YES, MPSImage looping on the CPU otherwise (read from code, MPSGraph and MPSCore, arm64e macOS 27.0.1); the device's compute encoder refuses GPU-side control flow
 supportsCommandQueueBarriers base %base-spi
 supportsCompressedTextureViewSPI base %base-spi
 supportsComputeCompressedTextureWrite base %base-spi
@@ -1513,13 +1513,13 @@ subdivideCounterList: implemented
 beginVirtualSubstream absent %spi-neither
 dispatchThreadsWithIndirectBuffer:indirectBufferOffset: absent %spi-neither
 enableNullBufferBinds: absent %spi-neither
-encodeEndDoWhile:offset:comparison:referenceValue: unsupported GPU-side loops (none on the wire)
+encodeEndDoWhile:offset:comparison:referenceValue: unsupported GPU-side loops (the host's runtime has no command predication)
 encodeEndIf metal NO, as encodeEndWhile answers with no loop open: no conditional is ever open here (encodeStartIf:offset:comparison:referenceValue: is unsupported)
 encodeEndWhile metal NO: Metal answers NO with no loop open, and no loop is ever open here (encodeStartWhile: is unsupported)
-encodeStartDoWhile unsupported GPU-side loops (none on the wire)
-encodeStartElse unsupported GPU-side conditionals (none on the wire)
-encodeStartIf:offset:comparison:referenceValue: unsupported GPU-side conditionals (none on the wire)
-encodeStartWhile:offset:comparison:referenceValue: unsupported  GPU-side loops (none on the wire)
+encodeStartDoWhile unsupported GPU-side loops (the host's runtime has no command predication)
+encodeStartElse unsupported GPU-side conditionals (the host's runtime has no command predication)
+encodeStartIf:offset:comparison:referenceValue: unsupported GPU-side conditionals (the host's runtime has no command predication)
+encodeStartWhile:offset:comparison:referenceValue: unsupported GPU-side loops (the host's runtime has no command predication)
 endEncodingAndRetrieveProgramAddressTable implemented
 endVirtualSubstream absent %spi-neither
 insertCompressedTextureReinterpretationFlush absent %spi-neither

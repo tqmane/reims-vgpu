@@ -10,10 +10,12 @@
 //! while the window is shown, once SDL's window and the layout exist, through a presenter the sink
 //! makes over the window ([`FrameSink::presenter`](crate::FrameSink::presenter)), which makes the
 //! window's Vulkan surface ([`VulkanTarget`]), as `crate::present` says: made at the first draw,
-//! tried again after [`RETRY`] where no image came in time, made again where one ends. Where one
-//! is parked (`crate::present`, "A parked presenter"), the thread lets go of SDL's window, which
-//! the old swapchain holds for good, and asks the UI thread for a new one
-//! (`crate::sdl::shell::park`), over which the next presenter is made once it opens.
+//! tried again after [`RETRY`] where no image came in time, made again where one ends.
+//!
+//! Over the frame it draws the window's overlay where the window shows one
+//! ([`Surface::set_overlay`]: on Linux the question a close asks, `super::question`), and where
+//! the window can draw no more ([`Presenting::is_ended`]) it tells the UI thread, once an overlay,
+//! that the overlay does not show (`super::sdl::overlay_unshown`).
 //!
 //! Requests that come while it draws fold into one: it draws the latest frame once more. It
 //! copies the sink out of the window's lock before asking it, and holds no lock of the window's
@@ -34,13 +36,12 @@ use reims_vgpu_vulkan::os::OsThreads;
 use sdl3_sys::everything::{SDL_Vulkan_CreateSurface, SDL_Window};
 
 use crate::geometry::Layout;
-use crate::handle::Window;
+use crate::handle::{DrawnCursor, DrawnOverlay, Window};
 use crate::present::{Presenting, RETRY, VulkanTarget};
 
-/// The render thread's stack: 8 MiB, as the process's main thread has, on which the process's
-/// default device is made. The render thread's presenter makes the window's own device where the
-/// compositor composites on another GPU ([`VulkanTarget`]), and the runtime assembles that device
-/// on this thread: at 512 KiB the assembly overflowed the stack, a SIGSEGV in the runtime's
+/// The render thread's stack: 8 MiB, as the process's main thread has. The render thread's
+/// presenter can be the first to ask for the process's device, which the runtime then makes on
+/// this thread: at 512 KiB a device's assembly overflowed the stack, a SIGSEGV in the runtime's
 /// `assemble` (**measured** 2026-11-13, an RTX 3090's process making a device on a Radeon 780M).
 const STACK: usize = 8 << 20;
 
@@ -104,10 +105,14 @@ struct SurfaceState {
     layout: Option<Layout>,
     /// Whether the window is shown.
     visible: bool,
-    /// Something new to show: a frame, a layout, the window showing again.
+    /// Something new to show: a frame, a layout, the window showing again, the overlay.
     dirty: bool,
     /// The window has ended: the render thread ends.
     closed: bool,
+    /// What the window draws over the frame, while it shows one.
+    overlay: Option<DrawnOverlay>,
+    /// The UI thread was told this overlay does not show.
+    unshown_told: bool,
 }
 
 /// A draw the render thread takes: SDL's window and the layout.
@@ -182,14 +187,35 @@ impl Surface {
         });
     }
 
-    /// The presenter over SDL's window was parked (the module doc): nothing is drawn into that
-    /// window again, and nothing at all until the UI thread hands over a new one
-    /// ([`Surface::set_target`]), which is drawn at once.
-    fn park_target(&self) {
+    /// What the window draws over the frame (the module doc), or none: drawn at once.
+    #[cfg_attr(
+        not(target_os = "linux"),
+        expect(dead_code, reason = "only Linux's window draws an overlay")
+    )]
+    pub(crate) fn set_overlay(&self, overlay: Option<DrawnOverlay>) {
         self.update(|s| {
-            s.target = None;
+            s.overlay = overlay;
+            s.unshown_told = false;
             s.dirty = true;
         });
+    }
+
+    /// The overlay to draw over the frame, if any.
+    fn overlay(&self) -> Option<DrawnOverlay> {
+        self.state.lock().overlay.clone()
+    }
+
+    /// Whether to tell the UI thread the overlay does not show: once an overlay, while there is
+    /// one.
+    #[cfg_attr(
+        not(target_os = "linux"),
+        expect(dead_code, reason = "only Linux's window draws an overlay")
+    )]
+    fn tell_unshown(&self) -> bool {
+        let mut state = self.state.lock();
+        let tell = state.overlay.is_some() && !state.unshown_told;
+        state.unshown_told |= tell;
+        tell
     }
 
     /// The guest presented a frame: it is drawn.
@@ -260,18 +286,19 @@ fn run(window: &Window) {
             presenting.make(|| sink.presenter(&work.target));
         }
         let cursor = window.drawn_cursor();
-        if presenting.draw(
-            work.layout.drawable,
-            work.layout.scale,
-            work.layout.pixels,
+        let overlay = surface.overlay();
+        if draw(
+            &mut presenting,
+            &work.layout,
             cursor.as_ref(),
+            overlay.as_ref(),
         ) {
             retry = Some(work);
         }
-        if presenting.take_parked() {
-            surface.park_target();
+        #[cfg(target_os = "linux")]
+        if presenting.is_ended() && surface.tell_unshown() {
             let id = window.id();
-            super::ui::post(move || crate::sdl::shell::park(id));
+            super::ui::post(move || super::sdl::overlay_unshown(id));
         }
     }
     drop(presenting);
@@ -279,15 +306,35 @@ fn run(window: &Window) {
     super::ui::post(move || crate::sdl::shell::released(id));
 }
 
+/// Has `presenting` draw the frame into `layout`'s drawable, over its pixels, at the scale the
+/// guest is told of its screen ([`Layout::screen_scale`]), with `cursor` and `overlay` over it:
+/// whether to draw again after [`RETRY`].
+fn draw(
+    presenting: &mut Presenting,
+    layout: &Layout,
+    cursor: Option<&DrawnCursor>,
+    overlay: Option<&DrawnOverlay>,
+) -> bool {
+    presenting.draw(
+        layout.drawable,
+        layout.screen_scale,
+        layout.pixels,
+        cursor,
+        overlay,
+    )
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::geometry::{self, Insets};
+    use crate::handle::PixelRect;
+    use crate::present::{Drawn, Presenter};
 
-    /// A device is made and let go on a thread of the render thread's own stack, as the render
-    /// thread makes the window's device on the compositor's GPU: the process's first device, so
-    /// the runtime assembles it on that thread (a device it made already it hands out again,
-    /// assembling nothing). A host with no Vulkan device makes none, and the thread still ends.
+    /// The process's device is made and let go on a thread of the render thread's own stack, as
+    /// the render thread's presenter can ask for it first: the process's first device, so the
+    /// runtime makes it on that thread (a device it made already it hands out again, making
+    /// nothing). A host with no Vulkan device makes none, and the thread still ends.
     #[test]
     fn a_device_is_made_on_the_render_threads_stack() {
         let (sent, ended) = std::sync::mpsc::channel();
@@ -297,7 +344,7 @@ mod tests {
             STACK,
             Box::new(()),
             move || {
-                let device = reims_vgpu_vulkan::VulkanPlatform::system_default_device();
+                let device = reims_vgpu_vulkan::RtPlatform::new().system_default_device();
                 let made = device.is_some();
                 drop(device);
                 let _ = sent.send(made);
@@ -377,27 +424,76 @@ mod tests {
         assert!(surface.next(None).is_none());
     }
 
-    /// A window whose presenter was parked is drawn no more, nor is anything else, until the UI
-    /// thread hands over the new window, which is drawn at once
+    /// A presenter keeping the scale each draw is told.
+    struct Told(Arc<Mutex<Vec<f64>>>);
+
+    impl Presenter for Told {
+        fn draw(
+            &mut self,
+            _drawable: (u64, u64),
+            scale: f64,
+            _region: PixelRect,
+            _cursor: Option<&DrawnCursor>,
+            _overlay: Option<&DrawnOverlay>,
+        ) -> Drawn {
+            self.0.lock().push(scale);
+            Drawn::Presented
+        }
+    }
+
+    /// The guest is told the scale of its window's screen, from SDL's display scale of the
+    /// window (`os::screen_scale`, faked here) through the layout to the draw: a window whose
+    /// sizes are pixels (Windows, X11) on a screen at 150% tells 1.5, not its density of 1 (a
+    /// user's report), and one whose sizes are points (Wayland) still tells its density
     #[test]
-    fn a_parked_window_is_drawn_only_in_its_new_window() {
+    fn the_guest_is_told_its_screen_s_scale() {
+        let wayland = 3841.0 / 1829.0;
+        for (density, display_scale, told) in [(1.0, 1.5_f32, 1.5), (wayland, 2.1, wayland)] {
+            let layout = crate::sdl::shell::window_layout(
+                (1829.0, 1000.0),
+                density,
+                Insets::default(),
+                Some((2560, 1600)),
+                |d| crate::sdl::units::pixels_per_point(d, display_scale),
+            );
+            let surface = Surface::new();
+            surface.set_target(a_target());
+            surface.set_visible(true);
+            surface.set_layout(layout);
+            let work = surface.next(None).unwrap();
+            let scales = Arc::new(Mutex::new(Vec::new()));
+            let mut presenting = Presenting::default();
+            presenting.make(|| Some(Box::new(Told(Arc::clone(&scales)))));
+            draw(&mut presenting, &work.layout, None, None);
+            assert_eq!(*scales.lock(), [told], "{density} pixels a unit");
+        }
+    }
+
+    /// An overlay set or taken away asks for a draw; the UI thread is told once an overlay that
+    /// it does not show, and not where there is none
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn an_overlay_is_drawn_and_told_unshown_once() {
         let surface = Surface::new();
         surface.set_target(a_target());
         surface.set_layout(a_layout());
         surface.set_visible(true);
         assert!(surface.state.lock().take().is_some());
-        surface.park_target();
-        assert!(surface.state.lock().take().is_none(), "the parked window");
-        surface.request_draw();
-        assert!(surface.state.lock().take().is_none(), "nor a new frame");
-        let new = Target(std::ptr::dangling_mut());
-        surface.set_target(new);
-        let work = surface
-            .state
-            .lock()
-            .take()
-            .expect("the new window is drawn");
-        assert_eq!(work.target.0, new.0);
+        assert!(!surface.tell_unshown(), "no overlay");
+        let overlay = DrawnOverlay {
+            image: Arc::new(crate::handle::Glyph::default()),
+            at: (1, 2),
+        };
+        surface.set_overlay(Some(overlay));
+        assert!(surface.state.lock().take().is_some(), "drawn");
+        assert_eq!(surface.overlay().map(|o| o.at), Some((1, 2)));
+        assert!(surface.tell_unshown());
+        assert!(!surface.tell_unshown(), "told once");
+        surface.set_overlay(surface.overlay());
+        assert!(surface.tell_unshown(), "a new overlay is told again");
+        surface.set_overlay(None);
+        assert!(surface.state.lock().take().is_some(), "drawn without it");
+        assert!(surface.overlay().is_none() && !surface.tell_unshown());
     }
 
     /// A draw that had no image in time is not made again while the window is hidden: it is

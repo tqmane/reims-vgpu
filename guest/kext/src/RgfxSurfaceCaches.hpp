@@ -56,9 +56,13 @@
 //     attaches its pages first, so the release copies the cache into them
 //     (rgfxCacheReleaseNext), naming them again as a lock does; else nothing reads them.
 // A wait for the host's answers (a download's, another lock's download, attach or deferral, the
-// block's release) lasts as long as a new block's for the release (rgfxCacheLockWaitMs); one
-// that does not end then goes on, as a lock waiting for a write does after kWaitMs. A naming the
-// host refused is made again only within kWaitMs.
+// block's release) has no deadline, as a new block's for the release (rgfxCacheNewBlockStep): the
+// host answers each once its copy lands, after the buffers that used the cache, behind its other
+// work, a pipeline's compile among it, and a lock that went on before it would read, or write,
+// pages without the GPU's writes. The device's stop ends it, and so does the locking thread's
+// abort. A naming the host refused is made again for a while from the first refusal
+// (kRgfxAttachRetryWaitMs): each naming's answer is waited for in full, and the bound is on the
+// refusals.
 //
 // A surface is named by its key, the device cache the kext made on it, as in RgfxSurfaceLocks.
 // The caller holds one lock around every call. Header-only and free of the kernel's headers, so
@@ -71,6 +75,7 @@
 #include <stdint.h>
 
 #include "RgfxSurfaceBlocks.hpp"
+#include "RgfxSurfaceRefill.hpp"
 
 // Where a cached surface's block stands with its pages (RgfxSurfaceBlocks.hpp's deferred
 // blocks).
@@ -138,6 +143,10 @@ struct RgfxCachedSurface {
 	// kRgfxSurfaceClientsOffset), and the surface, whose reference the block's entry holds, or
 	// this table's `surface` after the let-go, while this entry lives: opaque here.
 	volatile uint32_t *clientsAt;
+	// Where the kext writes the generation's refill record for the processes (the header's
+	// kRgfxSurfaceRefillOffset, RgfxSurfaceRefill.hpp), as it caches the block and at each
+	// read-write lock.
+	volatile uint64_t *refillAt;
 	const void *object;
 	// Its pages (RgfxCacheDeferral): `wire` holds the surface's memory retained but not prepared
 	// while the block is deferred (rgfxCacheWired), and an attach prepares it. The block's
@@ -194,6 +203,26 @@ inline RgfxCachedSurface *rgfxCacheOfSurface(RgfxCacheTable &t, uint32_t surface
 			return &t.entries[i];
 	}
 	return nullptr;
+}
+
+// The table moves into `entries`, `capacity` of them, the caller's memory, its entries copied in
+// order, where that is more than it holds: the array it held before is answered, for the caller
+// to free. Else `entries` is, the table unchanged. No caller holds an entry across the lock's
+// drops (a remove moves the last entry into its place, rgfxCacheRemove), so none is left over
+// the old array.
+inline RgfxCachedSurface *rgfxCacheGrow(RgfxCacheTable &t, RgfxCachedSurface *entries,
+                                        uint32_t capacity)
+{
+	if (!entries || capacity <= t.capacity)
+		return entries;
+	for (uint32_t i = 0; i < t.count; i++)
+		entries[i] = t.entries[i];
+	for (uint32_t i = t.count; i < capacity; i++)
+		entries[i] = RgfxCachedSurface{};
+	RgfxCachedSurface *old = t.entries;
+	t.entries = entries;
+	t.capacity = capacity;
+	return old;
 }
 
 // Adds the surface `key` (IOSurfaceID `surfaceId`), whose block at `offset` is cached, at CPU
@@ -469,6 +498,37 @@ inline RgfxCacheStep rgfxCacheNext(RgfxCacheTable &t, uint64_t key, uint64_t *of
 	return kRgfxCacheDownload;
 }
 
+// The CPU locks that slept for a block's release's answer, a process taking the surface again
+// after its block was let go, and the longest of those waits, in mach_absolute_time's units: the
+// releases line's "lock waits on a release". The answer comes once the host's copy into the pages
+// is made, behind the buffers of the context that used the cache.
+struct RgfxReleaseLockWaits {
+	uint64_t count;
+	uint64_t most;
+};
+
+// A lock of surface `key` about to sleep at `now` (rgfxCacheNext's kRgfxCacheWait): where its
+// block's release is unanswered, its wait for the release starts at `now`, kept in `*since`,
+// unless it started already. `*since` is 0 until then.
+inline void rgfxReleaseWaitSleeps(RgfxCacheTable &t, uint64_t key, uint64_t now, uint64_t *since)
+{
+	const RgfxCachedSurface *c = rgfxCacheFind(t, key);
+	if (c != nullptr && c->releasing && *since == 0)
+		*since = now != 0 ? now : 1;
+}
+
+// The lock went on at `now`, `since` where it slept for a release (rgfxReleaseWaitSleeps): one wait
+// more, however it ended. Nothing where it slept for none.
+inline void rgfxReleaseWaitEnds(RgfxReleaseLockWaits &w, uint64_t since, uint64_t now)
+{
+	if (since == 0)
+		return;
+	w.count++;
+	const uint64_t waited = now > since ? now - since : 0;
+	if (waited > w.most)
+		w.most = waited;
+}
+
 // The download asked at `mark` was answered, OK where `ok`: the pages hold the writes named up to
 // it. Writes named since are still to copy. A download not answered OK copies nothing.
 inline void rgfxCacheDownloaded(RgfxCacheTable &t, uint64_t key, uint64_t mark, bool ok)
@@ -485,11 +545,14 @@ inline void rgfxCacheDownloaded(RgfxCacheTable &t, uint64_t key, uint64_t mark, 
 // not answered OK (kRgfxPagesNotNamed: the surface's memory not wired, its runs not taken or not
 // written, or the host refusing them), `tries` namings made so far: from kRgfxAttachRetryFirstMs,
 // doubling to kRgfxAttachRetryMostMs. A naming that fails for a moment (the guest short of wired
-// memory, the host's views full) is made again within the lock's wait, and one that keeps failing
-// costs a dozen namings in its 2 s. The lock goes on over pages that do not hold the cache's bytes
-// only at its deadline, as each wait of a lock does.
+// memory, the host's views full) is made again within kRgfxAttachRetryWaitMs of the first
+// refusal, and one that keeps failing costs a dozen namings in its 2 s. Each naming's answer is
+// waited for in full (a SURFACE_PAGES waits with no deadline): the host answered these, and the
+// bound is on its refusals. The lock goes on over pages that do not hold the cache's bytes only
+// once that bound is past.
 constexpr uint32_t kRgfxAttachRetryFirstMs = 10;
 constexpr uint32_t kRgfxAttachRetryMostMs = 320;
+constexpr uint32_t kRgfxAttachRetryWaitMs = 2000;
 
 inline uint32_t rgfxAttachRetryMs(uint32_t tries)
 {
@@ -753,14 +816,44 @@ inline RgfxCacheReleaseStep rgfxCacheReleaseNext(RgfxCacheTable &t, uint64_t off
 	return step;
 }
 
-// A read-write CPU lock of surface `key` goes on: its CPU generation moves. The new generation,
-// or 0 where the surface is not cached.
-inline uint64_t rgfxCacheReadWriteLock(RgfxCacheTable &t, uint64_t key)
+// Writes `c`'s refill record for its generation where it has a header (RgfxSurfaceRefill.hpp):
+// `state` at the surface's unlock seed `unlockSeed` where `seeds` (IOSurface exports it), else
+// settled.
+inline void rgfxCacheNoteRefill(const RgfxCachedSurface &c, bool seeds, RgfxRefillState state,
+                                uint32_t unlockSeed)
+{
+	if (c.refillAt == nullptr)
+		return;
+	const uint64_t word = seeds ? rgfxRefillWord(c.cpuGen, state, unlockSeed)
+	                            : rgfxRefillWord(c.cpuGen, kRgfxRefillSettled, 0);
+	__atomic_store_n(c.refillAt, word, __ATOMIC_RELEASE);
+}
+
+// The refill record of a block just cached, at generation 0: owed where a CPU holds the surface
+// locked for writing as it is cached (its lock seed `lockSeed` past its unlock seed), that
+// lock's op 2 come before the block was, so the first fill may be mid-write; else unsure, as a
+// lock may be being taken.
+inline void rgfxCacheNoteFirstRefill(const RgfxCachedSurface &c, bool seeds, uint32_t lockSeed,
+                                     uint32_t unlockSeed)
+{
+	rgfxCacheNoteRefill(c, seeds, lockSeed != unlockSeed ? kRgfxRefillOwed : kRgfxRefillUnsure,
+	                    unlockSeed);
+}
+
+// A read-write CPU lock of surface `key` goes on: its CPU generation moves, and its refill record
+// is the new generation's (rgfxCacheNoteRefill), written before the caller writes the generation,
+// so a holder that reads the generation reads its record. `unlockSeed` is the surface's unlock
+// seed as the lock is taken, before IOSurface moves its lock seed. The new generation, or 0
+// where the surface is not cached.
+inline uint64_t rgfxCacheReadWriteLock(RgfxCacheTable &t, uint64_t key, bool seeds = false,
+                                       uint32_t unlockSeed = 0)
 {
 	RgfxCachedSurface *c = rgfxCacheFind(t, key);
 	if (c == nullptr)
 		return 0;
-	return ++c->cpuGen;
+	++c->cpuGen;
+	rgfxCacheNoteRefill(*c, seeds, kRgfxRefillOwed, unlockSeed);
+	return c->cpuGen;
 }
 
 // The BLOCK_RELEASE of the cached block at `offset` is to be posted: locks of its surface wait
@@ -791,60 +884,29 @@ inline bool rgfxCacheWritingBack(RgfxCacheTable &t, const void *object)
 	return false;
 }
 
-// How long a new block of a surface whose pages are still to take a write-back
-// (rgfxCacheWritingBack) waits for it: as long as the kext waits for a BLOCK_RELEASE's answer
-// before it counts the release late (RgfxAcceleratorContexts.cpp's kReleaseAnswerMs). The host
-// answers once the buffers that used the cache have finished and its copy is done, which takes
-// seconds where those buffers wait behind other work on the host's GPU.
-constexpr uint64_t kRgfxWriteBackWaitMs = 10000;
-
-// What an ask that would make a new block in place of a surface does, `waitedMs` into its wait,
-// where the surface's pages are still to take a write-back (`writingBack`). Nothing of the new
-// block may come before that copy over the same pages: a cache filled from them before it reads
-// older bytes, and the GPU's writes to them in place, or a new cache's download, are overwritten
-// by it. So every such ask waits for it, cached, uncached or deferred.
+// What an ask that would make a new block in place of a surface does where the surface's pages
+// are still to take a write-back (`writingBack`). Nothing of the new block may come before that
+// copy over the same pages: a cache filled from them before it reads older bytes, and the GPU's
+// writes to them in place, or a new cache's download, are overwritten by it. So every such ask
+// waits for it, cached, uncached or deferred, with no deadline: the host answers the release once
+// the buffers that used the cache have finished and its copy is done, behind the host's other
+// work, a pipeline's compile among it, however long that takes. A wait that ended without the
+// answer (`gaveUp`: the device stopped, or the asking thread's process is ending) makes the
+// block all the same, logged.
 enum RgfxNewBlockStep : uint32_t {
 	// No write-back is pending: the block is made.
 	kRgfxNewBlockMake = 0,
 	// The ask waits for the release's answer.
 	kRgfxNewBlockWait,
-	// The release is late (kRgfxWriteBackWaitMs): the block is made all the same, logged, as a
-	// CPU lock goes on past its wait.
+	// The wait ended unanswered: the block is made all the same, logged.
 	kRgfxNewBlockLate,
 };
 
-inline RgfxNewBlockStep rgfxCacheNewBlockStep(bool writingBack, uint64_t waitedMs)
+inline RgfxNewBlockStep rgfxCacheNewBlockStep(bool writingBack, bool gaveUp)
 {
 	if (!writingBack)
 		return kRgfxNewBlockMake;
-	return waitedMs < kRgfxWriteBackWaitMs ? kRgfxNewBlockWait : kRgfxNewBlockLate;
-}
-
-// How long, from its start, a CPU lock of a cached surface waits for the host's answers that put
-// what the GPU wrote into the pages, where it waits `lockMs` for the GPU's writes: its own
-// download's (SURFACE_DOWNLOAD), and at a kRgfxCacheWait another lock's download, attach or
-// deferral, or its block's release: as long as a new block of the surface waits for the
-// release's write-back (kRgfxWriteBackWaitMs), so the lock reads, or writes, the pages only once
-// they hold what the GPU wrote. The host answers each once its copy lands, after the buffers that
-// used the cache, which takes seconds where those buffers wait behind other work on the host's
-// GPU (the car 13 gate's two downloads went unanswered past the 2 s a lock waited for them, and
-// the locks read pages without the GPU's writes). A lock still waiting then goes on, as Metal's
-// lock goes on once a GPU that never finishes is timed out. Never shorter than `lockMs`.
-constexpr uint64_t kRgfxCacheAnswerWaitMs = kRgfxWriteBackWaitMs;
-
-inline uint64_t rgfxCacheLockWaitMs(RgfxCacheTable &t, uint64_t key, uint64_t lockMs)
-{
-	const RgfxCachedSurface *c = rgfxCacheFind(t, key);
-	return c != nullptr && lockMs < kRgfxCacheAnswerWaitMs ? kRgfxCacheAnswerWaitMs : lockMs;
-}
-
-// How long a lock `waitedMs` into its wait, where it waits `lockMs` for the GPU's writes, waits
-// for its own download's answer (rgfxCacheLockWaitMs): what is left of its wait for the host's
-// answers; 0 where nothing is, and the lock goes on without asking.
-inline uint64_t rgfxCacheDownloadWaitMs(uint64_t waitedMs, uint64_t lockMs)
-{
-	const uint64_t all = lockMs < kRgfxCacheAnswerWaitMs ? kRgfxCacheAnswerWaitMs : lockMs;
-	return waitedMs < all ? all - waitedMs : 0;
+	return gaveUp ? kRgfxNewBlockLate : kRgfxNewBlockWait;
 }
 
 // The let-go of the block at `offset`, which named surface `key`'s device cache: as

@@ -30,14 +30,13 @@
 //! state, so a refresh that found no window does not keep the next change from posting one.
 //!
 //! **Who moves the guest's cursor.** The window's pointer events move it, through the host, and
-//! over the image the host's cursor takes the guest's glyph, at the host's pointer. At each of
-//! the guest's cursor doorbells the window reads the guest's cursor position through its sink
-//! ([`Window::cursor_moved`]); a doorbell that leaves it where it was (one rung for a show or a
-//! hide, say) moves nothing, and so does the first position read. Where the guest moves its
+//! over the image the host's cursor takes the guest's glyph, at the host's pointer. The display
+//! tells the window each place the guest puts its cursor ([`Window::cursor_at`]); a place where
+//! it was (a show or a hide, say) moves nothing, and so does the first. Where the guest moves its
 //! cursor with no pointer event of the window's in the [`POINTER_LEADS_FOR`] before, something
 //! else moves it: a mouse the host passed through to the guest, which the host's pointer never
 //! sees, or the guest placing its own. The window then draws the guest's cursor into its image
-//! itself, at the position it read ([`DrawnCursor`], which the render thread hands the sink with
+//! itself, at the place it was told ([`DrawnCursor`], which the render thread hands the sink with
 //! each draw), each move drawing again, and the host's cursor is invisible over the image. The
 //! window's next pointer event gives the cursor back to the host's pointer. A move the guest
 //! reports soon after a pointer event of the window's is the guest following it, however late its
@@ -136,6 +135,14 @@ impl CursorLead {
         std::mem::replace(&mut self.guest_leads, false)
     }
 
+    /// A pointer that is not the window's own moved the guest's cursor (another window's captured
+    /// pointer gone past its image's edge, `crate::beyond`): the host's pointer is not over the
+    /// image, so the guest leads, and the window draws the cursor. Whether that changed who does.
+    pub(crate) fn pointer_beyond(&mut self) -> bool {
+        self.pointer_sent = None;
+        !std::mem::replace(&mut self.guest_leads, true)
+    }
+
     /// The guest's cursor position last read.
     pub(crate) fn at(&self) -> Option<(u16, u16)> {
         self.at
@@ -185,6 +192,17 @@ pub struct DrawnCursor {
     pub mode: (u16, u16),
     /// The guest's cursor position, as the window last read it.
     pub at: (u16, u16),
+}
+
+/// An image the window draws over its frame, a pixel of it to a pixel of the drawable, clipped to
+/// the drawable, wherever the frame comes from: on Linux the question a close asks
+/// (`native::sdl_thread::question`).
+#[derive(Clone, Debug)]
+pub struct DrawnOverlay {
+    /// Its pixels, opaque or blended over the frame by their alpha; the hot spot is not used.
+    pub image: Arc<Glyph>,
+    /// Its top left, in the drawable's pixels.
+    pub at: (u64, u64),
 }
 
 /// What a window posts to its UI thread: `native`'s posts, or a test's.
@@ -372,6 +390,13 @@ impl Window {
     pub fn cursor_show(&self, show: bool) {
         let drawn = {
             let mut guest = self.guest.lock();
+            if guest.cursor_visible != show {
+                log::debug!(
+                    target: "reims_vgpu_window",
+                    "the guest {} its cursor",
+                    if show { "shows" } else { "hides" }
+                );
+            }
             guest.cursor_visible = show;
             guest.lead.guest_leads()
         };
@@ -381,21 +406,11 @@ impl Window {
         }
     }
 
-    /// The guest rang the doorbell that reports its cursor's moves: the window reads its cursor
-    /// position through the sink ([`FrameSink::guest_cursor_position`]), on this thread, and
-    /// takes it as `Window::cursor_at` does. Nothing before the sink is attached, after the
-    /// display has ended, without a guest display, or while it is paused.
-    pub fn cursor_moved(&self) {
-        let sink = self.sink.lock().clone();
-        if let Some(at) = sink.and_then(|sink| sink.guest_cursor_position()) {
-            self.cursor_at(at);
-        }
-    }
-
-    /// The guest's cursor is at `at`: where it moved, with no pointer event of the window's in
-    /// the [`POINTER_LEADS_FOR`] before, the window draws the guest's cursor there, and hides the
+    /// The guest put its cursor's hot spot at `at`, in its mode's pixels (a display's move of the
+    /// guest's cursor): where it moved, with no pointer event of the window's in the
+    /// [`POINTER_LEADS_FOR`] before, the window draws the guest's cursor there, and hides the
     /// host's over the image (the module doc). Each move then draws again.
-    pub(crate) fn cursor_at(&self, at: (u16, u16)) {
+    pub fn cursor_at(&self, at: (u16, u16)) {
         let (changed, drawn) = {
             let mut guest = self.guest.lock();
             let Some(changed) = guest.lead.guest_at(native::now(), at) else {
@@ -413,6 +428,28 @@ impl Window {
         if drawn {
             self.surface.request_draw();
         }
+    }
+
+    /// A captured pointer gone past an image's edge onto the guest's desktop is over this
+    /// window's display at (`x`, `y`) of a `width` by `height` mode, with the `BUTTON_*`
+    /// `buttons` held (`crate::beyond`, [`crate::PointerBeyond`]): the host's pointer callback
+    /// gets it, while the window lives, as from the window's own pointer. The host's pointer is
+    /// not over the image (it is held, hidden, over the window it left, or over this one's edge),
+    /// so the window draws the guest's cursor where the guest puts it (the module doc) until its
+    /// own pointer moves it again. On the UI thread, as a callback.
+    pub fn pointer_from_beyond(&self, x: u16, y: u16, width: u16, height: u16, buttons: u32) {
+        let Some(pointer) = self.callbacks().and_then(|callbacks| callbacks.pointer) else {
+            return;
+        };
+        if self.guest.lock().lead.pointer_beyond() {
+            log::debug!(
+                target: "reims_vgpu_window",
+                "a pointer from beyond moves the guest's cursor: the window draws it"
+            );
+            self.post_cursor_refresh();
+            self.surface.request_draw();
+        }
+        pointer(x, y, width, height, buttons);
     }
 
     /// Posts a cursor refresh to the UI thread, unless one is posted and has not run yet: it
@@ -508,8 +545,9 @@ impl Window {
     }
 
     /// The cursor the render thread has the sink draw into the image: the guest's, where the
-    /// guest moves it on its own and shows it, once it has a glyph and a mode; else none.
-    pub(crate) fn drawn_cursor(&self) -> Option<DrawnCursor> {
+    /// guest moves it on its own and shows it, once it has a glyph and a mode; else none. Public
+    /// for the display's tests, which check what the window draws from the guest's cursor.
+    pub fn drawn_cursor(&self) -> Option<DrawnCursor> {
         let guest = self.guest.lock();
         if !(guest.lead.guest_leads() && guest.cursor_visible) {
             return None;
@@ -519,6 +557,13 @@ impl Window {
             mode: guest.mode?,
             at: guest.lead.at()?,
         })
+    }
+
+    /// The guest's cursor's hot spot, in its mode's pixels, where the guest shows it on the
+    /// window's display.
+    pub(crate) fn shown_cursor_at(&self) -> Option<(u16, u16)> {
+        let guest = self.guest.lock();
+        guest.cursor_visible.then(|| guest.lead.at()).flatten()
     }
 
     /// What the guest last reported.
@@ -753,7 +798,7 @@ mod tests {
         assert_eq!(
             lead.guest_at(idle, (8, 5)),
             None,
-            "a doorbell that moves nothing"
+            "a place that moves nothing"
         );
         assert!(!lead.guest_leads());
         assert_eq!(
@@ -764,41 +809,6 @@ mod tests {
         assert!(lead.guest_leads());
     }
 
-    /// A sink that answers only the guest's cursor position, as the test sets it.
-    struct PositionSink(Mutex<Option<(u16, u16)>>);
-
-    impl FrameSink for PositionSink {
-        fn presenter(
-            &self,
-            _target: &dyn crate::VulkanTarget,
-        ) -> Option<Box<dyn crate::Presenter>> {
-            None
-        }
-
-        fn guest_cursor_position(&self) -> Option<(u16, u16)> {
-            *self.0.lock()
-        }
-    }
-
-    /// At each doorbell the window reads the guest's cursor position through its sink: none
-    /// reads nothing, the first position is no move, and a new one is
-    #[test]
-    fn a_doorbell_reads_the_guest_s_cursor_through_the_sink() {
-        let window = Window::new(WindowConfig::default(), 0, title(0));
-        let sink = Arc::new(PositionSink(Mutex::new(None)));
-        *window.sink.lock() = Some(Arc::clone(&sink) as Arc<dyn FrameSink>);
-        window.cursor_moved();
-        assert_eq!(window.guest().lead.at(), None);
-        *sink.0.lock() = Some((3, 4));
-        window.cursor_moved();
-        assert_eq!(window.guest().lead.at(), Some((3, 4)));
-        assert!(!window.guest().lead.guest_leads());
-        *sink.0.lock() = Some((5, 4));
-        window.cursor_moved();
-        assert!(window.guest().lead.guest_leads());
-        window.close();
-    }
-
     /// While the guest moves its cursor on its own, the window draws it, with its glyph, in the
     /// guest's mode, and the host's cursor is invisible over the image; a hidden guest cursor is
     /// drawn by neither; the window's pointer event gives it back to the host's cursor
@@ -807,8 +817,6 @@ mod tests {
         let window = Window::new(WindowConfig::default(), 0, title(0));
         let g = glyph(4);
         window.cursor_show(true);
-        window.cursor_moved();
-        assert_eq!(window.guest().lead.at(), None, "no sink, no position");
         window.cursor_at((10, 20));
         window.cursor_at((11, 20));
         assert!(window.drawn_cursor().is_none(), "no glyph or mode yet");
@@ -831,5 +839,40 @@ mod tests {
             "the guest following the pointer"
         );
         window.close();
+    }
+
+    /// A captured pointer gone past another window's image's edge goes to this window's host
+    /// callback while the window lives, and the window draws the guest's cursor there, as the
+    /// host's pointer is not over its image; its own pointer event gives the cursor back to the
+    /// host's
+    #[test]
+    fn a_pointer_from_beyond_reaches_the_host_and_the_window_draws_the_cursor() {
+        let sent = Arc::new(Mutex::new(Vec::new()));
+        let into = Arc::clone(&sent);
+        let mut config = WindowConfig::default();
+        config.callbacks.pointer = Some(Arc::new(move |x, y, w, h, buttons| {
+            into.lock().push((x, y, w, h, buttons));
+        }));
+        let window = Window::new(config, 1, title(1));
+        let g = glyph(4);
+        window.cursor_glyph(g.width, g.height, g.hot_spot, &g.rgba);
+        window.guest_mode(1920, 1080);
+        window.cursor_show(true);
+        window.cursor_at((10, 20));
+        window.pointer_sent();
+        assert!(window.drawn_cursor().is_none(), "the host's pointer leads");
+        window.pointer_from_beyond(0, 500, 1920, 1080, crate::BUTTON_LEFT);
+        assert_eq!(*sent.lock(), [(0, 500, 1920, 1080, crate::BUTTON_LEFT)]);
+        assert_eq!(window.drawn_cursor().unwrap().at, (10, 20));
+        window.cursor_at((1, 500));
+        assert_eq!(window.drawn_cursor().unwrap().at, (1, 500));
+        window.pointer_sent();
+        assert!(
+            window.drawn_cursor().is_none(),
+            "its own pointer leads again"
+        );
+        window.close();
+        window.pointer_from_beyond(2, 500, 1920, 1080, 0);
+        assert_eq!(sent.lock().len(), 1, "nothing after the end");
     }
 }

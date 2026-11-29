@@ -7,22 +7,32 @@
 //!   `lib/libreims_vgpu.dll` on Windows. How each OS builds and names them is its own module's:
 //!   `macos`, `linux`, `windows`.
 //! - `include/reims_vgpu.h`, the committed header.
+//! - `bin/reims-vgpu-compile` (`.exe` on Windows), the program the library starts beside its
+//!   host's executable to compile a kernel past rt's stage bound ([`HELPER`]). A host's install
+//!   puts it beside the host's executable.
 //! - `lib/pkgconfig/reims-vgpu.pc`. Its `Libs.private` names every library a static link of the
 //!   archive needs.
 //! - `share/doc/reims-vgpu/`: the license, `LICENSE` and the texts in `LICENSES/` it points at,
 //!   copied from the repository under the same names ([`install_license`]).
 //!
+//! On Linux the archive lays out the functions [`order::ORDER_FILE`] lists first, in its order
+//! ([`order`]).
+//!
 //! QEMU (`make qemu`) links the archive; the C API's tests link the shared library. A file whose
 //! bytes are those the tree already holds is left as it was, mtime included
 //! ([`replace_if_changed`]), so a dist of an unchanged build has QEMU's build do nothing.
 //!
+//! Its Cargo steps run with [`BUILD_COMMIT`] naming the commit the tree is at ([`build_commit`]),
+//! which the recorder writes into each recording's stats file, so a dist at another commit
+//! compiles the Vulkan crate again.
+//!
 //! The library is built on the Vulkan platform (architecture 2.2), its only one: natively on
-//! Linux, and over MoltenVK on macOS, a build for development and tests. `--platform vulkan`
-//! names it, for the builds that pass it; any other platform is refused.
+//! Linux and Windows, and on macOS over Mesa's KosmicKrisp where the distribution ships it.
+//! `--platform vulkan` names it, for the builds that pass it; any other platform is refused.
 
 use std::path::{Path, PathBuf};
 
-use crate::tools::{Profile, System, target_dir};
+use crate::tools::{Profile, System, Tools, target_dir};
 use crate::util::{Res, repo_root};
 
 #[cfg(any(target_os = "linux", windows))]
@@ -31,6 +41,7 @@ mod archive;
 mod linux;
 #[cfg(target_os = "macos")]
 mod macos;
+pub mod order;
 #[cfg(windows)]
 mod windows;
 #[cfg(target_os = "linux")]
@@ -46,6 +57,9 @@ pub const LIB: &str = "reims_vgpu";
 pub const PACKAGE: &str = "reims-vgpu";
 /// The header, under the name it is committed and installed with.
 pub const HEADER: &str = "reims_vgpu.h";
+/// The stage helper's program (`reims_vgpu_vulkan::rt_platform::stage`), `reims-vgpu-vulkan`'s,
+/// in the tree's `bin` with the OS's executable suffix ([`helper_file`]).
+pub const HELPER: &str = "reims-vgpu-compile";
 /// The file that states the license, in the repository and in the tree's [`doc_dir`].
 pub const LICENSE: &str = "LICENSE";
 /// The directory of the license's texts, `<SPDX identifier>.txt` each, in the repository and in
@@ -55,12 +69,50 @@ pub const LICENSES: &str = "LICENSES";
 /// The tree's directory under the target dir when `--out` names none.
 pub const DEFAULT_OUT: &str = "dist-vulkan";
 
+/// The variable `dist` sets for its Cargo steps: the commit the library is built from
+/// ([`build_commit`]), which `crates/reims-vgpu-vulkan/src/recorder.rs` compiles in as
+/// `recorder::COMMIT`. Cargo and kache key the crate on it.
+pub const BUILD_COMMIT: &str = "RVG_BUILD_COMMIT";
+
+/// The commit the tree is at, `git rev-parse HEAD`, with `-dirty` where a tracked file differs
+/// from it or where git cannot say. Left aside: submodules, `crates/reims-ctl` (a workspace of
+/// its own, linking nothing of the library), and `Cargo.lock`, which is committed without
+/// metal2vulkan's git `source` lines and which every build writes them back into. `None` where
+/// there is no commit to name (no git, or no checkout).
+pub fn build_commit(tools: &mut dyn Tools) -> Option<String> {
+    let head = tools.output("git", &strs(&["rev-parse", "HEAD"])).ok()?;
+    if head.is_empty() {
+        return None;
+    }
+    let changed = tools.output(
+        "git",
+        &strs(&[
+            "status",
+            "--porcelain",
+            "--untracked-files=no",
+            "--ignore-submodules",
+            "--",
+            ".",
+            ":(exclude)crates/reims-ctl",
+            ":(exclude)Cargo.lock",
+        ]),
+    );
+    Some(match changed {
+        Ok(changed) if changed.is_empty() => head,
+        _ => format!("{head}-dirty"),
+    })
+}
+
 /// `cargo xtask dist`'s arguments.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Options {
     pub profile: Profile,
     /// The directory the tree is written into.
     pub out: PathBuf,
+    /// The list of the library's functions Linux's archive lays out first, in its order
+    /// ([`order`]): the repository's [`order::ORDER_FILE`].
+    #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+    pub link_order: PathBuf,
 }
 
 /// The usage line.
@@ -97,6 +149,7 @@ pub fn parse_args(args: &[String], target_dir: &Path) -> Res<Options> {
     Ok(Options {
         profile,
         out: out.unwrap_or_else(|| target_dir.join(DEFAULT_OUT)),
+        link_order: repo_root().join(order::ORDER_FILE),
     })
 }
 
@@ -110,6 +163,36 @@ pub fn c_api_args(o: &Options) -> Vec<String> {
         "reims-vgpu-c",
         "--lib",
     ])
+}
+
+/// The helper's file name, in the build and in the tree: [`HELPER`] with the OS's executable
+/// suffix.
+pub fn helper_file() -> String {
+    format!("{HELPER}{}", std::env::consts::EXE_SUFFIX)
+}
+
+/// The Cargo arguments every OS's build of the helper starts its own with, after the subcommand:
+/// [`HELPER`] in the profile, with `reims-vgpu-c` selected beside its package, so the crates the
+/// two share are resolved with the library's build's features, and built once.
+pub fn helper_args(o: &Options) -> Vec<String> {
+    strs(&[
+        "--profile",
+        o.profile.0.as_str(),
+        "-p",
+        "reims-vgpu-c",
+        "-p",
+        "reims-vgpu-vulkan",
+        "--bin",
+        HELPER,
+    ])
+}
+
+/// Builds the helper with Cargo's `args` and installs it from `built`, the profile's directory of
+/// the build, to `to`, with mode 0755.
+fn install_helper(tools: &mut dyn Tools, args: &[String], built: &Path, to: &Path) -> Res<()> {
+    let cargo = std::env::var("CARGO").unwrap_or_else(|_| "cargo".to_owned());
+    tools.run(&cargo, args)?;
+    install(&built.join(helper_file()), to, 0o755)
 }
 
 /// `reims-vgpu.pc`. Its prefix is the file's grandparent directory (`${pcfiledir}`), so the tree
@@ -132,13 +215,14 @@ pub fn pc_file(version: &str, libs_private: &[String]) -> String {
 }
 
 /// The files `dist` writes under its output directory, relative to it: the archive, the shared
-/// library (`native::SHARED_LIBRARY_EXTENSION`), the package and the header.
-pub fn layout() -> [String; 4] {
+/// library (`native::SHARED_LIBRARY_EXTENSION`), the package, the header and the helper.
+pub fn layout() -> [String; 5] {
     [
         format!("lib/lib{LIB}.a"),
         format!("lib/lib{LIB}.{}", native::SHARED_LIBRARY_EXTENSION),
         format!("lib/pkgconfig/{PACKAGE}.pc"),
         format!("include/{HEADER}"),
+        format!("bin/{}", helper_file()),
     ]
 }
 
@@ -184,6 +268,11 @@ pub fn install_license(root: &Path, out: &Path) -> Res<Vec<String>> {
 pub fn cmd_dist(args: &[String]) -> Res<bool> {
     let target = target_dir(&mut System)?;
     let o = parse_args(args, &target)?;
+    if let Some(commit) = build_commit(&mut System) {
+        // SAFETY: xtask runs on one thread, and every program it has run so far has exited:
+        // nothing reads the environment while it changes. The Cargo steps below inherit it.
+        unsafe { std::env::set_var(BUILD_COMMIT, commit) };
+    }
     let header = repo_root().join("crates/reims-vgpu-c/include").join(HEADER);
     let out = native::dist(&mut System, &o, &target, &header)?;
     let license = install_license(&repo_root(), &out)?;
@@ -334,6 +423,43 @@ mod testing {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Answers `git rev-parse HEAD` with `head` and `git status` with `status`.
+    struct Git {
+        head: Res<String>,
+        status: Res<String>,
+    }
+
+    impl Tools for Git {
+        fn run(&mut self, program: &str, _: &[String]) -> Res<()> {
+            Err(format!("{program}: not run here"))
+        }
+        fn output(&mut self, program: &str, args: &[String]) -> Res<String> {
+            assert_eq!(program, "git");
+            match args.first().map(String::as_str) {
+                Some("rev-parse") => self.head.clone(),
+                Some("status") => self.status.clone(),
+                _ => Err(format!("git {args:?}")),
+            }
+        }
+    }
+
+    /// The build commit is HEAD's, marked dirty where a tracked file differs or git cannot say,
+    /// and absent with no commit to name.
+    #[test]
+    fn build_commit_names_head_and_marks_a_changed_tree() {
+        let head = "0123456789abcdef0123456789abcdef01234567".to_owned();
+        let at = |head: Res<String>, status: Res<String>| build_commit(&mut Git { head, status });
+        assert_eq!(at(Ok(head.clone()), Ok(String::new())), Some(head.clone()));
+        let dirty = Some(format!("{head}-dirty"));
+        assert_eq!(at(Ok(head.clone()), Ok(" M Cargo.toml".into())), dirty);
+        assert_eq!(at(Ok(head.clone()), Err("git status failed".into())), dirty);
+        assert_eq!(
+            at(Err("not a git repository".into()), Ok(String::new())),
+            None
+        );
+        assert_eq!(at(Ok(String::new()), Ok(String::new())), None);
+    }
 
     #[test]
     fn parse_args_every_option() {
@@ -539,10 +665,12 @@ mod tests {
     #[test]
     fn layout_matches_what_the_pc_file_names() {
         let pc = pc_file("0", &[]);
-        let [archive, _shared, pcpath, header] = layout();
+        let [archive, _shared, pcpath, header, helper] = layout();
         assert_eq!(archive, "lib/libreims_vgpu.a");
         assert_eq!(pcpath, "lib/pkgconfig/reims-vgpu.pc");
         assert_eq!(header, "include/reims_vgpu.h");
+        let suffix = if cfg!(windows) { ".exe" } else { "" };
+        assert_eq!(helper, format!("bin/reims-vgpu-compile{suffix}"));
         assert!(
             pc.contains("libdir=${prefix}/lib\n") && pc.contains("includedir=${prefix}/include\n")
         );

@@ -655,10 +655,14 @@ fn trace_of(script: fn(&mut FakeGuest)) -> String {
 }
 
 /// `trace` against the recorded file `name` beside this one; with `RVG_PEER_RECORD=1`, writes
-/// it there instead.
+/// it there instead, under the crate's directory, which cargo and nextest give the test process:
+/// read at run time, so the test is the same binary in every worktree (docs/development.md,
+/// "Building through kache").
 fn check_recorded(name: &str, recorded: &str, trace: &str) {
     if std::env::var_os("RVG_PEER_RECORD").is_some_and(|v| v == "1") {
-        let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+        let crate_dir = std::env::var_os("CARGO_MANIFEST_DIR")
+            .expect("CARGO_MANIFEST_DIR is unset: run the tests with cargo or nextest");
+        let path = std::path::Path::new(&crate_dir)
             .join("src/device/tests")
             .join(name);
         std::fs::write(&path, trace).unwrap();
@@ -801,13 +805,14 @@ fn a_producer_waiting_for_room_gets_a_record_after_the_host_s_take() {
 /// its own, and a later write before the driver is ready replaces what an earlier one took.
 #[test]
 fn driver_features_take_what_is_written_offered_and_known() {
-    // Bits 3 and 5 of the new ones, bit 45 of the high half, bit 9 (reserved) and bit 48, which
-    // the host does not know.
+    // Bits 3, 5 and 31 of the new ones, bit 45 of the high half, bit 10 (reserved) and bit 54,
+    // which the host does not know.
     let offered = PEER_FEATURES
         | u64::from(RGFX_FEATURE_QUIET_SCHEDULED | RGFX_FEATURE_QUEUE_BARRIER)
+        | RGFX_FEATURE_UNCHANGING_PAGES
         | RGFX_FEATURE_READ_ONLY_PAGES
-        | (1 << 9)
-        | (1 << 48);
+        | (1 << 10)
+        | (1 << 54);
     let mut guest = FakeGuest::offered(offered);
     assert_eq!(guest.driver_features(), 0, "unwritten, it reads 0");
     guest.write(RGFX_REG_STATUS, RGFX_STATUS_RESET);
@@ -815,6 +820,7 @@ fn driver_features_take_what_is_written_offered_and_known() {
         guest.write_driver_features(u64::MAX),
         PEER_FEATURES
             | u64::from(RGFX_FEATURE_QUIET_SCHEDULED | RGFX_FEATURE_QUEUE_BARRIER)
+            | RGFX_FEATURE_UNCHANGING_PAGES
             | RGFX_FEATURE_READ_ONLY_PAGES
     );
     assert_eq!(

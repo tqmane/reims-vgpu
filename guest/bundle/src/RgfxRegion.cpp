@@ -8,9 +8,11 @@
 #include <mach/mach.h>
 #include <mach/mach_vm.h>
 #include <os/log.h>
+#include <time.h>
 
 #include <cstring>
 
+#include "RgfxFilePages.hpp"
 #include "RgfxLog.hpp"
 #include "RgfxLogOnce.hpp"
 
@@ -89,7 +91,7 @@ RgfxRegion::SurfaceBlock RgfxRegion::acquireSurface(const void *plane, uint64_t 
 		releaseSurface(offset);
 		return out;
 	}
-	out.block = {offset, m_base + offset, size, true};
+	out.block = {offset, m_base + offset, size, true, 0};
 	out.serial = serial;
 	out.fresh = fresh;
 	return out;
@@ -128,7 +130,7 @@ RgfxRegion::SurfaceBlock RgfxRegion::acquireSurfacePages(const void *base, uint6
 		*answer = kPagesRefused;
 		return out;
 	}
-	out.block = {offset, m_base + offset, size, true};
+	out.block = {offset, m_base + offset, size, true, 0};
 	out.serial = serial;
 	out.fresh = fresh;
 	out.cached = cached;
@@ -260,6 +262,7 @@ RgfxRegion::Block RgfxRegion::acquirePages(const void *address, uint64_t length,
 				out.offset = it->second;
 				out.size = joined.size;
 				out.ok = true;
+				out.gpuAddress = joined.gpuAddress;
 				return out;
 			}
 			// Other memory at the bytes now: the block is joinable no longer, and stays held
@@ -280,8 +283,39 @@ RgfxRegion::Block RgfxRegion::acquirePages(const void *address, uint64_t length,
 			m_rejoinsRefused++;
 		}
 	}
-	uint64_t offset = 0, size = 0;
-	if (!m_pagesBlock(m_pagesBlockContext, address, length, writable, &offset, &size))
+	uint64_t offset = 0, size = 0, gpuAddress = 0;
+	const uint32_t how = writable ? kPagesWritable : 0;
+	bool given = false;
+	if (!writable && m_unchangingPages) {
+		// Read-only memory, classified (RgfxFilePages.hpp): the app's own pages named unchanging
+		// where they cannot change, and else with why not, which the host counts its copies by.
+		const uint64_t t0 = clock_gettime_nsec_np(CLOCK_UPTIME_RAW);
+		const RgfxFilePages file = rgfxFilePagesOf(address, length, m_soleHolderPages);
+		const uint64_t ns = clock_gettime_nsec_np(CLOCK_UPTIME_RAW) - t0;
+		uint32_t why = file.why;
+		bool refused = false;
+		if (file.clause != kRgfxFileNeither) {
+			const bool copyOnWrite =
+			    file.clause == kRgfxFileCopyOnWrite || file.clause == kRgfxAnonymousCopyOnWrite;
+			const uint32_t unchanging =
+			    kPagesUnchanging | (copyOnWrite ? kPagesCopyOnWrite : 0) |
+			    (file.clause == kRgfxAnonymousPrivate ? kPagesSoleHolder : 0);
+			given = m_pagesBlock(m_pagesBlockContext, address, length, unchanging, &offset, &size,
+			                     &gpuAddress);
+			refused = !given;
+			why = RGFX_PAGES_WHY_REFUSED;
+		}
+		rgfxFilePagesNote(file, length, ns, refused);
+		if (!given) {
+			const uint32_t readOnly = how | (why << kPagesWhyShift);
+			given = m_pagesBlock(m_pagesBlockContext, address, length, readOnly, &offset, &size,
+			                     &gpuAddress);
+		}
+	} else {
+		given = m_pagesBlock(m_pagesBlockContext, address, length, how, &offset, &size,
+		                     &gpuAddress);
+	}
+	if (!given)
 		return out; // ok == false
 	if (offset < m_floor || offset > m_size || size > m_size - offset) {
 		release(offset);
@@ -294,11 +328,13 @@ RgfxRegion::Block RgfxRegion::acquirePages(const void *address, uint64_t length,
 	if (join != kPagesOwn && rgfxPagesIdentity(address, length, &identity)) {
 		std::lock_guard<std::mutex> guard(m_pagesLock);
 		if (m_joinablePages.emplace(range, offset).second)
-			m_joinedPages[offset] = JoinedPages{range, size, 1, 1, std::move(identity)};
+			m_joinedPages[offset] =
+			    JoinedPages{range, size, 1, 1, std::move(identity), gpuAddress};
 	}
 	out.offset = offset;
 	out.size = size;
 	out.ok = true;
+	out.gpuAddress = gpuAddress;
 	return out;
 }
 

@@ -2,6 +2,9 @@
 //! and the part of its decoding process a stateless accelerator is not
 //! given, in plain Rust with no FFI.
 //!
+//! - [`av1`] is AV1's: OBUs, `av1C`, the sequence header, frame headers with
+//!   the processes that set what the hardware is given, tile groups and the
+//!   reference slots, over an `Accelerator` that decodes the tiles.
 //! - [`encode`] is the H.264 and HEVC encoders' portable half: their
 //!   settings, the GOP and decode times, the parameter sets, slice headers
 //!   and configuration records the VA-API backend packs, and the rate
@@ -13,6 +16,10 @@
 //! - [`hevc`] is HEVC's: NAL units, `hvcC`, parameter sets with their
 //!   reference picture sets, slice segment headers, order counts and the
 //!   DPB, over an `Accelerator` likewise. It shares H.264's bit reader.
+//! - [`vp9`] is VP9's: superframes, `vpcC`, the uncompressed header and
+//!   what it keeps between frames, the derived quantizer scales and filter
+//!   levels, and the eight reference slots, over an `Accelerator` that
+//!   decodes the compressed header and the tiles.
 
 // The crate's lint set, core's but its division lint: the decoding
 // processes divide by what the standards divide by. Tests are exempt as in
@@ -51,12 +58,58 @@
     )
 )]
 
+pub mod av1;
 mod bits;
 mod dpb;
 pub mod encode;
 pub mod h264;
 pub mod hevc;
 mod num;
+pub mod vp9;
+
+/// Whether a later picture of its stream may predict from a picture, as its first slice says:
+/// what each codec's decoder tells its accelerator as it asks for the picture's storage
+/// (`h264::Accelerator::new_picture`, `hevc::Accelerator::new_picture`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum PictureRole {
+    /// A later picture may predict from it.
+    Reference,
+    /// No later picture predicts from it: H.264's `nal_ref_idc` 0; HEVC's sub-layer
+    /// non-reference picture of the highest sub-layer the SPS has.
+    NonReference,
+}
+
+/// The picture a decoder's last sample started, as its first slice says, and the order count
+/// its decode derived: what a host's video session logs of its first decode
+/// (`h264::Decoder::last_picture`, `hevc::Decoder::last_picture`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct PictureStart {
+    /// Its first slice's `slice_type`: `I`, `P` or `B`, and H.264's `SP` and `SI`.
+    pub slice_type: &'static str,
+    /// Whether it is an IDR picture.
+    pub idr: bool,
+    /// Its `frame_num`: H.264's alone.
+    pub frame_num: Option<u32>,
+    /// Its order count: H.264's `PicOrderCnt()` of the frame, HEVC's `PicOrderCntVal`; `None`
+    /// where its decode stopped before deriving it.
+    pub poc: Option<i32>,
+}
+
+impl std::fmt::Display for PictureStart {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "slice type {}", self.slice_type)?;
+        if self.idr {
+            f.write_str(" (IDR)")?;
+        }
+        if let Some(frame_num) = self.frame_num {
+            write!(f, ", frame_num {frame_num}")?;
+        }
+        match self.poc {
+            Some(poc) => write!(f, ", POC {poc}"),
+            None => f.write_str(", POC not derived"),
+        }
+    }
+}
 
 /// The fuzzers' harness: each codec's tests have a `fuzz` module of their
 /// own.

@@ -11,6 +11,11 @@
 //  - PAGES_BUFFERS (bit 7): the kext makes pages blocks over a process's own memory
 //    (kRgfxAccelMethodPagesBlock), and the bundle lays its no-copy buffers over them
 //    (BUFFER_OVER_PAGES);
+//  - IMPORT_ADDRESSES_LATER (bit 9), both kexts, read with IMPORT_ADDRESSES: the device answers a
+//    pages block before its view has an address, with none (rgfxPagesAnswer), the bundle makes
+//    its buffers over such a block at the host's address (BUFFER_OVER_PAGES at gpu_address 0),
+//    and asks a buffer's address where it needs it (RGFX_CMD_PAGES_BUFFER_ADDRESS), a query the
+//    kext admits as any (rgfxSubmitAdmitted) and answers with the device's COMPLETE;
 //  - SURFACE_ORDER (bit 11): the bundle names, as it commits a command buffer that uses
 //    IOSurfaces, the buffers of other queues it runs after (design.md, "Surface order"), which
 //    needs nothing of the kext;
@@ -76,6 +81,14 @@
 //    cache (RGFX_SURFACE_PAGES_ASK_CACHE, with the layout the bundle gives with its ask), and
 //    makes the block cached where the host answers RGFX_STATUS_CACHE, its cached blocks then kept
 //    as SURFACE_CACHE's are (RgfxSurfaceCaches.hpp);
+//  - UNCHANGING_PAGES (bit 31), both kexts, meaningful only with READ_ONLY_PAGES: the bundle names
+//    read-only memory no one writes, a file's pages on a read-only volume, which the app maps
+//    copy-on-write with no copy made yet or with no write allowed, or anonymous memory with no
+//    write in its maximum protection with a copy pending, or that its mapping alone holds where
+//    the kext takes it (kRgfxKextFeatureSoleHolderPages; the bundle's RgfxFilePages.hpp), and the
+//    kext makes a pages block of that mapping marked unchanging (RGFX_SURFACE_PAGES_UNCHANGING,
+//    and RGFX_SURFACE_PAGES_COPY_ON_WRITE where the app's mapping is copy-on-write;
+//    kRgfxPagesUnchanging, RgfxPagesBlock.hpp), for the host to read its pages once;
 //  - SURFACE_DEFERRED_CARRY (bit 32), meaningful only with SURFACE_DEFERRED: the bundle lists, at
 //    its ask of a cacheable block in place, the few resident pages of its surface it finds in its
 //    mapping, and the kext defers a surface fresh but for those, carrying them in the deferral's
@@ -144,7 +157,75 @@
 //  - PIPELINE_ANSWERS (bit 47), meaningful only with PIPELINE_KEYS: the framebuffer's start
 //    seeds the answers it keeps for every process (RgfxSharedPipelines.hpp) with those the device
 //    kept of keyed creates of its earlier runs (RGFX_CMD_PIPELINE_ANSWERS), so a create of a key
-//    an earlier boot made need not wait either.
+//    an earlier boot made need not wait either;
+//  - MULTI_DISPLAY (bit 48): where the device has two displays or more, its DISPLAYS answer lists
+//    them all and it sends each one's events, and the framebuffer drives each display with a
+//    framebuffer of its own (ReimsGraphics.hpp, RgfxDisplayTable.hpp), which needs nothing of the
+//    bundle: an IOFramebuffer on x86-64, an IOMobileFramebuffer on arm64. The arm64e kext takes it
+//    only where the firmware placed a node under /arm-io for display 1 as well as display 0
+//    (rgfxDriverFeatures' `mobileNodes`): a process waits for a service of each display node it
+//    counts, and counts nodes before the kext can add any (design.md, "Multiple displays"). With
+//    display 0's node alone, the arm64e kext drives display 0 alone, as before the bit;
+//  - POINTER_OVER (bit 49), meaningful only with MULTI_DISPLAY, and taken by the arm64e kext only
+//    with it: on the device's POINTER_OVER the framebuffer moves the cursor onto the display the
+//    host's pointer is over (ReimsGraphicsPointer.cpp, RgfxPointerOver.hpp; on arm64 by the
+//    places its own moves showed, RgfxDisplayPlaces.hpp), which needs nothing of the bundle;
+//  - DISPLAY_BOUNDS (bit 50), meaningful only with POINTER_OVER, and taken by the arm64e kext only
+//    with MULTI_DISPLAY: each framebuffer's move of the cursor tells the host every display's
+//    rectangle in WindowServer's global space that changed (RgfxDisplayBounds.hpp; on arm64 each
+//    one a landing of its own moves confirmed), by which the host carries its captured pointer
+//    past one display's edge onto the display the guest placed there, which needs nothing of the
+//    bundle;
+//  - POINTER_MOTION (bit 51), both kexts: the framebuffer publishes the guest's own mouse
+//    (RgfxPointerDevice.hpp) and hands it each POINTER_MOTION's reports
+//    (RgfxPointerMotion.hpp), and on x86-64 publishes a precise scroller beside it, names both
+//    to the host for scrolling (SCROLL_DEVICES) and hands them each SCROLL's notches and
+//    distance, which needs nothing of the bundle;
+//  - VT_MESSAGES (bit 52), the arm64e kext alone: the framebuffer publishes the VideoToolbox
+//    service where the host's caps list a decoder, carries its clients' messages to the host as
+//    VT_MESSAGEs and hands them the host's VT_MESSAGE events (RgfxVtService.hpp), which needs
+//    nothing of the bundle; an x86-64 guest's hardware video is AppleGVA's (RgfxVideoCodecs.hpp);
+//  - UPLOADS_WRITTEN (bit 53), both kexts: where the bundle's upload chunks are Managed (its
+//    device answers hasUnifiedMemory NO), each command buffer names the bytes its encoders wrote
+//    in them in its own stream (RGFX_OP_UPLOADS_WRITTEN, RgfxUploads.h), in place of a
+//    BUFFER_DID_MODIFY_RANGE of each on ring 0, which needs nothing of the kext;
+//  - VT_RING (bit 54), the arm64e kext alone, with VT_MESSAGES: the framebuffer takes the host's
+//    messages from the VideoToolbox ring through each VT_RING event's count (RgfxVtRing.hpp) and
+//    hands them on as VT_MESSAGE events', which needs nothing of the bundle;
+//  - CURSOR_COLOR (bit 55), the arm64e kext alone: set_block takes the cursor layer's ICC chain
+//    and the display's swaps post it to the host (CURSOR_COLOR, RgfxMobileICC.hpp), which converts
+//    the cursor's image through it, which needs nothing of the bundle; an x86-64 guest gives its
+//    cursor no chain;
+//  - BUFFER_ESCAPED (bit 56), both kexts: the bundle tells the host, once, that a no-copy buffer
+//    the host reads in place handed its identity out with no message naming it
+//    (RGFX_CMD_BUFFER_ESCAPED), whose message the kext admits, and takes in a batch, as it does a
+//    Managed range's (RgfxSubmitGate.hpp);
+//  - POOL (bit 57), both kexts: the accelerator reads the Shared pool's range
+//    (POOL_BASE_LO to POOL_LENGTH_HI) and maps the blocks the host gives a context's POOL_TAKE
+//    into its process (kRgfxAccelMethodPoolTake, RgfxPoolBlocks.hpp), and the bundle lays its
+//    buffers' slabs in them, a heap over each (HEAP_OVER_POOL), which the kext admits as any
+//    create of the client's own objects (RgfxSubmitGate.hpp);
+//  - SURFACE_REFILL (bit 58), both kexts: the bundle tracks a cached surface's unlock seed from a
+//    commit made while a CPU held it locked for writing (kRgfxAccelMethodSurfaceSeeds), and has
+//    the next commit after the unlock ask the host to fill the surface's device cache again
+//    (RGFX_SURFACE_USE_REFILL), an op of its command buffers', which needs nothing of the kext;
+//  - POOL_ADDRESSES (bit 59), both kexts, with POOL: the kext answers the GPU address
+//    the host gives each pool block (kRgfxAccelMethodPoolTake's fourth output), where the bundle
+//    makes the block's heap;
+//  - PRIVATE_BLOCKS (bit 60), both kexts: the kext posts a context's PRIVATE_TAKE and PRIVATE_GIVE
+//    (kRgfxAccelMethodPrivateTake, kRgfxAccelMethodPrivateGive) and answers each block's GPU
+//    address and length, where the bundle places its Private buffers, its heaps that are not
+//    Shared and its Managed buffers' GPU copies;
+//  - SURFACE_CACHE_EVERY (bit 62), both kexts, read with SURFACE_CACHE: the host's GPU form of
+//    every IOSurface is its device cache, so the accelerator names every block in place cached and
+//    refuses, before it posts anything, an ask in place it cannot cache; its tables of the
+//    surfaces' blocks, of a block's holders and of the cached surfaces grow rather than refuse;
+//    and it counts each copy block it makes, a surface's second copy beside its device cache, and
+//    each ask in place it refuses, by why, as the bundle counts each copy view by why it is not in
+//    place (RgfxIOSurface.mm);
+//  - MANAGED_AT_COPY (bit 63), both kexts: on a GPU that shares the CPU's memory the bundle makes
+//    each Managed buffer at its CPU copy's address, with no Private block pick of its own
+//    (RgfxSerializer::createManagedBuffer), which needs nothing of the kext.
 //
 // The accelerator answers the bundle's Features call with the feature word (rgfxFeatureWord), and
 // grants a queue's flags (kRgfxAccelMethodQueueCreate's seventh input) only where their feature
@@ -179,18 +260,34 @@ constexpr uint64_t kRgfxCarriedFeatures =
     RGFX_FEATURE_MANAGED_BUFFER_SLABS | RGFX_FEATURE_SMALL_ID_CHUNKS | RGFX_FEATURE_DISPLAY_COLOR |
     RGFX_FEATURE_MESH_PIPELINES | RGFX_FEATURE_SHARED_EVENT_NAMES | RGFX_FEATURE_OPENCL_MODE |
     RGFX_FEATURE_PRIVATE_RENDER_STATE | RGFX_FEATURE_SURFACE_CACHE_REFUSED |
-    RGFX_FEATURE_SURFACE_DEFERRED_ASK | RGFX_FEATURE_SURFACE_DEFERRED_CARRY |
+    RGFX_FEATURE_SURFACE_DEFERRED_ASK | RGFX_FEATURE_UNCHANGING_PAGES |
+    RGFX_FEATURE_SURFACE_DEFERRED_CARRY |
     RGFX_FEATURE_SCHEDULED_ASK | RGFX_FEATURE_DISPLAY_SCALE |
     RGFX_FEATURE_TEXTURE_DID_MODIFY_DATA | RGFX_FEATURE_RATE_MAPS |
     RGFX_FEATURE_FUNCTION_POINTERS | RGFX_FEATURE_DYNAMIC_LIBRARIES | RGFX_FEATURE_PIPELINE_KEYS |
     RGFX_FEATURE_ICB_SLOTS_IN_PAGES | RGFX_FEATURE_DOORBELL_ASKS | RGFX_FEATURE_GUEST_TIMES |
     RGFX_FEATURE_READ_ONLY_PAGES | RGFX_FEATURE_DOORBELL_PAGES | RGFX_FEATURE_PIPELINE_ANSWERS |
-    (RGFX_GUEST_ARM64 ? RGFX_FEATURE_PAGES_16K : RGFX_FEATURE_DISPLAY_POWER);
+    RGFX_FEATURE_POINTER_MOTION | RGFX_FEATURE_MULTI_DISPLAY |
+    RGFX_FEATURE_POINTER_OVER | RGFX_FEATURE_DISPLAY_BOUNDS | RGFX_FEATURE_UPLOADS_WRITTEN |
+    RGFX_FEATURE_BUFFER_ESCAPED | RGFX_FEATURE_SURFACE_REFILL |
+    (RGFX_GUEST_ARM64 ? RGFX_FEATURE_PAGES_16K | RGFX_FEATURE_VT_MESSAGES | RGFX_FEATURE_VT_RING |
+                            RGFX_FEATURE_CURSOR_COLOR
+                      : RGFX_FEATURE_DISPLAY_POWER) |
+    RGFX_FEATURE_POOL | RGFX_FEATURE_POOL_ADDRESSES | RGFX_FEATURE_PRIVATE_BLOCKS |
+    RGFX_FEATURE_IMPORT_ADDRESSES | RGFX_FEATURE_IMPORT_ADDRESSES_LATER |
+    RGFX_FEATURE_SURFACE_CACHE_EVERY | RGFX_FEATURE_MANAGED_AT_COPY;
 
-// What the framebuffer writes to DRIVER_FEATURES, given the host's offer.
-inline uint64_t rgfxDriverFeatures(uint64_t offered)
+// What the framebuffer writes to DRIVER_FEATURES, given the host's offer and, on arm64, the
+// displays whose node the firmware placed under /arm-io, counted from display 0 (`mobileNodes`):
+// MULTI_DISPLAY, and POINTER_OVER and DISPLAY_BOUNDS, which mean nothing without it, only where
+// display 1 has one too. The x86-64 kext reads no nodes.
+inline uint64_t rgfxDriverFeatures(uint64_t offered, uint32_t mobileNodes = RGFX_DISPLAYS_MAX)
 {
-	return offered & kRgfxCarriedFeatures;
+	uint64_t carried = kRgfxCarriedFeatures;
+	if (RGFX_GUEST_ARM64 && mobileNodes < 2)
+		carried &= ~static_cast<uint64_t>(RGFX_FEATURE_MULTI_DISPLAY | RGFX_FEATURE_POINTER_OVER |
+		                                  RGFX_FEATURE_DISPLAY_BOUNDS);
+	return offered & carried;
 }
 
 // What the framebuffer writes to DRIVER_FEATURES_HI before it reads the offer again, given the

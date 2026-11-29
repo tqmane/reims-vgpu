@@ -1,6 +1,7 @@
 // The display's present shaders, compiled into the Vulkan platform's shaders.metallib (build.rs),
 // which gpu/shaders.rs loads once per device. Core's display/pipeline.rs and reims-vgpu's
-// graphics/sink.rs make their pipelines and bind their arguments.
+// graphics/sink.rs make their pipelines and bind their arguments; reims-vgpu's
+// graphics/vaapi/fill.rs makes the video encoder's input fill's.
 
 #include <metal_stdlib>
 using namespace metal;
@@ -198,101 +199,143 @@ fragment float4 displayPipeLutScanoutFragment(PresentVertex in [[stage_in]],
                   lut.read(uint2(bgra.x, 0)).b, 1.0f);
 }
 
-// ---- The window's mirror on the compositor's GPU ----
+// ---- The host's video encoder's input ----
 
-// The window's mirror (reims-vgpu's graphics/mirror.rs): a presented frame's bytes, `rows` rows
-// `words_per_row` 32-bit words apart, whose first `row_words` words are its pixels, in 64-row
-// tiles `tile_words` words wide. `all` is 1 where every tile goes.
-struct DisplayMirrorFrame {
-    uint words_per_row;
-    uint row_words;
+// One plane of a frame that videoEncodeFill writes into a video encoder's input (reims-vgpu's
+// graphics/vaapi/fill.rs, `FillPlane`, 36 bytes): where the frame's plane lies in the source
+// buffer as bound, its first byte and the bytes from one row to the next; the bytes of a row of the
+// frame's samples, its rows, and the bytes a row's margin repeats (a sample, or a Cb/Cr pair), or
+// 0 for a row with no margin, whose last word keeps the input's bytes past the row (a decode's
+// copy into its output's planes, graphics/vaapi/gpu_copy.rs); the input's words a row, its rows
+// and its words from one row to the next; and how the input lays its words out: 0 linear, 1 in
+// Intel's Y tiles.
+struct VideoFillPlane {
+    uint first;
+    uint source_pitch;
+    uint row_bytes;
     uint rows;
-    uint tile_words;
-    uint all;
+    uint unit;
+    uint coded_words;
+    uint coded_rows;
+    uint pitch_words;
+    uint tiling;
 };
 
-// The threads of a mirror tile's threadgroup.
-constant uint display_mirror_threads = 256;
-
-// Whether tile `tile` of the presented frame `now` differs in any of its words from the frame the
-// mirror holds (`sent`, the frame its last sync copied), or every tile goes, as each thread of
-// the tile's threadgroup (`index` among them) learns; `count` and `width` are the tile's words and
-// its words a row.
-static bool display_mirror_tile_changed(device const uint *now,
-                                        device const uint *sent,
-                                        constant DisplayMirrorFrame &frame,
-                                        uint x0, uint y0, uint width, uint count, uint index,
-                                        threadgroup uint *differs,
-                                        threadgroup uint &changed) {
-    uint mine = 0;
-    for (uint i = index; i < count; i += display_mirror_threads) {
-        uint at = (y0 + i / width) * frame.words_per_row + x0 + i % width;
-        mine |= now[at] ^ sent[at];
+// Where word `x` of row `y` of a plane of the input lies, in words from the plane's first: rows
+// `pitch_words` apart where linear; in Intel's Y tiles, 4 KiB tiles of 128 bytes by 32 rows,
+// `pitch_words / 32` of them to a row of tiles, each 8 columns of 16 bytes by 32 rows one after
+// another, a column's rows 16 bytes apart (the VA crate's `TargetTiling::byte_at`).
+static uint video_fill_word_at(uint x, uint y, uint pitch_words, uint tiling) {
+    if (tiling == 0) {
+        return y * pitch_words + x;
     }
-    differs[index] = mine;
-    threadgroup_barrier(mem_flags::mem_threadgroup);
-    if (index == 0) {
-        uint any = frame.all;
-        for (uint t = 0; t < display_mirror_threads; t++) {
-            any |= differs[t];
+    uint tile = (y >> 5) * (pitch_words >> 5) + (x >> 5);
+    return tile * 1024 + ((x & 31) >> 2) * 128 + (y & 31) * 4 + (x & 3);
+}
+
+// The source's byte `at`, of the words the buffer holds from its bound offset (little-endian).
+static uint video_fill_byte(device const uint *source, uint at) {
+    return (source[at >> 2] >> ((at & 3) * 8)) & 0xffu;
+}
+
+// Word `at.x` of row `at.y` of a plane of the encoder's input: the frame's row there (its last
+// for a row past them), and past the row's bytes its last `unit` bytes repeated, as the VA crate's
+// upload fills the margin to the coded size. 32-bit loads and stores alone; a word within the
+// row's bytes is one load where it starts on a word, two where it does not. With no margin
+// (`unit` 0), a row's last word that holds 1 to 3 of its bytes takes those from the source and
+// keeps the input's others, by a 32-bit atomic AND that clears the row's bytes and an atomic OR
+// that sets them: no thread writes a byte past the row, as the CPU's copy of a row writes its
+// bytes alone, with no 8-bit store, which not every device makes.
+kernel void videoEncodeFill(device const uint *source [[buffer(0)]],
+                            device uint *input [[buffer(1)]],
+                            constant VideoFillPlane &plane [[buffer(2)]],
+                            uint2 at [[thread_position_in_grid]]) {
+    if (at.x >= plane.coded_words || at.y >= plane.coded_rows) {
+        return;
+    }
+    uint row = plane.first + min(at.y, plane.rows - 1) * plane.source_pitch;
+    uint x = at.x * 4;
+    uint word;
+    if (x + 4 <= plane.row_bytes) {
+        uint from = row + x;
+        uint shift = (from & 3) * 8;
+        word = source[from >> 2];
+        if (shift != 0) {
+            word = (word >> shift) | (source[(from >> 2) + 1] << (32 - shift));
         }
-        changed = any;
+    } else if (plane.unit == 0) {
+        uint bytes = plane.row_bytes - x;
+        word = 0;
+        for (uint i = 0; i < bytes; i++) {
+            word |= video_fill_byte(source, row + x + i) << (i * 8);
+        }
+        uint kept = 0xffffffffu << (bytes * 8);
+        device atomic_uint *to = reinterpret_cast<device atomic_uint *>(
+            input + video_fill_word_at(at.x, at.y, plane.pitch_words, plane.tiling));
+        atomic_fetch_and_explicit(to, kept, memory_order_relaxed);
+        atomic_fetch_or_explicit(to, word, memory_order_relaxed);
+        return;
+    } else {
+        uint last = plane.row_bytes - plane.unit;
+        word = 0;
+        for (uint i = 0; i < 4; i++) {
+            uint byte_x = x + i;
+            uint from = byte_x < plane.row_bytes ? byte_x
+                                                 : last + (byte_x - plane.row_bytes) % plane.unit;
+            word |= video_fill_byte(source, row + from) << (i * 8);
+        }
     }
-    threadgroup_barrier(mem_flags::mem_threadgroup);
-    return changed != 0;
+    input[video_fill_word_at(at.x, at.y, plane.pitch_words, plane.tiling)] = word;
 }
 
-// Tile `tile` of the presented frame `now`: where it changed (`display_mirror_tile_changed`), all
-// of its words are copied into the mirror (`mirror`, in host memory) and `tiles` counts it. A tile
-// that changed nothing writes nothing.
-kernel void displayMirrorTile(device const uint *now [[buffer(0)]],
-                              device const uint *sent [[buffer(1)]],
-                              device uint *mirror [[buffer(2)]],
-                              constant DisplayMirrorFrame &frame [[buffer(3)]],
-                              device atomic_uint *tiles [[buffer(4)]],
-                              uint2 tile [[threadgroup_position_in_grid]],
-                              uint index [[thread_index_in_threadgroup]]) {
-    threadgroup uint differs[display_mirror_threads];
-    threadgroup uint changed;
-    uint x0 = tile.x * frame.tile_words;
-    uint y0 = tile.y * 64;
-    uint width = min(x0 + frame.tile_words, frame.row_words) - x0;
-    uint count = width * (min(y0 + 64, frame.rows) - y0);
-    if (!display_mirror_tile_changed(now, sent, frame, x0, y0, width, count, index, differs,
-                                     changed)) {
-        return;
-    }
-    if (index == 0) {
-        atomic_fetch_add_explicit(tiles, 1u, memory_order_relaxed);
-    }
-    for (uint i = index; i < count; i += display_mirror_threads) {
-        uint at = (y0 + i / width) * frame.words_per_row + x0 + i % width;
-        mirror[at] = now[at];
-    }
-}
+// ---- A 4:4:4 picture into a surface's two planes ----
 
-// Tile `tile` of the presented frame `now`, where the mirror's copies run on a copy engine: where
-// it changed (`display_mirror_tile_changed`), its number (`tile.y` times the tiles a row, plus
-// `tile.x`) is added to `list`, whose first word counts the numbers after it, in no order. It
-// writes nothing else: the copy engine copies the listed tiles out of `now` into the mirror.
-kernel void displayMirrorTileList(device const uint *now [[buffer(0)]],
-                                  device const uint *sent [[buffer(1)]],
-                                  device atomic_uint *list [[buffer(2)]],
-                                  constant DisplayMirrorFrame &frame [[buffer(3)]],
-                                  uint2 tile [[threadgroup_position_in_grid]],
-                                  uint index [[thread_index_in_threadgroup]]) {
-    threadgroup uint differs[display_mirror_threads];
-    threadgroup uint changed;
-    uint x0 = tile.x * frame.tile_words;
-    uint y0 = tile.y * 64;
-    uint width = min(x0 + frame.tile_words, frame.row_words) - x0;
-    uint count = width * (min(y0 + 64, frame.rows) - y0);
-    if (!display_mirror_tile_changed(now, sent, frame, x0, y0, width, count, index, differs,
-                                     changed) ||
-        index != 0) {
+// One plane of a surface that videoGather444 writes from a 4:4:4 picture (reims-vgpu's
+// graphics/gather.rs, `GatherPlane`, 40 bytes): in the source as bound, the byte of the first
+// sample of each component the plane takes in the picture's first row, `first` and `second`
+// (luma's twice, or Cb's and Cr's), the bytes from one of the picture's rows to the next, and
+// from one sample of a component to the next (1 in a plane of its own, 4 in XYUV), and the
+// components a pixel of the plane holds (1 for luma, 2 for a Cb/Cr pair); then the plane's bytes
+// written a row, its rows written, its words a row written, its first word in the destination as
+// bound, and its words from one row to the next.
+struct VideoGatherPlane {
+    uint first;
+    uint second;
+    uint source_pitch;
+    uint step;
+    uint components;
+    uint row_bytes;
+    uint rows;
+    uint row_words;
+    uint out_first;
+    uint pitch_words;
+};
+
+// Word `at.x` of row `at.y` of a surface's plane: each of its bytes within the row the sample of
+// its pixel and component, read from the picture's row by 32-bit loads, as videoEncodeFill reads.
+// A row's last word that holds 1 to 3 of its bytes keeps the plane's other bytes, read and written
+// back by the one thread that writes the word: the plane's rows are whole words apart, so no other
+// thread of the pass writes it.
+kernel void videoGather444(device const uint *source [[buffer(0)]],
+                           device uint *plane_out [[buffer(1)]],
+                           constant VideoGatherPlane &plane [[buffer(2)]],
+                           uint2 at [[thread_position_in_grid]]) {
+    if (at.x >= plane.row_words || at.y >= plane.rows) {
         return;
     }
-    uint across = (frame.row_words + frame.tile_words - 1) / frame.tile_words;
-    uint at = atomic_fetch_add_explicit(&list[0], 1u, memory_order_relaxed);
-    atomic_store_explicit(&list[1 + at], tile.y * across + tile.x, memory_order_relaxed);
+    uint row = at.y * plane.source_pitch;
+    uint x = at.x * 4;
+    uint bytes = min(4u, plane.row_bytes - x);
+    uint word = 0;
+    for (uint i = 0; i < bytes; i++) {
+        uint byte_x = x + i;
+        uint first = byte_x % plane.components == 0 ? plane.first : plane.second;
+        uint from = first + row + (byte_x / plane.components) * plane.step;
+        word |= video_fill_byte(source, from) << (i * 8);
+    }
+    uint to = plane.out_first + at.y * plane.pitch_words + at.x;
+    if (bytes < 4) {
+        word |= plane_out[to] & (0xffffffffu << (bytes * 8));
+    }
+    plane_out[to] = word;
 }

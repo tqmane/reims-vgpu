@@ -60,8 +60,8 @@ int main()
 	check(!rgfxSubmitRoutesQueueDestroy(RGFX_CMD_QUEUE_CREATE), "QUEUE_CREATE does not route");
 	check(!rgfxSubmitRoutesQueueDestroy(RGFX_CMD_BLOCK_RELEASE), "BLOCK_RELEASE does not route");
 
-	// SubmitBatch takes destroys, the creates no one waits for that name no block, and a Managed
-	// buffer's modified range, each of its one size: messages no one waits for, which name no
+	// SubmitBatch takes destroys, the creates no one waits for that name no block, a Managed
+	// buffer's modified range and a buffer's escape note, each of its one size: messages no one waits for, which name no
 	// block (spans_test), so the batch needs neither answers nor pins; a create is followed by
 	// its destroy where a close came since the check. A texture over an IOSurface, which a
 	// present waits for, and every other type, accepted by Submit or not, go one call at a time.
@@ -76,8 +76,10 @@ int main()
 		{RGFX_CMD_TEXTURE_CREATE, sizeof(RgfxTextureCreate), true},
 		{RGFX_CMD_TEXTURE_VIEW, sizeof(RgfxTextureView), true},
 		{RGFX_CMD_MANAGED_TEXTURE_CREATE, sizeof(RgfxManagedTextureCreate), true},
-		{RGFX_CMD_MANAGED_BUFFER_CREATE, sizeof(RgfxManagedBufferCreate), true},
+		{RGFX_CMD_MANAGED_BUFFER_CREATE,
+		 sizeof(RgfxManagedBufferCreate) + sizeof(RgfxManagedBufferZero), true},
 		{RGFX_CMD_BUFFER_DID_MODIFY_RANGE, sizeof(RgfxBufferDidModifyRange), false},
+		{RGFX_CMD_BUFFER_ESCAPED, sizeof(RgfxBufferEscaped), false},
 	};
 	for (const Taken &t : taken) {
 		check(rgfxSubmitBatchSize(t.type) == t.size, "SubmitBatch takes the type, of its size");
@@ -109,14 +111,14 @@ int main()
 	    RGFX_CMD_HEAP_OVER_PAGES, RGFX_CMD_MANAGED_BUFFER_CREATE,
 	    RGFX_CMD_MESH_RENDER_PIPELINE_CREATE, RGFX_CMD_RATE_MAP_CREATE,
 	    RGFX_CMD_FUNCTION_HANDLE_CREATE, RGFX_CMD_FUNCTION_TABLE_CREATE,
-	    RGFX_CMD_DYNAMIC_LIBRARY_CREATE,
+	    RGFX_CMD_DYNAMIC_LIBRARY_CREATE, RGFX_CMD_HEAP_OVER_POOL,
 	};
 	const uint32_t makesNone[] = {
 	    RGFX_CMD_OBJECT_DESTROY, RGFX_CMD_BUFFER_DID_MODIFY_RANGE, RGFX_CMD_TEXTURE_REPLACE_REGION,
 	    RGFX_CMD_HEAP_TEXTURE_SIZE_AND_ALIGN, RGFX_CMD_ARGUMENT_LAYOUT,
 	    RGFX_CMD_SHARED_EVENT_SET_VALUE, RGFX_CMD_ICB_WRITE, RGFX_CMD_TEXTURE_DID_MODIFY_DATA,
 	    RGFX_CMD_RATE_MAP_RESET, RGFX_CMD_RATE_MAP_QUERY, RGFX_CMD_FUNCTION_TABLE_SET,
-	    RGFX_CMD_ICB_SLOTS_IN_PAGES,
+	    RGFX_CMD_ICB_SLOTS_IN_PAGES, RGFX_CMD_BUFFER_ESCAPED,
 	};
 	for (uint32_t t : makes)
 		check(rgfxSubmitAdmitted(t) && rgfxSubmitMakes(t), "a create makes an object");
@@ -132,11 +134,20 @@ int main()
 		if (type <= RGFX_CMD_BUFFER_OVER_PAGES || type == RGFX_CMD_BUFFER_MANAGED_AT_OFFSET ||
 		    type == RGFX_CMD_HEAP_OVER_PAGES || type == RGFX_CMD_MANAGED_BUFFER_CREATE ||
 		    type == RGFX_CMD_MESH_RENDER_PIPELINE_CREATE || type == RGFX_CMD_TEXTURE_DID_MODIFY_DATA ||
-		    (type >= RGFX_CMD_RATE_MAP_CREATE && type <= RGFX_CMD_ICB_SLOTS_IN_PAGES))
+		    (type >= RGFX_CMD_RATE_MAP_CREATE && type <= RGFX_CMD_HEAP_OVER_POOL))
 			check(listed, "every wire type of the accepted range is placed");
 		else if (!listed)
 			check(!rgfxSubmitMakes(type), "a type the wire does not name makes none");
 	}
+
+	// The Shared pool's takes and gives are the kext's (kRgfxAccelMethodPoolTake and PoolGive),
+	// and a heap over a pool block a create of the process's own.
+	check(!rgfxSubmitAdmitted(RGFX_CMD_POOL_TAKE) && !rgfxSubmitAdmitted(RGFX_CMD_POOL_GIVE),
+	      "a pool take and give are the kext's");
+	check(rgfxSubmitAdmitted(RGFX_CMD_HEAP_OVER_POOL), "a heap over a pool block is accepted");
+	// And so are a Private block's (kRgfxAccelMethodPrivateTake and PrivateGive).
+	check(!rgfxSubmitAdmitted(RGFX_CMD_PRIVATE_TAKE) && !rgfxSubmitAdmitted(RGFX_CMD_PRIVATE_GIVE),
+	      "a Private take and give are the kext's");
 
 	// The pipeline creates, which the device answers with a PIPELINE_REFLECTION and a client may
 	// post deferred: the render, mesh render and compute pipelines', and no other type.
@@ -147,14 +158,14 @@ int main()
 		      "the render, mesh render and compute pipeline creates are the pipeline creates");
 	check(rgfxSubmitAdmitted(RGFX_CMD_MESH_RENDER_PIPELINE_CREATE), "a mesh pipeline create is accepted");
 
-	// A destroy follows a create only where it was posted and made something, and either timed
-	// out or its context closed since the submit's check.
+	// A destroy follows a create only where it was posted and made something, and either its wait
+	// ended unanswered (its thread aborted) or its context closed since the submit's check.
 	check(rgfxSubmitDestroysBehind(RGFX_CMD_TEXTURE_CREATE, true, false, true),
 	      "a span-less create posted across its context's close is destroyed behind");
 	check(rgfxSubmitDestroysBehind(RGFX_CMD_RENDER_PIPELINE_CREATE, true, false, true),
 	      "a pipeline create across the close too");
 	check(rgfxSubmitDestroysBehind(RGFX_CMD_SAMPLER_CREATE, true, true, false),
-	      "a create not answered in time is destroyed behind");
+	      "a create whose thread was aborted before its answer is destroyed behind");
 	check(!rgfxSubmitDestroysBehind(RGFX_CMD_TEXTURE_CREATE, true, false, false),
 	      "an answered create of an open context is kept");
 	check(!rgfxSubmitDestroysBehind(RGFX_CMD_TEXTURE_CREATE, false, false, true),
@@ -167,15 +178,17 @@ int main()
 	      "nor a write into an object");
 	check(!rgfxSubmitDestroysBehind(RGFX_CMD_ICB_WRITE, true, true, true),
 	      "nor an indirect command buffer's commands");
-	// The timeout path is as before for every type that waits for an answer.
+	// The abort: a pipeline create's thread aborted while its compile runs (its process ending)
+	// posts the destroy behind the create, which cancels the compile, for every type that waits
+	// for an answer; a size query makes nothing to destroy.
 	const uint32_t answered[] = {RGFX_CMD_RENDER_PIPELINE_CREATE, RGFX_CMD_COMPUTE_PIPELINE_CREATE,
 	                             RGFX_CMD_MESH_RENDER_PIPELINE_CREATE, RGFX_CMD_SAMPLER_CREATE, RGFX_CMD_ICB_CREATE, RGFX_CMD_LIBRARY_CREATE,
 	                             RGFX_CMD_LIBRARY_LOOKUP, RGFX_CMD_LIBRARY_FROM_REGION};
 	for (uint32_t t : answered)
 		check(rgfxSubmitDestroysBehind(t, true, true, false),
-		      "an answered create that times out is destroyed behind, as before");
+		      "an answered create whose thread was aborted is destroyed behind");
 	check(!rgfxSubmitDestroysBehind(RGFX_CMD_HEAP_TEXTURE_SIZE_AND_ALIGN, true, true, false),
-	      "a size query that times out is not, as before");
+	      "a size query whose thread was aborted is not");
 
 	std::printf("submit_gate_test: OK (%d checks)\n", checks);
 	return 0;

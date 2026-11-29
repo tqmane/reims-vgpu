@@ -18,7 +18,7 @@
 //!   and a death marker a signal handler appends on the dying thread. Each record fills a
 //!   fixed slot, so a record a thread had reserved but not written when the child ended hides
 //!   none after it;
-//! - guest RAM and raw regions the body shares ([`Child::share_ram`], [`Child::share_region`]):
+//! - guest RAM and raw regions the body shares (`Child::share_ram`, `Child::share_region`):
 //!   their pages are remapped in place onto the file, at the same addresses.
 //!
 //! `Died { id, op, thread }` comes from the child's stderr death line (the id), the marker's
@@ -36,10 +36,10 @@
 //!
 //! On Windows the scratch file is a shared view of it (`CreateFileMapping`), whose writes reach
 //! the file however the child ends. An abort there is a fast fail no handler sees, so core's death
-//! marks itself on the dying thread before it aborts ([`dying`]), and a fault is marked by the
+//! marks itself on the dying thread before it aborts (`dying`), and a fault is marked by the
 //! child's unhandled-exception filter on the faulting thread (`sys::arm`). A death's record carries
 //! the signal a Unix child would have died of. The body shares no memory in place there
-//! ([`Child::share_ram`] and [`Child::share_region`] are Linux's and macOS's): heap pages cannot be
+//! (`Child::share_ram` and `Child::share_region` are Linux's and macOS's): heap pages cannot be
 //! replaced in place by a view.
 //!
 //! No product change: the child uses the capture's public switch, and this module is
@@ -455,6 +455,28 @@ fn read_exact_at(file: &File, mut buf: &mut [u8], mut off: u64) -> std::io::Resu
     Ok(())
 }
 
+/// Makes the process `cmd` starts leave no core when it dies, as [`enter`] makes the harness's
+/// own children: on Unix its soft core limit is set to 0 before it runs, the hard limit kept.
+/// Every test that starts a process meant to die outside the harness (a child of the test
+/// binary run again, a C program) starts it so, since systemd-coredump keeps every core it is
+/// given and a run may lift the limit to catch a test process's own crash. Nothing on Windows,
+/// which has no core limit.
+pub fn no_core_at_spawn(cmd: &mut Command) -> &mut Command {
+    #[cfg(unix)]
+    {
+        use std::os::unix::process::CommandExt as _;
+        // SAFETY: the closure runs in the child between `fork` and `exec`, and calls only
+        // `getrlimit` and `setrlimit`, which are async-signal-safe and allocate nothing.
+        unsafe {
+            cmd.pre_exec(|| {
+                sys::dump_no_core();
+                Ok(())
+            });
+        }
+    }
+    cmd
+}
+
 /// The signal a child's exit status says it died of; `None` for an exit. Other crates' tests of
 /// a child's end read it here, so one assertion holds on every OS.
 #[cfg(unix)]
@@ -476,7 +498,8 @@ fn child_main(body: impl FnOnce(&Child)) {
     child.finish();
 }
 
-/// Makes this process a child of [`spawn_command`]: maps the scratch file [`ENV_FILE`] names, turns
+/// Makes this process a child of [`spawn_command`]: on Unix sets its soft core limit to 0 (a death
+/// leaves no core, `sys::dump_no_core`), maps the scratch file [`ENV_FILE`] names, turns
 /// the capture off (a death aborts as in production), gives the calling thread an alternate signal
 /// stack its nested handlers fit on (`sys::widen_alternate_stack`), arms the death marker's
 /// signal handlers, and records the calling thread as the body's. A child that is not a libtest test (a tool's binary)
@@ -484,6 +507,8 @@ fn child_main(body: impl FnOnce(&Child)) {
 /// [`Child::finish`] if the body returns: a body that panics unwinds past the `Child`, whose `Drop`
 /// records it (the test then fails with `f`'s panic).
 pub fn enter() -> Child {
+    #[cfg(unix)]
+    sys::dump_no_core();
     let Some(path) = std::env::var_os(ENV_FILE) else {
         panic!("death harness: {ENV_FILE} is not set");
     };
@@ -1160,7 +1185,7 @@ impl Report {
     }
 
     /// Guest RAM at guest-physical `pa..pa+len`, inside one range the child shared
-    /// ([`Child::share_ram`]), as the child left it.
+    /// (`Child::share_ram`), as the child left it.
     pub fn ram(&self, pa: u64, len: u64) -> Option<Vec<u8>> {
         let e = self.dir.iter().find(|e| {
             e.kind == DIR_PA
@@ -1184,7 +1209,7 @@ impl Report {
         Some(u64::from_le_bytes(b.try_into().ok()?))
     }
 
-    /// The whole region the child shared under `tag` ([`Child::share_region`]).
+    /// The whole region the child shared under `tag` (`Child::share_region`).
     pub fn region(&self, tag: &str) -> Option<Vec<u8>> {
         let e = self
             .dir
@@ -1687,6 +1712,43 @@ mod tests {
             assert_eq!(r.ram_u32(0x1_0000_0040), Some(0xdead_beef));
         }
     );
+
+    /// A child leaves no core when it dies: its soft core limit is 0 though its parent's is not.
+    /// The parent first sets its own to 1 KiB, or to its hard limit where that is lower: not 0,
+    /// so the child's 0 is the harness's doing, and too small for a core of the parent's own.
+    #[cfg(unix)]
+    #[test]
+    fn a_child_leaves_no_core() {
+        sys::set_core_limit(1024);
+        run(
+            Expect::Death,
+            Options::default(),
+            module_path!(),
+            "a_child_leaves_no_core",
+            |t| {
+                t.op(&format!("core limit {:?}", sys::core_limit()));
+                abort()
+            },
+            |r| assert_eq!(r.died().op.as_deref(), Some("core limit Some(0)")),
+        );
+    }
+
+    /// A process started with [`no_core_at_spawn`] starts with a soft core limit of 0, though its
+    /// parent's is not: the parent first sets its own to 1 KiB, as `a_child_leaves_no_core` does,
+    /// and a process started without it keeps that.
+    #[cfg(unix)]
+    #[test]
+    fn a_process_started_to_leave_no_core_has_a_core_limit_of_0() {
+        sys::set_core_limit(1024);
+        let limit = |cmd: &mut Command| {
+            let out = cmd.args(["-c", "ulimit -S -c"]).output().unwrap();
+            String::from_utf8_lossy(&out.stdout).trim().to_owned()
+        };
+        assert_eq!(limit(no_core_at_spawn(&mut Command::new("/bin/sh"))), "0");
+        if sys::core_limit() != Some(0) {
+            assert_ne!(limit(&mut Command::new("/bin/sh")), "0");
+        }
+    }
 
     death_test!(
         /// A death under a held lock never lets a blocked second thread record
@@ -2227,7 +2289,7 @@ mod tests {
             let _ = recurse(0);
             return;
         }
-        let out = Command::new(std::env::current_exe().unwrap())
+        let out = no_core_at_spawn(&mut Command::new(std::env::current_exe().unwrap()))
             .args([
                 "core::testkit::death::tests::a_stack_overflow_without_the_harness_aborts",
                 "--exact",

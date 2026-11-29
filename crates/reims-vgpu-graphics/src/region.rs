@@ -1,17 +1,20 @@
 //! [`Region`]: the device's BAR 2, host memory the guest maps write-back, with the control rings
 //! at fixed offsets and the guest's allocations after them (`wire`).
 //!
-//! It is memory of the host's process: the platform's own where it gives the device some
-//! ([`Region::over`]; the Vulkan platform's, which it frees once the runtime holds no import of
-//! its pages: on Linux a shared mapping of a memfd of the library's, which every GPU imports,
-//! RADV through dma-bufs of its pages, and on macOS, or where the host gives no memfd, private
-//! memory of the library's), else memory of its own ([`Region::new`]), which its drop frees:
-//! private anonymous memory on Linux and macOS (`mmap` with `MAP_PRIVATE | MAP_ANONYMOUS`,
-//! `region/unix.rs`), committed private memory on Windows (`VirtualAlloc`, `region/windows.rs`).
-//! Either is handed out zeroed and takes a physical page only when something first touches it, so
-//! a page neither the guest nor the host has used costs no host memory; a GPU import that pins the
-//! region commits what it pins. The host maps it into the guest once, at the device's start, and it stays mapped, at the
-//! same address, until the device's end.
+//! It is memory of the host's process, made at the graphics device's start: the platform's own
+//! where it gives the device some ([`Region::over`]), which its holder frees as the region drops,
+//! else the region's own ([`Region::new`]), which its drop frees. On Linux the Vulkan platform
+//! gives a shared mapping of a memfd of the library's, sealed against growing and shrinking and
+//! registered in its backing table, so a GPU that takes no pointer to file pages (RADV) imports
+//! dma-bufs of the region's pages, and one that takes the pointer imports that
+//! (`reims_vgpu_vulkan::os::RegionMemory`). The region's own is private anonymous memory on Linux
+//! and macOS (`mmap` with `MAP_PRIVATE | MAP_ANONYMOUS`, `region/unix.rs`), the region on macOS
+//! and wherever the platform gives none, and committed private memory on Windows
+//! (`VirtualAlloc`, `region/windows.rs`). Each is handed out zeroed and takes a physical page only
+//! when something first touches it, so a page neither the guest nor the host has used costs no
+//! host memory; a GPU import that pins the region commits what it pins. The host maps it into the
+//! guest once, at the device's start, and it stays mapped, at the same address, until the
+//! device's end.
 //!
 //! **Guest writes.** The guest writes the region while the host reads it. The host reads the
 //! rings' counters and flags with atomic loads and stores at their offsets, and copies out what a

@@ -13,9 +13,9 @@
 //! - every struct the host writes starts with `struct_size` ([`sized`]);
 //! - every callback table has one `ctx` and one `destroy` ([`table`]).
 //!
-//! The exports are made over [`Plat`]: `VulkanPlatform`, natively on Linux and over MoltenVK on
-//! macOS (a build for development and tests); and core's testkit platform in this crate's unit
-//! tests, which then run the product's code.
+//! The exports are made over [`Plat`]: `RtPlatform`, over metal2vulkan-runtime, on the host's
+//! Vulkan driver on Linux and Windows and on Mesa's KosmicKrisp on macOS; and core's testkit
+//! platform in this crate's unit tests, which then run the product's code.
 
 // On the Vulkan platform, a debug build's proof that the runtime's types are `Send` and `Sync`
 // nests deeper than rustc's default limit of 128 (E0275).
@@ -51,10 +51,10 @@ pub use status::RvgStatus;
 #[global_allocator]
 static ALLOCATOR: tikv_jemallocator::Jemalloc = tikv_jemallocator::Jemalloc;
 
-/// The platform every handle is made on: the Vulkan platform, over metal2vulkan's runtime
-/// (architecture 2.2).
+/// The platform every handle is made on: the platform over metal2vulkan-runtime (architecture 2.2)
+/// (`reims_vgpu::DefaultPlatform`).
 #[cfg(not(test))]
-pub(crate) type Plat = reims_vgpu::VulkanPlatform;
+pub(crate) type Plat = reims_vgpu::DefaultPlatform;
 /// The platform every handle is made on: core's testkit platform in this crate's unit tests.
 #[cfg(test)]
 pub(crate) type Plat = reims_vgpu_vulkan::core::testkit::FakePlatform;

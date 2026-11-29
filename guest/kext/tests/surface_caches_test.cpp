@@ -26,7 +26,11 @@
 // the answer marks the header's clients for the host. The wire of the pages a deferral carried is
 // held while the host may read them, is the caller's once the block's pages are named or the
 // deferral refused, and goes with the entry wherever it goes. A block's SURFACE_PAGES carries its
-// surface's layout where it asks, and where it is cached on a device that asks nothing.
+// surface's layout where it asks, and where it is cached on a device that asks nothing. A
+// generation's refill record is written as the block is cached and at each read-write lock, and
+// asks one refill once the lock that moved the generation is let go (RgfxSurfaceRefill.hpp). A
+// CPU lock that sleeps for its block's release counts one lock wait on a release, the longest
+// kept, and a lock that sleeps for anything else counts none.
 #include "RgfxSurfaceCaches.hpp"
 
 #include <cstdio>
@@ -47,6 +51,104 @@ void check(bool ok, const char *what)
 constexpr uint64_t kSurface = 0x1000, kOther = 0x2000, kNotCached = 0x3000;
 constexpr uint64_t kBlock = 0x40000, kOtherBlock = 0x80000;
 constexpr uint32_t kId = 42, kOtherId = 43;
+
+// The refill record (RgfxSurfaceRefill.hpp): the kext writes it as it caches the block and at
+// each read-write lock, before the generation; the first use once the unlock seed moves past the
+// record's asks a refill and settles it, whatever filled the cache meanwhile; a use while the lock
+// is held or being taken asks nothing and leaves it owed; a GPU write asks once more; a newer
+// generation's record is left alone; an older one's is made anew, unsure with no lock held; and
+// without seeds it settles at once.
+void refillRecords()
+{
+	RgfxCachedSurface entries[2] = {};
+	RgfxCacheTable t = {entries, 0, 2};
+	uint64_t header[4] = {};
+	RgfxCachedSurface *c = rgfxCacheAdd(t, kSurface, kBlock, kId);
+	check(c != nullptr && c->refillAt == nullptr, "a cached surface with no header yet");
+	rgfxCacheNoteFirstRefill(*c, true, 5, 5);
+	check(rgfxCacheReadWriteLock(t, kSurface, true, 5) == 1, "a lock with no header writes none");
+	c->refillAt = &header[3];
+	auto record = [&] { return rgfxRefillRead(header[3]); };
+
+	// Cached with no lock held: unsure at generation 1; with one held: owed.
+	rgfxCacheNoteFirstRefill(*c, true, 5, 5);
+	check(record().gen == 1 && record().state == kRgfxRefillUnsure && record().unlockSeed == 5,
+	      "cached with no lock held: unsure");
+	rgfxCacheNoteFirstRefill(*c, true, 6, 5);
+	check(record().state == kRgfxRefillOwed && record().unlockSeed == 5,
+	      "cached with a lock held: owed");
+	rgfxCacheNoteFirstRefill(*c, false, 6, 5);
+	check(record().state == kRgfxRefillSettled, "with no seeds exported: settled");
+
+	// A read-write lock: owed at the unlock seed before it, the generation the new one.
+	check(rgfxCacheReadWriteLock(t, kSurface, true, 5) == 2, "a read-write lock: generation 2");
+	check(record().gen == 2 && record().state == kRgfxRefillOwed && record().unlockSeed == 5,
+	      "its record: owed at the unlock seed before it");
+	check(!rgfxRefillSettled(header[3], 2), "a use at generation 2 asks the kext");
+	// Named as the lock is taken (the seeds not yet moved), and while it is held: nothing asked.
+	RgfxRefillStep s = rgfxRefillStep(header[3], 2, true, 5, 5);
+	check(!s.refill && !s.write && s.midWrite, "named as the lock is taken: stays owed");
+	s = rgfxRefillStep(header[3], 2, true, 6, 5);
+	check(!s.refill && !s.write && s.midWrite, "named while it is held: stays owed");
+	// Its unlock: the first use asks the refill and settles it.
+	s = rgfxRefillStep(header[3], 2, true, 6, 6);
+	check(s.refill && s.write && !s.midWrite && rgfxRefillRead(s.word).gen == 2 &&
+	          rgfxRefillRead(s.word).state == kRgfxRefillSettled &&
+	          rgfxRefillRead(s.word).unlockSeed == 6,
+	      "the first use after the unlock asks the refill, and settles the record");
+	header[3] = s.word;
+	check(rgfxRefillSettled(header[3], 2), "the next asks nothing");
+	// A GPU write moves both seeds: the next use asks again.
+	check(!rgfxRefillSettled(rgfxRefillWord(2, kRgfxRefillOwed, 6), 2), "owed again");
+	s = rgfxRefillStep(rgfxRefillWord(2, kRgfxRefillOwed, 6), 2, true, 7, 7);
+	check(s.refill && rgfxRefillRead(s.word).state == kRgfxRefillSettled,
+	      "a use after a GPU write asks once more");
+	// Released, but held again as it is settled: the refill, owed at the new unlock seed.
+	s = rgfxRefillStep(rgfxRefillWord(2, kRgfxRefillOwed, 6), 2, true, 8, 7);
+	check(s.refill && rgfxRefillRead(s.word).state == kRgfxRefillOwed &&
+	          rgfxRefillRead(s.word).unlockSeed == 7,
+	      "a lock held again as it settles leaves it owed");
+
+	// Unsure: the next use asks the refill where the unlock seed moved, or settles it.
+	s = rgfxRefillStep(rgfxRefillWord(2, kRgfxRefillUnsure, 6), 2, true, 6, 6);
+	check(!s.refill && s.write && rgfxRefillRead(s.word).state == kRgfxRefillSettled,
+	      "unsure, nothing moved: settled");
+	s = rgfxRefillStep(rgfxRefillWord(2, kRgfxRefillUnsure, 6), 2, true, 7, 7);
+	check(s.refill && rgfxRefillRead(s.word).state == kRgfxRefillSettled,
+	      "unsure, the unlock seed moved: the refill");
+
+	// A newer generation's record (a lock moved it after the use read the generation): left
+	// alone, nothing asked; an older one's is made anew as the generation is named first.
+	check(rgfxRefillSettled(rgfxRefillWord(3, kRgfxRefillOwed, 6), 2), "a newer record: alone");
+	s = rgfxRefillStep(rgfxRefillWord(1, kRgfxRefillSettled, 6), 2, true, 6, 6);
+	check(!s.refill && s.write && !s.midWrite && rgfxRefillRead(s.word).gen == 2 &&
+	          rgfxRefillRead(s.word).state == kRgfxRefillUnsure,
+	      "an older record, no lock held: unsure");
+	s = rgfxRefillStep(rgfxRefillWord(1, kRgfxRefillSettled, 6), 2, true, 7, 6);
+	check(!s.refill && s.midWrite && rgfxRefillRead(s.word).state == kRgfxRefillOwed &&
+	          rgfxRefillRead(s.word).unlockSeed == 6,
+	      "an older record, a lock held: owed at the unlock seed now");
+	// Without seeds: settled at once.
+	s = rgfxRefillStep(rgfxRefillWord(2, kRgfxRefillOwed, 6), 2, false, 0, 0);
+	check(!s.refill && s.write && rgfxRefillRead(s.word).state == kRgfxRefillSettled,
+	      "no seeds: settled");
+	// The generation's low 30 bits, across their wrap.
+	const uint64_t top = (1ull << 30) - 1;
+	check(rgfxRefillRead(rgfxRefillWord(top, kRgfxRefillOwed, 1)).gen == top &&
+	          rgfxRefillRead(rgfxRefillWord(top + 1, kRgfxRefillOwed, 1)).gen == 0,
+	      "the generation's low 30 bits");
+	check(rgfxRefillSettled(rgfxRefillWord(top + 1, kRgfxRefillOwed, 1), top) &&
+	          !rgfxRefillSettled(rgfxRefillWord(top, kRgfxRefillSettled, 1), top + 1),
+	      "newer and older across the wrap");
+	check(!rgfxRefillSettled(rgfxRefillWord(2, kRgfxRefillOwed, 1), 2) &&
+	          rgfxRefillRead(rgfxRefillWord(2, kRgfxRefillOwed, 0xffffffffu)).unlockSeed ==
+	              0xffffffffu,
+	      "the unlock seed whole");
+	// The lock with no seeds exported writes a settled record.
+	check(rgfxCacheReadWriteLock(t, kSurface) == 3 && record().gen == 3 &&
+	          record().state == kRgfxRefillSettled,
+	      "a lock with no seeds: settled");
+}
 
 void dormancy()
 {
@@ -216,6 +318,28 @@ void room()
 	check(ok && t.count == t.capacity, "and every block held past the dormant ones");
 	check(rgfxCacheAdd(t, key, key << 12, static_cast<uint32_t>(key)) == nullptr,
 	      "past them, none");
+}
+
+// Where the kext grows the table (RGFX_FEATURE_SURFACE_CACHE_EVERY), it moves into a larger array
+// the caller gives, every state kept in order, and the old one goes back to the caller.
+void growth()
+{
+	RgfxCachedSurface first[2] = {}, larger[4] = {}, same[2] = {};
+	RgfxCacheTable t = {first, 0, 2};
+	check(rgfxCacheAdd(t, kSurface, kBlock, kId) != nullptr &&
+	          rgfxCacheAdd(t, kOther, kOtherBlock, kOtherId) != nullptr &&
+	          rgfxCacheAdd(t, 0x777, 0x7000, 7) == nullptr,
+	      "full at two");
+	check(rgfxCacheGrow(t, nullptr, 4) == nullptr && t.entries == first, "no memory, no growth");
+	check(rgfxCacheGrow(t, same, 2) == same && t.entries == first && t.capacity == 2,
+	      "no larger, no growth: the offered array goes back");
+	check(rgfxCacheGrow(t, larger, 4) == first && t.entries == larger && t.capacity == 4 &&
+	          t.count == 2,
+	      "grown: the old array goes back");
+	check(rgfxCacheFind(t, kSurface) == &larger[0] && rgfxCacheFind(t, kOther) == &larger[1] &&
+	          rgfxCacheAtBlock(t, kOtherBlock) == &larger[1],
+	      "every state kept, in order");
+	check(rgfxCacheAdd(t, 0x777, 0x7000, 7) == &larger[2], "room past the old capacity");
 }
 // A deferred block: gating, deferring, deferred, attached.
 void deferral()
@@ -863,51 +987,36 @@ void writeBack()
 	check(rgfxCacheWritingBack(t, &surfaceObject), "its pages are still to take the write-back");
 	check(!rgfxCacheWritingBack(t, &otherObject) && !rgfxCacheWritingBack(t, nullptr),
 	      "another surface's pages are not");
-	check(rgfxCacheNewBlockStep(true, 0) == kRgfxNewBlockWait, "a new block of it waits");
-	check(rgfxCacheNewBlockStep(true, 2000) == kRgfxNewBlockWait,
-	      "past a lock's 2 s, still: the release is answered once the buffers that used the cache "
-	      "finish");
-	check(rgfxCacheNewBlockStep(true, kRgfxWriteBackWaitMs - 1) == kRgfxNewBlockWait &&
-	          kRgfxWriteBackWaitMs == 10000,
-	      "until the release is late, as the kext counts it");
-	check(rgfxCacheNewBlockStep(true, kRgfxWriteBackWaitMs) == kRgfxNewBlockLate,
-	      "then it goes on, logged");
-	check(rgfxCacheNewBlockStep(false, 0) == kRgfxNewBlockMake &&
-	          rgfxCacheNewBlockStep(false, kRgfxWriteBackWaitMs) == kRgfxNewBlockMake,
+	check(rgfxCacheNewBlockStep(true, false) == kRgfxNewBlockWait, "a new block of it waits");
+	check(rgfxCacheNewBlockStep(true, false) == kRgfxNewBlockWait,
+	      "with no deadline: the release is answered once the buffers that used the cache finish, "
+	      "behind a pipeline's compile on the host as long as it takes");
+	check(rgfxCacheNewBlockStep(true, true) == kRgfxNewBlockLate,
+	      "a wait ended unanswered (the device stopped, the asker's process ending): it goes on, "
+	      "logged");
+	check(rgfxCacheNewBlockStep(false, false) == kRgfxNewBlockMake &&
+	          rgfxCacheNewBlockStep(false, true) == kRgfxNewBlockMake,
 	      "with no write-back pending, it is made");
 	// A CPU lock of the surface meanwhile, the bundle's copy-path locks among them, waits for the
-	// same answer as long: past it, it would read or write pages the copy then lands over.
+	// same answer, with no deadline: before it, it would read or write pages the copy then lands
+	// over.
 	check(rgfxCacheNext(t, kSurface, &offset, &mark) == kRgfxCacheWait,
 	      "a lock of the surface waits for the release");
-	check(rgfxCacheLockWaitMs(t, kSurface, 2000) == kRgfxWriteBackWaitMs,
-	      "as long as a new block waits for it, past the lock's 2 s");
-	check(rgfxCacheLockWaitMs(t, kSurface, kRgfxWriteBackWaitMs + 1) == kRgfxWriteBackWaitMs + 1,
-	      "never shorter than the lock's own wait");
-	check(rgfxCacheLockWaitMs(t, kOther, 2000) == 2000 &&
-	          rgfxCacheLockWaitMs(t, kNotCached, 2000) == 2000,
-	      "a surface with no release posted waits as the lock does");
+	check(rgfxCacheNext(t, kSurface, &offset, &mark) == kRgfxCacheWait,
+	      "and looks again at each wake until it is answered");
 	check(rgfxCacheReleased(t, kBlock, &map, &wire, &held) == kSurface &&
 	          !rgfxCacheWritingBack(t, &surfaceObject),
 	      "the release answered, the pages hold the cache: the new block is made");
-	check(rgfxCacheLockWaitMs(t, kSurface, 2000) == 2000, "and a lock waits as it does");
-	// A lock waiting for another lock's download waits as long as the download's answer, and
-	// that as long as a release's: a lock that went on at 2 s read pages without the GPU's
-	// writes, as the host's copy came later.
+	// A lock waiting for another lock's download waits for the download's answer, with no
+	// deadline: a lock that went on at 2 s read pages without the GPU's writes, as the host's copy
+	// came later.
 	c = rgfxCacheAdd(t, kSurface, kBlock, kId);
 	check(rgfxCacheNoteWrite(t, kSurface) &&
 	          rgfxCacheNext(t, kSurface, &offset, &mark) == kRgfxCacheDownload &&
 	          rgfxCacheNext(t, kSurface, &offset, &mark) == kRgfxCacheWait,
 	      "a second lock waits for the first's download");
-	check(rgfxCacheLockWaitMs(t, kSurface, 2000) == kRgfxWriteBackWaitMs,
-	      "as long as for a release, past the lock's 2 s");
-	check(rgfxCacheDownloadWaitMs(0, 2000) == kRgfxWriteBackWaitMs &&
-	          rgfxCacheDownloadWaitMs(1500, 2000) == kRgfxWriteBackWaitMs - 1500,
-	      "the download's own answer: what is left of that wait from the lock's start");
-	check(rgfxCacheDownloadWaitMs(kRgfxWriteBackWaitMs, 2000) == 0 &&
-	          rgfxCacheDownloadWaitMs(kRgfxWriteBackWaitMs + 7, 2000) == 0,
-	      "none left: the lock goes on without asking");
-	check(rgfxCacheDownloadWaitMs(100, kRgfxWriteBackWaitMs + 100) == kRgfxWriteBackWaitMs,
-	      "never shorter than the lock's own wait");
+	check(rgfxCacheNext(t, kSurface, &offset, &mark) == kRgfxCacheWait,
+	      "until the first's download is answered");
 	rgfxCacheDownloaded(t, kSurface, mark, true);
 	check(rgfxCacheReleased(t, kBlock, &map, &wire, &held) == 0 &&
 	          rgfxCacheBlockLetGo(t, kSurface, kBlock, false, &surfaceObject, &map, &wire, true) &&
@@ -1066,11 +1175,76 @@ void unheldReleases()
 	      "a held release taken again: nothing for the host to read, nothing counted");
 }
 
+// A CPU lock that sleeps for its block's release counts one lock wait on a release, from its
+// first sleep for it to its going on, however that ended, and the longest such wait is kept; a
+// lock that sleeps for another lock's download, or for none, counts nothing.
+void releaseLockWaits()
+{
+	RgfxCachedSurface entries[2] = {};
+	RgfxCacheTable t = {entries, 0, 2};
+	uint64_t offset = 0, mark = 0;
+	int surfaceObject = 0;
+	void *map = nullptr, *wire = nullptr;
+	RgfxReleaseLockWaits w = {};
+
+	RgfxCachedSurface *c = rgfxCacheAdd(t, kSurface, kBlock, kId);
+	check(rgfxCacheAdd(t, kOther, kOtherBlock, kOtherId) != nullptr, "another surface");
+	uint64_t since = 0;
+	rgfxReleaseWaitSleeps(t, kSurface, 100, &since);
+	rgfxReleaseWaitEnds(w, since, 150);
+	check(since == 0 && w.count == 0 && w.most == 0, "a held block's lock waits for no release");
+
+	// Another lock's download: a wait, not for a release.
+	check(rgfxCacheNoteWrite(t, kOther) &&
+	          rgfxCacheNext(t, kOther, &offset, &mark) == kRgfxCacheDownload &&
+	          rgfxCacheNext(t, kOther, &offset, &mark) == kRgfxCacheWait,
+	      "a second lock waits for the first one's download");
+	rgfxReleaseWaitSleeps(t, kOther, 200, &since);
+	rgfxReleaseWaitEnds(w, since, 900);
+	check(since == 0 && w.count == 0, "a wait for a download counts no release wait");
+	rgfxReleaseWaitSleeps(t, kNotCached, 200, &since);
+	check(since == 0, "a surface not cached waits for no release");
+
+	// Its block goes: a lock of it sleeps for the release's answer, maybe more than once, and
+	// counts one wait from its first sleep.
+	check(!rgfxCacheBlockLetGo(t, kSurface, kBlock, true, &surfaceObject, &map, &wire, true) &&
+	          c->releasing && rgfxCacheNext(t, kSurface, &offset, &mark) == kRgfxCacheWait,
+	      "a lock of a surface whose block's release is unanswered waits");
+	rgfxReleaseWaitSleeps(t, kSurface, 1000, &since);
+	rgfxReleaseWaitSleeps(t, kSurface, 1500, &since);
+	check(since == 1000, "the wait starts at its first sleep");
+	void *gotMap = nullptr, *gotWire = nullptr, *gotSurface = nullptr;
+	check(rgfxCacheReleased(t, kBlock, &gotMap, &gotWire, &gotSurface) == kSurface &&
+	          rgfxCacheNext(t, kSurface, &offset, &mark) == kRgfxCacheGoOn,
+	      "the answer: the lock goes on");
+	rgfxReleaseWaitEnds(w, since, 21000);
+	check(w.count == 1 && w.most == 20000, "one wait on a release, 20000 long");
+
+	// A shorter one counts and leaves the longest; one that ends as the device stops counts too.
+	rgfxReleaseWaitEnds(w, 5000, 6000);
+	check(w.count == 2 && w.most == 20000, "a shorter wait keeps the longest");
+	rgfxReleaseWaitEnds(w, 7000, 40000);
+	check(w.count == 3 && w.most == 33000, "a longer one, however it ended, is the longest");
+	rgfxReleaseWaitEnds(w, 9000, 8000);
+	check(w.count == 4 && w.most == 33000, "a clock that went back counts a wait of 0");
+	since = 0;
+	RgfxCachedSurface entries2[1] = {};
+	RgfxCacheTable z = {entries2, 0, 1};
+	RgfxCachedSurface *d = rgfxCacheAdd(z, kSurface, kBlock, kId);
+	check(!rgfxCacheBlockLetGo(z, kSurface, kBlock, true, &surfaceObject, &map, &wire, true) &&
+	          d->releasing,
+	      "a block released");
+	rgfxReleaseWaitSleeps(z, kSurface, 0, &since);
+	check(since != 0, "a wait that starts at time 0 is still a wait");
+}
+
 int main()
 {
+	releaseLockWaits();
 	layoutCarried();
 	askNaming();
 	unheldReleases();
+	growth();
 	RgfxCachedSurface entries[2] = {};
 	RgfxCacheTable t = {entries, 0, 2};
 	uint64_t offset = 0, mark = 0;
@@ -1166,6 +1340,7 @@ int main()
 	          wire == &memory,
 	      "a block let go with no release lets the cache, the surface and the wiring go at once");
 
+	refillRecords();
 	dormancy();
 	clients();
 	room();

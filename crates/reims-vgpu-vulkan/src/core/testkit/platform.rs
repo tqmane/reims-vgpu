@@ -19,7 +19,7 @@ use super::clock::VirtualClock;
 use super::faults::Faults;
 use super::impls::descriptor::TextureDescriptorModel;
 use super::impls::device::DeviceModel;
-use super::objects::{Fk, Model, TexDesc, World, kind};
+use super::objects::{FakeVariant, Fk, Model, TexDesc, World, kind};
 use super::script::Script;
 use super::threads::FakeThreads;
 use super::vm::FakeVm;
@@ -191,6 +191,7 @@ impl Platform for FakePlatform {
     type RateMapDescriptor = Fk<kind::RateMapDescriptor>;
     type RateMapLayerDescriptor = Fk<kind::RateMapLayerDescriptor>;
     type Clock = VirtualClock;
+    type DispatchVariant = FakeVariant;
 
     fn new_render_pass_descriptor(&self) -> Self::RenderPassDescriptor {
         self.fresh()
@@ -291,6 +292,15 @@ impl Platform for FakePlatform {
 
     fn threads(&self) -> &dyn Threads {
         &self.threads
+    }
+
+    /// Closes the world's stage fills, as the rt platform closes its live device's: a dispatch
+    /// held on one is refused at once, and none starts. Nothing runs on a GPU: nothing else to
+    /// stop, and true.
+    fn quiesce(&self, bound: std::time::Duration) -> bool {
+        let _ = bound;
+        self.world.stages().fills().close();
+        true
     }
 }
 

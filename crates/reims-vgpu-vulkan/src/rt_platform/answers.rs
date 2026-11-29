@@ -1,0 +1,802 @@
+//! The rt device's answers: its capabilities ([`caps`]) and its identity ([`identity()`]), from
+//! what Vulkan answers for its physical device ([`Facts`]) and rt's own device answers. Its
+//! memory's are the Vulkan platform's (`crate::gpu::identity`'s), read at the call.
+//!
+//! **Metal's answers, as the Vulkan platform gives them.** rt answers the device-level questions
+//! only where they depend on the device (`hasUnifiedMemory`, `supportsTextureSampleCount:`,
+//! `minimumLinearTextureAlignmentForPixelFormat:`, `minimumTextureBufferAlignmentForPixelFormat:`,
+//! `maxThreadgroupMemoryLength`);
+//! the rest of a Metal device's answers are the consumer's. So each is the Vulkan platform's answer where that answer is the platform's own
+//! (its stand-ins, `crate::gpu::caps::stand_in`, and its fixed answers), and otherwise Metal's
+//! answer on an Apple M3 Max, recorded on 2026-11-07 ([`metal`]), held to the
+//! device's Vulkan limits where one bounds it ([`caps`]). The guest's device info is made from
+//! them as from the Vulkan platform's (reims-vgpu's `graphics::device_info`), which caps the
+//! families and the features the graphics lane does not offer.
+//!
+//! **Where the device's facts decide them**, the answers are these:
+//! - the counts the runtime clamped to its device's descriptor and stage limits are Metal's here,
+//!   and the device's Vulkan limits bound only sizes, layers, threads and viewports;
+//! - `maxThreadgroupMemoryLength` is rt's (its `Device::max_threadgroup_memory_length`): the
+//!   device's `maxComputeSharedMemorySize` less the 4-byte vote word a kernel's
+//!   partial-threadgroups variant may take beside its threadgroup memory, rounded down to 16, and
+//!   at most Metal's 32 KiB. A guest that sizes its threadgroup memory by it runs its ragged
+//!   grids, which rt refuses past it. On a device of 32,768 bytes it is 32,752, where a Mac
+//!   answers 32,768; on a device of more it is Metal's 32,768;
+//! - `gpuCoreCount` is none: Vulkan reports no core count;
+//! - the families beyond `caps`' are their closure under containment
+//!   (`crate::gpu::identity::closed`), not the runtime's `supportsFamily:`;
+//! - the shader features of the runtime's family audit are Metal's answers where rt's translator
+//!   lowers them, Vulkan's feature where one decides them (BC compression, barycentrics, 32-bit
+//!   float filtering and MSAA), and no for what rt has none of (dynamic libraries, ray tracing);
+//! - `supportsFunctionPointers` is rt's (its `Device::supports_function_pointers`), whose compute
+//!   pipeline states make function handles and visible function tables
+//!   (`super::function_table`), and `supportsFunctionPointersFromRender` no: rt makes no render
+//!   stage's tables;
+//! - no sparse tile answers: rt has no sparse textures;
+//! - no rasterization rate map layer count (`max_rasterization_rate_layer_count` 0, and so the
+//!   identity's `largest_rasterization_rate_map_layer_count`): rt makes no rate map (its
+//!   `newRasterizationRateMapWithDescriptor:` refuses, `Unbuilt::RateMap`), so the guest's
+//!   `supportsRasterizationRateMapWithLayerCount:` answers no for every count, as a device that
+//!   supports none does, and never yes to a map that then comes back nil;
+//! - a vertex amplification count of one ([`VERTEX_AMPLIFICATION_COUNT`]).
+//! - `maxBufferLength` is rt's [`MAX_BUFFER_LENGTH`](metal2vulkan_runtime::MAX_BUFFER_LENGTH), and
+//!   `maxArgumentBufferSamplerCount` the indices of rt's sampler class;
+//! - the linear texture alignments (the device's, an IOSurface's, a linear texture's) are the
+//!   largest of rt's `minimumLinearTextureAlignmentForPixelFormat:` answers, as the runtime's were
+//!   the largest of its, and BGRA8's is rt's;
+//! - `minimumTextureBufferAlignmentForPixelFormat:` of each format Metal answers it of is rt's
+//!   (its `Device::minimum_texture_buffer_alignment`: the device's texel-buffer offset alignment
+//!   for the format's texel, which rt's `Buffer::new_texture` holds a texture buffer's offset to),
+//!   so a guest that places a texture buffer by the answer is not refused. A format rt makes
+//!   textures of but no texture buffer of answers the largest of rt's answers, never 0, which a
+//!   guest may divide by: a texture buffer of it is rt's refusal at any offset.
+//!
+//! A feature answered here that rt does not build yet is refused where the guest uses it (a
+//! pipeline of it is rt's `Gap`), counted (`super::unbuilt`).
+
+use std::sync::Arc;
+
+use ash::vk;
+
+use crate::core::platform::caps::{
+    DeviceCaps, FAMILIES, FEATURE_SETS, Flags, FormatAnswers, IdentityCaps, IdentityFlags,
+    IdentitySizes, Limits, SDK_FAMILIES, SDK_PIXEL_FORMATS, TEXTURE_BUFFER_FORMATS,
+};
+use crate::core::platform::types::{MtlSize, SizeAndAlign};
+use crate::core::raise::Raise;
+use crate::gpu::caps::{METAL_LINEAR_ALIGNMENT, stand_in};
+use crate::gpu::identity;
+
+/// Metal's answers on an Apple M3 Max (macOS 27.0.1, recorded 2026-11-07), which the rt device
+/// answers but where the module's docs say otherwise.
+pub mod metal {
+    use crate::core::platform::caps::{Flags, Limits};
+
+    /// `maxThreadsPerThreadgroup`, each dimension.
+    pub const MAX_THREADS_PER_THREADGROUP: u64 = 1024;
+    /// `supportsPrimitiveType:` of the raw values 0 to 4, the public ones.
+    pub const PUBLIC_PRIMITIVE_TYPES: u64 = 5;
+
+    /// The device's counts.
+    pub const LIMITS: Limits = Limits {
+        device_linear_texture_alignment_bytes: 16,
+        iosurface_read_only_texture_alignment_bytes: 16,
+        iosurface_texture_alignment_bytes: 16,
+        linear_texture_alignment_bytes: 16,
+        max_compute_buffers: 31,
+        max_compute_local_memory_sizes: 31,
+        max_compute_samplers: 16,
+        max_compute_textures: 128,
+        max_compute_threadgroup_memory: 65536,
+        max_compute_threadgroup_memory_alignment_bytes: 16,
+        max_fragment_buffers: 31,
+        max_fragment_samplers: 16,
+        max_fragment_textures: 128,
+        max_predicated_nesting_depth: 4_294_967_295,
+        max_rasterization_rate_layer_count: 2,
+        max_texture_height_2d: 16384,
+        max_texture_layers: 2048,
+        max_texture_width_2d: 16384,
+        max_threadgroup_memory_length: 32768,
+        max_tile_buffers: 31,
+        max_tile_samplers: 16,
+        max_tile_textures: 128,
+        max_total_compute_threads_per_threadgroup: 1024,
+        max_vertex_buffers: 31,
+        max_vertex_samplers: 16,
+        max_vertex_textures: 128,
+        max_viewport_count: 16,
+    };
+
+    /// The device's flags.
+    pub const FLAGS: Flags = Flags {
+        are_raster_order_groups_supported: true,
+        is_depth24_stencil8_pixel_format_supported: false,
+        is_framebuffer_read_supported: true,
+        is_large_mrt_supported: true,
+        is_rgb10a2_gamma_supported: true,
+        supports_buffer_with_address_ranges: true,
+        supports_buffer_with_iosurface: true,
+        supports_command_buffer_jump: true,
+        supports_compute_compressed_texture_write: false,
+        supports_conditional_load_store: true,
+        supports_dynamic_attribute_stride: true,
+        supports_extended_xr10_formats: true,
+        supports_float16_bcubic_filtering: true,
+        supports_heap_with_address_ranges: true,
+        supports_image_blocks: true,
+        supports_memory_order_atomics: true,
+        supports_native_hardware_fp16: true,
+        supports_non_square_tile_shaders: true,
+        supports_programmable_sample_positions: true,
+        supports_resource_detach_backing: true,
+        supports_shared_texture_handles: true,
+        supports_simd_reduction: true,
+        supports_simd_shuffle_and_fill: true,
+        supports_texture_2d_multisample_array: true,
+        supports_tile_shaders: true,
+    };
+
+    /// `supportsTextureWriteRoundingMode:` of each of core's `WRITE_ROUNDING_MODES`
+    /// (`crate::core::platform::caps::WRITE_ROUNDING_MODES`).
+    pub const WRITE_ROUNDING_MODES: [bool; 2] = [true, true];
+    /// `argumentBuffersSupport`: `MTLArgumentBuffersTier2`.
+    pub const ARGUMENT_BUFFERS_TIER: u64 = 1;
+    /// `readWriteTextureSupport`: `MTLReadWriteTextureTier2`.
+    pub const READ_WRITE_TEXTURE_TIER: u64 = 2;
+}
+
+/// What the rt platform reads of its device's physical device from Vulkan and rt, once, as the
+/// device is made: what its answers depend on beyond Metal's. Not `Debug`: Vulkan's limits are
+/// not.
+#[derive(Clone)]
+pub struct Facts {
+    /// `deviceName`.
+    pub name: String,
+    /// The device's registry ID, the platform's ([`registry_id`]).
+    pub registry_id: u64,
+    /// `vendorID`.
+    pub vendor_id: u32,
+    /// `deviceID`.
+    pub device_id: u32,
+    /// `pipelineCacheUUID`.
+    pub pipeline_cache_uuid: [u8; vk::UUID_SIZE],
+    /// The device's limits.
+    pub limits: vk::PhysicalDeviceLimits,
+    /// `shaderFloat16`, which rt's floor reads.
+    pub float16: bool,
+    /// rt's `hasUnifiedMemory`.
+    pub unified_memory: bool,
+    /// rt's `supportsTextureSampleCount:` of each of core's sample counts
+    /// ([`SAMPLE_COUNTS`](crate::core::platform::caps::SAMPLE_COUNTS)).
+    pub sample_counts: [bool; 4],
+    /// `textureCompressionBC`.
+    pub bc: bool,
+    /// Whether rt enabled `VK_KHR_fragment_shader_barycentric`.
+    pub barycentrics: bool,
+    /// Whether the device filters `R32G32B32A32_SFLOAT` linearly in an optimal image.
+    pub float32_filtering: bool,
+    /// Whether the device renders `R32G32B32A32_SFLOAT` at 4 samples.
+    pub float32_msaa: bool,
+    /// The bytes of its device-local memory heaps, summed.
+    pub device_local: u64,
+    /// The host's page size.
+    pub page_size: u64,
+    /// rt's `heapBufferSizeAndAlignWithLength:options:` of a page of Private storage.
+    pub heap_buffer_page_private: SizeAndAlign,
+    /// The largest of rt's `minimumLinearTextureAlignmentForPixelFormat:` answers of the SDK's
+    /// pixel formats, and Metal's 16 where every one is smaller.
+    pub linear_alignment_largest: u64,
+    /// rt's `minimumLinearTextureAlignmentForPixelFormat:` of BGRA8; none where rt refuses it.
+    pub linear_alignment_bgra8: Option<u64>,
+    /// rt's floor's `maxIndirectCommandsTokenCount`, where the device enables
+    /// `VK_EXT_device_generated_commands` (`super::icb`); none where it does not.
+    pub indirect_tokens: Option<u32>,
+    /// rt's `supportsFunctionPointers`: whether its compute pipeline states make function handles
+    /// and visible function tables (`super::function_table`).
+    pub function_pointers: bool,
+    /// rt's `maxThreadgroupMemoryLength` (its `Device::max_threadgroup_memory_length`).
+    pub max_threadgroup_memory_length: u32,
+}
+
+/// The registry ID the rt platform gives the device of `uuid`, its `deviceUUID`: its two halves'
+/// little-endian words, exclusive-or'ed. Stable across processes and boots for one device and
+/// driver, as Metal's `registryID` is for one GPU.
+pub fn registry_id(uuid: &[u8; vk::UUID_SIZE]) -> u64 {
+    let (low, high) = uuid.split_at(8);
+    let word = |half: &[u8]| u64::from_le_bytes(<[u8; 8]>::try_from(half).unwrap_or_default());
+    word(low) ^ word(high)
+}
+
+/// `maxArgumentBufferSamplerCount`: the indices of rt's sampler class, each of which a sampler
+/// state an argument buffer names takes.
+fn sampler_count() -> u64 {
+    let range = metal2vulkan_runtime::IndexClass::Sampler.range();
+    u64::from(range.end.saturating_sub(range.start))
+}
+
+/// `maxVertexAmplificationCount`, and so the identity's `largest_vertex_amplification_count`:
+/// one. rt draws one view (a pipeline of a larger maximum count is its refusal,
+/// `rt-refused-gap`, and an encoder's `setVertexAmplificationCount:viewMappings:` of more than
+/// one mapping `Unbuilt`), so the guest's `supportsVertexAmplificationCount:` answers no above
+/// one, as a device that amplifies nothing does, and never yes to a count whose pipeline then
+/// comes back nil. Metal answers 2 on the M3 Max.
+pub const VERTEX_AMPLIFICATION_COUNT: u64 = 1;
+
+/// `x` at most `bound`, a Vulkan limit.
+fn held(x: u64, bound: u32) -> u64 {
+    x.min(u64::from(bound))
+}
+
+/// The selector of a linear alignment's query.
+const LINEAR_ALIGNMENT: &str = "minimumLinearTextureAlignmentForPixelFormat:";
+
+/// The raise of `minimumLinearTextureAlignmentForPixelFormat:` of BGRA8 where rt refuses it.
+fn bgra8_refused() -> Raise {
+    Raise::platform(LINEAR_ALIGNMENT).with_detail("metal2vulkan-runtime refused BGRA8Unorm")
+}
+
+/// The device's capabilities: Metal's answers ([`metal`]), held to `facts`' Vulkan limits where
+/// one bounds them, with the Vulkan platform's own answers where they are its own (the module
+/// docs).
+///
+/// - The Vulkan limits: 2D sizes to `maxImageDimension2D`, layers to `maxImageArrayLayers`, a
+///   threadgroup's threads to `maxComputeWorkGroupSize` and `maxComputeWorkGroupInvocations`,
+///   viewports to `maxViewports`.
+/// - rt's: `maxThreadgroupMemoryLength` ([`Facts::max_threadgroup_memory_length`]), the device's
+///   `maxComputeSharedMemorySize` less rt's vote word, at most Metal's (the module docs).
+/// - The Vulkan platform's own: no buffer or heap over address ranges and no detach of a
+///   resource's backing, which it does not build; the stand-ins; `supportsNativeHardwareFP16` as
+///   the device's `shaderFloat16`.
+/// - rt's linear alignments: the device's, an IOSurface's and a linear texture's alignment are the
+///   largest of every format's ([`Facts::linear_alignment_largest`]), and
+///   `minimumLinearTextureAlignmentForPixelFormat:` of BGRA8 rt's
+///   ([`Facts::linear_alignment_bgra8`]), raised where rt refuses it. So a guest that lays a
+///   linear texture out by the device's alignment lays it as the device rounds rows.
+/// - rt's: no rasterization rate map layer (`max_rasterization_rate_layer_count` 0), as rt makes
+///   no rate map (the module docs).
+/// - rt's: the heap buffer query of a page of Private storage
+///   ([`Facts::heap_buffer_page_private`]), Metal's answer on every device: the length unrounded,
+///   at a multiple of 256 bytes.
+pub fn caps(facts: &Facts) -> Arc<DeviceCaps> {
+    let v = &facts.limits;
+    let total = held(
+        metal::LIMITS.max_total_compute_threads_per_threadgroup,
+        v.max_compute_work_group_invocations,
+    );
+    let [width, height, depth] = v
+        .max_compute_work_group_size
+        .map(|bound| held(metal::MAX_THREADS_PER_THREADGROUP, bound).min(total));
+    let limits = Limits {
+        max_texture_height_2d: held(
+            metal::LIMITS.max_texture_height_2d,
+            v.max_image_dimension2_d,
+        ),
+        max_texture_width_2d: held(metal::LIMITS.max_texture_width_2d, v.max_image_dimension2_d),
+        max_texture_layers: held(metal::LIMITS.max_texture_layers, v.max_image_array_layers),
+        max_threadgroup_memory_length: u64::from(facts.max_threadgroup_memory_length),
+        max_total_compute_threads_per_threadgroup: total,
+        max_viewport_count: held(metal::LIMITS.max_viewport_count, v.max_viewports),
+        device_linear_texture_alignment_bytes: facts.linear_alignment_largest,
+        iosurface_read_only_texture_alignment_bytes: facts.linear_alignment_largest,
+        iosurface_texture_alignment_bytes: facts.linear_alignment_largest,
+        linear_texture_alignment_bytes: facts.linear_alignment_largest,
+        max_rasterization_rate_layer_count: 0,
+        ..metal::LIMITS
+    };
+    let flags = Flags {
+        is_rgb10a2_gamma_supported: stand_in::RGB10A2_GAMMA,
+        supports_buffer_with_address_ranges: false,
+        supports_extended_xr10_formats: stand_in::EXTENDED_XR10_FORMATS,
+        supports_float16_bcubic_filtering: stand_in::FLOAT16_BCUBIC_FILTERING,
+        supports_heap_with_address_ranges: false,
+        supports_image_blocks: stand_in::IMAGE_BLOCKS,
+        supports_native_hardware_fp16: facts.float16,
+        supports_non_square_tile_shaders: stand_in::TILE_SHADERS,
+        supports_resource_detach_backing: false,
+        supports_texture_2d_multisample_array: stand_in::TEXTURE_2D_MULTISAMPLE_ARRAY,
+        supports_tile_shaders: stand_in::TILE_SHADERS,
+        ..metal::FLAGS
+    };
+    let primitive_type = |t: u64| match t.checked_sub(metal::PUBLIC_PRIMITIVE_TYPES) {
+        None => true,
+        Some(private) => usize::try_from(private)
+            .ok()
+            .and_then(|at| stand_in::PRIVATE_PRIMITIVE_TYPES.get(at).copied())
+            .unwrap_or(false),
+    };
+    Arc::new(DeviceCaps {
+        name: Some(facts.name.clone()),
+        registry_id: facts.registry_id,
+        gpu_core_count: None,
+        max_threads_per_threadgroup: MtlSize::new(width, height, depth),
+        max_vertex_amplification_count: VERTEX_AMPLIFICATION_COUNT,
+        limits,
+        flags,
+        sample_counts: facts.sample_counts.map(Ok),
+        primitive_types: std::array::from_fn(|t| {
+            Ok(primitive_type(u64::try_from(t).unwrap_or(u64::MAX)))
+        }),
+        families: stand_in::FAMILIES.map(Ok),
+        write_rounding_modes: metal::WRITE_ROUNDING_MODES.map(Ok),
+        heap_buffer_page_private: Ok(facts.heap_buffer_page_private),
+        min_linear_alignment_bgra8: facts.linear_alignment_bgra8.ok_or_else(bgra8_refused),
+    })
+}
+
+/// The device's identity and the answers beyond [`caps`] (`GpuDevice::identity_caps`): the
+/// families `caps` claims and every family they contain, the feature sets of those, the
+/// architecture's name as the Vulkan platform makes it, each SDK format's alignments
+/// (`linear` answers rt's `minimumLinearTextureAlignmentForPixelFormat:` of a raw format, `None`
+/// where rt makes no texture of it; `texel` rt's `minimumTextureBufferAlignmentForPixelFormat:`,
+/// `None` where rt makes no texture buffer of it), the sizes and the flags (the module docs).
+///
+/// A format of [`TEXTURE_BUFFER_FORMATS`] answers `texel`'s alignment. Where `texel` answers none
+/// of it but `linear` answers, it answers the largest of `texel`'s answers of those formats
+/// (Metal's 16 where `texel` answers none of them): never 0, which a guest may divide by. Any
+/// other format answers none, as before: Metal asserts at it, or rt makes no texture of it.
+pub fn identity(
+    facts: &Facts,
+    caps: &DeviceCaps,
+    linear: impl Fn(u64) -> Option<u64>,
+    texel: impl Fn(u64) -> Option<u64>,
+) -> IdentityCaps {
+    let mut claimed = [false; 20];
+    for (&family, answer) in FAMILIES.iter().zip(&caps.families) {
+        if let Some(at) = SDK_FAMILIES.iter().position(|&f| f == family) {
+            claimed[at] = matches!(answer, Ok(true));
+        }
+    }
+    let families = identity::closed(claimed);
+    let texel_largest = (TEXTURE_BUFFER_FORMATS.iter())
+        .filter_map(|&format| texel(format))
+        .max()
+        .unwrap_or(METAL_LINEAR_ALIGNMENT);
+    let [
+        feature_profile,
+        half_fp_config,
+        single_fp_config,
+        double_fp_config,
+    ] = identity::driver_sizes(facts.registry_id);
+    IdentityCaps {
+        families: families.map(Some),
+        feature_sets: FEATURE_SETS.map(|set| Some(identity::feature_set(set, &families))),
+        counter_sampling: [None; 5],
+        architecture_name: Some(identity::architecture_name(
+            facts.vendor_id,
+            facts.device_id,
+            facts.pipeline_cache_uuid,
+        )),
+        formats: SDK_PIXEL_FORMATS
+            .iter()
+            .map(|&format| {
+                let linear_alignment = linear(format);
+                let texture_buffer_alignment = match TEXTURE_BUFFER_FORMATS.contains(&format) {
+                    true => texel(format).or(linear_alignment.map(|_| texel_largest)),
+                    false => None,
+                };
+                FormatAnswers {
+                    format,
+                    texture_buffer_alignment,
+                    linear_alignment,
+                    sparse_tiles: None,
+                }
+            })
+            .collect(),
+        sizes: IdentitySizes {
+            recommended_max_working_set_size: Some(facts.device_local),
+            max_buffer_length: Some(metal2vulkan_runtime::MAX_BUFFER_LENGTH),
+            max_argument_buffer_sampler_count: Some(sampler_count()),
+            argument_buffers_support: Some(metal::ARGUMENT_BUFFERS_TIER),
+            read_write_texture_support: Some(metal::READ_WRITE_TEXTURE_TIER),
+            largest_vertex_amplification_count: Some(caps.max_vertex_amplification_count),
+            largest_rasterization_rate_map_layer_count: Some(
+                caps.limits.max_rasterization_rate_layer_count,
+            ),
+            feature_profile,
+            half_fp_config,
+            single_fp_config,
+            double_fp_config,
+            ..IdentitySizes::default()
+        },
+        flags: IdentityFlags {
+            has_unified_memory: Some(facts.unified_memory),
+            supports_32bit_float_filtering: Some(facts.float32_filtering),
+            supports_32bit_msaa: Some(facts.float32_msaa),
+            supports_query_texture_lod: Some(true),
+            supports_bc_texture_compression: Some(facts.bc),
+            supports_pull_model_interpolation: Some(true),
+            are_barycentric_coords_supported: Some(facts.barycentrics),
+            supports_shader_barycentric_coordinates: Some(facts.barycentrics),
+            supports_dynamic_libraries: Some(false),
+            supports_render_dynamic_libraries: Some(false),
+            supports_raytracing: Some(false),
+            supports_function_pointers: Some(facts.function_pointers),
+            supports_function_pointers_from_render: Some(false),
+            supports_raytracing_from_render: Some(false),
+            ..IdentityFlags::default()
+        },
+    }
+}
+
+#[cfg(test)]
+pub(crate) mod tests {
+    use super::*;
+
+    /// Facts of a device with Metal's limits or more, and every feature.
+    pub(crate) fn roomy() -> Facts {
+        Facts {
+            name: "a GPU".to_owned(),
+            registry_id: 7,
+            vendor_id: 0x1002,
+            device_id: 0x15bf,
+            pipeline_cache_uuid: [0xab; vk::UUID_SIZE],
+            limits: vk::PhysicalDeviceLimits {
+                max_image_dimension2_d: 32768,
+                max_image_array_layers: 8192,
+                max_compute_shared_memory_size: 65536,
+                max_compute_work_group_invocations: 1024,
+                max_compute_work_group_size: [1024, 1024, 1024],
+                max_viewports: 16,
+                ..vk::PhysicalDeviceLimits::default()
+            },
+            float16: true,
+            unified_memory: true,
+            sample_counts: [true, true, true, false],
+            bc: true,
+            barycentrics: true,
+            float32_filtering: true,
+            float32_msaa: true,
+            device_local: 8 << 30,
+            page_size: 4096,
+            heap_buffer_page_private: SizeAndAlign {
+                size: 4096,
+                align: 256,
+            },
+            linear_alignment_largest: 16,
+            linear_alignment_bgra8: Some(16),
+            indirect_tokens: Some(128),
+            function_pointers: true,
+            max_threadgroup_memory_length: 32768,
+        }
+    }
+
+    /// On a device of Metal's limits or more, the counts are Metal's but the rate map layers, of
+    /// which rt makes none, the flags Metal's but the Vulkan platform's own, and the heap buffer
+    /// query answers rt's of the page.
+    #[test]
+    fn a_roomy_device_answers_metal_s_counts() {
+        let caps = caps(&roomy());
+        assert_eq!(
+            caps.limits,
+            Limits {
+                max_rasterization_rate_layer_count: 0,
+                ..metal::LIMITS
+            }
+        );
+        assert_eq!(
+            caps.max_threads_per_threadgroup,
+            MtlSize::new(1024, 1024, 1024)
+        );
+        assert_eq!(caps.name.as_deref(), Some("a GPU"));
+        assert_eq!(caps.gpu_core_count, None);
+        let f = caps.flags;
+        assert!(!f.supports_buffer_with_address_ranges);
+        assert!(!f.supports_heap_with_address_ranges);
+        assert!(!f.supports_resource_detach_backing);
+        assert!(!f.is_depth24_stencil8_pixel_format_supported);
+        assert!(f.is_framebuffer_read_supported && f.supports_native_hardware_fp16);
+        assert_eq!(
+            caps.sample_counts.clone().map(Result::unwrap),
+            [true, true, true, false]
+        );
+        let primitives: Vec<bool> = (caps.primitive_types.iter())
+            .map(|t| *t.as_ref().unwrap())
+            .collect();
+        assert_eq!(primitives, [[true; 9].as_slice(), &[false]].concat());
+        assert_eq!(
+            caps.heap_buffer_page_private(crate::core::raise::OnFault::Die),
+            Ok(SizeAndAlign {
+                size: 4096,
+                align: 256
+            })
+        );
+        assert_eq!(caps.min_linear_alignment_bgra8(), Ok(16));
+    }
+
+    /// A device's Vulkan limits bound the sizes, layers, threads and viewports it answers; no fp16
+    /// arithmetic answers no native fp16.
+    #[test]
+    fn vulkan_limits_bound_the_answers() {
+        let mut facts = roomy();
+        facts.limits.max_image_dimension2_d = 8192;
+        facts.limits.max_image_array_layers = 256;
+        facts.limits.max_compute_work_group_invocations = 512;
+        facts.limits.max_compute_work_group_size = [1024, 1024, 64];
+        facts.limits.max_viewports = 1;
+        facts.float16 = false;
+        let caps = caps(&facts);
+        let l = caps.limits;
+        assert_eq!(
+            (l.max_texture_width_2d, l.max_texture_height_2d),
+            (8192, 8192)
+        );
+        assert_eq!(l.max_texture_layers, 256);
+        assert_eq!(l.max_total_compute_threads_per_threadgroup, 512);
+        assert_eq!(caps.max_threads_per_threadgroup, MtlSize::new(512, 512, 64));
+        assert_eq!(l.max_viewport_count, 1);
+        assert_eq!(l.max_fragment_textures, metal::LIMITS.max_fragment_textures);
+        assert!(!caps.flags.supports_native_hardware_fp16);
+    }
+
+    /// Facts of a device below Metal's limits, with none of the features the facts may lack: the
+    /// limits `vulkan_limits_bound_the_answers` reads, 16 KiB of shared memory, rt's linear
+    /// alignment of 256 and none of BGRA8.
+    fn tight() -> Facts {
+        let mut facts = roomy();
+        facts.name = "a tight GPU".to_owned();
+        facts.limits.max_image_dimension2_d = 8192;
+        facts.limits.max_image_array_layers = 256;
+        facts.limits.max_compute_shared_memory_size = 16384;
+        facts.limits.max_compute_work_group_invocations = 512;
+        facts.limits.max_compute_work_group_size = [1024, 1024, 64];
+        facts.limits.max_viewports = 1;
+        facts.float16 = false;
+        facts.unified_memory = false;
+        facts.bc = false;
+        facts.barycentrics = false;
+        facts.float32_filtering = false;
+        facts.float32_msaa = false;
+        facts.linear_alignment_largest = 256;
+        facts.linear_alignment_bgra8 = None;
+        facts.indirect_tokens = None;
+        facts.function_pointers = false;
+        facts.max_threadgroup_memory_length = 16368;
+        facts
+    }
+
+    /// Metal's answers on the M3 Max are the probes' values: 31 compute buffers, 64 KiB of
+    /// compute threadgroup memory, predicates nested to `u32::MAX`, tile shaders, ordered
+    /// atomics, and no compressed texture writes from compute (an Apple M4 answers yes).
+    #[test]
+    fn metal_s_answers_are_the_probes() {
+        assert_eq!(metal::LIMITS.max_compute_buffers, 31);
+        assert_eq!(metal::LIMITS.max_compute_threadgroup_memory, 65536);
+        assert_eq!(
+            metal::LIMITS.max_predicated_nesting_depth,
+            u64::from(u32::MAX)
+        );
+        let f = metal::FLAGS;
+        assert_eq!(
+            (
+                f.supports_tile_shaders,
+                f.supports_memory_order_atomics,
+                f.supports_compute_compressed_texture_write
+            ),
+            (true, true, false)
+        );
+    }
+
+    /// The answers no document describes are Metal's on every device: a compute function's
+    /// threadgroup memory, large MRT, conditional loads and stores, and no compressed texture
+    /// writes from compute.
+    #[test]
+    fn the_undocumented_answers_are_metal_s_on_every_device() {
+        for facts in [roomy(), tight()] {
+            let caps = caps(&facts);
+            let (l, f, name) = (caps.limits, caps.flags, &facts.name);
+            assert_eq!(
+                l.max_compute_threadgroup_memory,
+                metal::LIMITS.max_compute_threadgroup_memory,
+                "{name}"
+            );
+            assert_eq!(
+                f.is_large_mrt_supported,
+                metal::FLAGS.is_large_mrt_supported,
+                "{name}"
+            );
+            assert_eq!(
+                f.supports_compute_compressed_texture_write,
+                metal::FLAGS.supports_compute_compressed_texture_write,
+                "{name}"
+            );
+            assert_eq!(
+                f.supports_conditional_load_store,
+                metal::FLAGS.supports_conditional_load_store,
+                "{name}"
+            );
+        }
+    }
+
+    /// Command predication answers Metal's on every device: command buffer jumps, and
+    /// predicates nested to `u32::MAX`.
+    #[test]
+    fn predication_answers_metal_s_on_every_device() {
+        for facts in [roomy(), tight()] {
+            let caps = caps(&facts);
+            let name = &facts.name;
+            assert!(caps.flags.supports_command_buffer_jump, "{name}");
+            assert_eq!(
+                caps.limits.max_predicated_nesting_depth,
+                u64::from(u32::MAX),
+                "{name}"
+            );
+        }
+    }
+
+    /// Ordered atomics, bicubic filtering of half-float textures and gamma RGB10A2 answer yes on
+    /// every device: ordered atomics follow the Vulkan memory model at device scope, which rt's
+    /// floor requires of every device it makes (`vulkanMemoryModel` and
+    /// `vulkanMemoryModelDeviceScope`).
+    #[test]
+    fn atomics_bicubic_filtering_and_gamma_answer_yes_on_every_device() {
+        for facts in [roomy(), tight()] {
+            let f = caps(&facts).flags;
+            let name = &facts.name;
+            assert!(f.supports_memory_order_atomics, "{name}");
+            assert!(f.supports_float16_bcubic_filtering, "{name}");
+            assert!(f.is_rgb10a2_gamma_supported, "{name}");
+        }
+    }
+
+    /// `maxThreadgroupMemoryLength` is rt's answer, not Metal's held to the device's shared
+    /// memory: on a device of 32,768 bytes, where rt answers 32,752, the guest is told 32,752,
+    /// where a Mac and Metal's 32 KiB held to the limit answer 32,768; on one of 16,384 bytes,
+    /// 16,368; on one of more than 32 KiB, Metal's 32,768.
+    #[test]
+    fn threadgroup_memory_is_rt_s_answer() {
+        for (shared, rt_answer) in [(32768, 32752), (16384, 16368), (65536, 32768)] {
+            let mut facts = roomy();
+            facts.limits.max_compute_shared_memory_size = shared;
+            facts.max_threadgroup_memory_length = rt_answer;
+            let told = caps(&facts).limits.max_threadgroup_memory_length;
+            assert_eq!(told, u64::from(rt_answer), "{shared} bytes");
+        }
+        assert_eq!(metal::LIMITS.max_threadgroup_memory_length, 32768);
+    }
+
+    /// The linear texture alignments are the largest of rt's per-format answers, and BGRA8's is
+    /// rt's: a refused one raises.
+    #[test]
+    fn the_linear_alignments_are_rt_s() {
+        let mut facts = roomy();
+        facts.linear_alignment_largest = 256;
+        facts.linear_alignment_bgra8 = Some(128);
+        let answered = caps(&facts);
+        let l = answered.limits;
+        let all = [
+            l.device_linear_texture_alignment_bytes,
+            l.iosurface_read_only_texture_alignment_bytes,
+            l.iosurface_texture_alignment_bytes,
+            l.linear_texture_alignment_bytes,
+        ];
+        assert_eq!(all, [256; 4]);
+        assert_eq!(answered.min_linear_alignment_bgra8, Ok(128));
+        facts.linear_alignment_bgra8 = None;
+        assert_eq!(
+            caps(&facts).min_linear_alignment_bgra8,
+            Err(bgra8_refused())
+        );
+    }
+
+    /// The identity claims the families caps claims and those they contain, their feature sets,
+    /// none of what rt lacks, and each format's alignments as rt answers them.
+    #[test]
+    fn the_identity_claims_the_families_caps_contain() {
+        let facts = roomy();
+        let caps = caps(&facts);
+        let id = identity(
+            &facts,
+            &caps,
+            |format| (format == 80).then_some(64),
+            |format| (format == 80).then_some(4),
+        );
+        let claimed: Vec<i64> = (SDK_FAMILIES.iter().zip(id.families))
+            .filter_map(|(&f, yes)| (yes == Some(true)).then_some(f))
+            .collect();
+        assert_eq!(
+            claimed,
+            [
+                1001, 1002, 1003, 1004, 1005, 1006, 1007, 1008, 1009, 2001, 2002, 3001, 3002, 3003,
+                5001
+            ]
+        );
+        assert!(id.feature_sets.iter().all(Option::is_some));
+        let bgra8 = id.formats.iter().find(|f| f.format == 80).unwrap();
+        assert_eq!(
+            (
+                bgra8.texture_buffer_alignment,
+                bgra8.linear_alignment,
+                bgra8.sparse_tiles
+            ),
+            (Some(4), Some(64), None)
+        );
+        let rgba8 = id.formats.iter().find(|f| f.format == 70).unwrap();
+        assert_eq!(
+            (rgba8.texture_buffer_alignment, rgba8.linear_alignment),
+            (None, None)
+        );
+        assert_eq!(id.formats.len(), SDK_PIXEL_FORMATS.len());
+        assert_eq!(id.flags.supports_raytracing, Some(false));
+        assert_eq!(id.flags.supports_dynamic_libraries, Some(false));
+        assert_eq!(id.flags.supports_function_pointers, Some(true));
+        assert_eq!(id.flags.supports_function_pointers_from_render, Some(false));
+        assert_eq!(id.flags.has_unified_memory, Some(true));
+        assert_eq!(id.sizes.max_buffer_length, Some(1 << 31));
+        assert_eq!(id.sizes.max_argument_buffer_sampler_count, Some(3999));
+        let rate_map_layers = id.sizes.largest_rasterization_rate_map_layer_count;
+        assert_eq!(rate_map_layers, Some(0));
+        assert_eq!(
+            id.architecture_name.as_deref(),
+            Some("vulkan_1002_15bf_abababababababababababababababab")
+        );
+    }
+
+    /// `supportsFunctionPointers` is rt's answer, on every device, and the render stages' no.
+    #[test]
+    fn function_pointers_are_rt_s_answer() {
+        for answer in [true, false] {
+            let facts = Facts {
+                function_pointers: answer,
+                ..roomy()
+            };
+            let id = identity(&facts, &caps(&facts), |_| None, |_| None);
+            assert_eq!(id.flags.supports_function_pointers, Some(answer));
+            assert_eq!(id.flags.supports_function_pointers_from_render, Some(false));
+        }
+    }
+
+    /// The device amplifies one view, as rt draws: `maxVertexAmplificationCount` and the identity's
+    /// largest count `supportsVertexAmplificationCount:` takes are one, below Metal's 2.
+    #[test]
+    fn vertex_amplification_answers_one_view() {
+        let facts = roomy();
+        let caps = caps(&facts);
+        assert_eq!(caps.max_vertex_amplification_count, 1);
+        let id = identity(&facts, &caps, |_| None, |_| None);
+        assert_eq!(id.sizes.largest_vertex_amplification_count, Some(1));
+    }
+
+    /// A texture-buffer format answers rt's texture-buffer alignment of it; one rt makes textures
+    /// of but no texture buffer of, the largest of rt's answers, never 0 (Metal's 16 where rt
+    /// answers none); a format Metal answers no texture-buffer alignment of, none, whatever rt
+    /// answers.
+    #[test]
+    fn the_texture_buffer_alignments_are_rt_s() {
+        let facts = roomy();
+        let caps = caps(&facts);
+        let linear = |format: u64| matches!(format, 70 | 80 | 115 | 252).then_some(64);
+        let texel = |format: u64| match format {
+            80 => Some(4),
+            125 => Some(16),
+            252 => Some(4),
+            _ => None,
+        };
+        let answer = |id: &IdentityCaps, format: u64| {
+            let answers = id.formats.iter().find(|f| f.format == format).unwrap();
+            answers.texture_buffer_alignment
+        };
+        let id = identity(&facts, &caps, linear, texel);
+        assert_eq!(answer(&id, 80), Some(4));
+        assert_eq!(answer(&id, 125), Some(16));
+        assert_eq!(answer(&id, 115), Some(16));
+        assert_eq!(answer(&id, 70), Some(16));
+        assert_eq!(answer(&id, 252), None);
+        assert_eq!(answer(&id, 10), None);
+        let id = identity(&facts, &caps, linear, |_| None);
+        assert_eq!(answer(&id, 80), Some(METAL_LINEAR_ALIGNMENT));
+        assert_eq!(answer(&id, 125), None);
+    }
+
+    /// The registry ID folds the UUID's halves, so two devices of UUIDs that differ in either half
+    /// differ.
+    #[test]
+    fn the_registry_id_folds_the_uuid() {
+        let mut uuid = [0u8; vk::UUID_SIZE];
+        uuid[0] = 1;
+        uuid[8] = 2;
+        assert_eq!(registry_id(&uuid), 3);
+        uuid[15] = 0x80;
+        assert_eq!(registry_id(&uuid), 3 | 0x80 << 56);
+    }
+}

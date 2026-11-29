@@ -151,6 +151,16 @@ void RgfxEncoder::prependCommitOrder(const RgfxSurfaceOrderWait *waits, size_t c
 	std::memcpy(at + RGFX_OP_BODY_OFFSET, waits, count * sizeof(RgfxSurfaceOrderWait));
 }
 
+void RgfxEncoder::prependUploadsWritten(const RgfxUploadWritten *written, size_t count)
+{
+	if (count == 0)
+		return;
+	const size_t len = RGFX_OP_BODY_OFFSET + count * sizeof(RgfxUploadWritten);
+	uint8_t *at = prependRoom(len);
+	putHeader(at, RGFX_OP_UPLOADS_WRITTEN, len);
+	std::memcpy(at + RGFX_OP_BODY_OFFSET, written, count * sizeof(RgfxUploadWritten));
+}
+
 bool RgfxEncoder::prependGuestTimes()
 {
 	if (!m_timesPending)
@@ -342,6 +352,15 @@ void RgfxEncoder::videoDecodeH265(const RgfxVideoOpDecodeH265 &body, const uint8
 	RgfxVideoOpDecodeH265 b = body;
 	b.parameter_sets_size = size;
 	appendVideoDecode(RGFX_OP_VIDEO_DECODE_H265, &b, sizeof(b), parameterSets, size);
+}
+
+void RgfxEncoder::videoEncode(uint16_t tag, const RgfxVideoOpEncode &body,
+                              const RgfxVideoEncodeSettings *settings)
+{
+	RgfxVideoOpEncode b = body;
+	b.settings_size = settings != nullptr ? sizeof(*settings) : 0;
+	appendVideoDecode(tag, &b, sizeof(b), reinterpret_cast<const uint8_t *>(settings),
+	                  b.settings_size);
 }
 
 void RgfxEncoder::appendVideoDecode(uint16_t tag, const void *body, size_t n,

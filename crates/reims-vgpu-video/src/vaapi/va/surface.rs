@@ -1,6 +1,16 @@
 //! Decode surfaces: a pool of surfaces of one format and size, lent out
 //! one at a time, and their readback into caller-provided planes. 8-bit
-//! 4:2:0 is NV12, and 10-bit 4:2:0 is P010.
+//! 4:2:0 is NV12, 10-bit 4:2:0 is P010 and 12-bit P012, each of two planes
+//! read back as they are; the range extensions' 4:2:2 and 4:4:4 are packed
+//! in one plane (YUY2, Y210, Y212; XYUV, Y410, Y412), whose frames are split
+//! into two planes as they are read back
+//! ([`SurfaceReadBack::copy_packed_to`]).
+//!
+//! A pool makes a surface only when one is asked of it and none is free
+//! ([`SurfacePool::get`]), so it holds no more surfaces than were lent at
+//! once: a decoder's pool starts with none (`Context::new_decoder`), and one
+//! whose every picture is decoded into a target over the caller's memory
+//! ([`SurfacePool::lend_target`]) makes none.
 //!
 //! A frame's wait for its decode, and the staged copy back's run after it,
 //! end at one deadline (`super::wait`). Past it the pool is stalled: that
@@ -9,15 +19,24 @@
 //! memory and the decoder's context once the decoder lets it go
 //! ([`end_context`]), is kept until the GPU is done with every one of its
 //! surfaces.
+//!
+//! On Windows a pool's surfaces are Direct3D 12 textures of ours that the
+//! driver takes as their resources (`shared_surfaces`, `super::d3d12`), so
+//! that the plane draws can read what decodes into them; where the adapter's
+//! device makes no such texture or the driver takes none, they are the
+//! driver's own, as on Linux.
 
 use std::sync::{Arc, OnceLock};
 use std::time::Duration;
 
+use crate::core::backend::Chroma;
 use crate::core::runtime::MonoTime;
 use crate::core::sync::{Mutex, MutexGuard};
 
 use super::caps::{Config, Context, Entrypoint, Profile};
-use super::display::{Display, Error, check};
+#[cfg(windows)]
+use super::d3d12::{CopyError, SharedTexture};
+use super::display::{Display, Error, Teardown, check};
 use super::export::{self, SurfaceExport};
 use super::ffi;
 use super::image::{self, Image};
@@ -26,6 +45,12 @@ use super::target::{Target, TargetFormat, TargetShape};
 use super::vpp_ffi as vpp;
 use super::wait::{self, Unfinished, Work};
 
+#[cfg(test)]
+mod lazy;
+#[cfg(test)]
+#[cfg(windows)]
+mod shared;
+
 /// The most surfaces a pool makes. A DPB holds 16 frames at most (A.3.1),
 /// so the rest are the current picture and frames the caller holds; past
 /// this many, a caller that never drops its frames gets an error rather
@@ -33,7 +58,7 @@ use super::wait::{self, Unfinished, Work};
 const MAX_SURFACES: usize = 48;
 
 /// What a pool's surfaces hold: 4:2:0 in two planes, luma then
-/// interleaved Cb/Cr.
+/// interleaved Cb/Cr, or 4:2:2 or 4:4:4 packed in one (va_fourcc.h's layouts).
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub(crate) enum SurfaceFormat {
     /// 8-bit samples (`VA_FOURCC_NV12`).
@@ -41,6 +66,30 @@ pub(crate) enum SurfaceFormat {
     /// 10-bit samples in the top bits of little-endian 16-bit words
     /// (`VA_FOURCC_P010`).
     P010,
+    /// 12-bit samples in the top bits of little-endian 16-bit words, as P010
+    /// (`VA_FOURCC_P012`). HEVC Main 12's.
+    P012,
+    /// 8-bit 4:2:2 in one plane, four bytes for two pixels: Y0, Cb, Y1, Cr,
+    /// in that order in memory (`VA_FOURCC_YUY2`). HEVC Main 4:2:2 10's at 8
+    /// bits.
+    Yuy2,
+    /// 10-bit 4:2:2 as YUY2, each sample in the top bits of a little-endian
+    /// 16-bit word (`VA_FOURCC_Y210`). HEVC Main 4:2:2 10's.
+    Y210,
+    /// 12-bit 4:2:2 as Y210 (`VA_FOURCC_Y212`). HEVC Main 4:2:2 12's.
+    Y212,
+    /// 8-bit 4:4:4 in one plane, four bytes a pixel: Cr, Cb, Y and one
+    /// unused, in that order in memory (`VA_FOURCC_XYUV`, ffmpeg's `VUYX`).
+    /// HEVC Main 4:4:4's.
+    Xyuv,
+    /// 10-bit 4:4:4 in one plane, a little-endian 32-bit word a pixel: Cb in
+    /// its bits 0 to 9, Y in 10 to 19, Cr in 20 to 29, and 2 of alpha
+    /// (`VA_FOURCC_Y410`). HEVC Main 4:4:4 10's.
+    Y410,
+    /// 12-bit 4:4:4 in one plane, four little-endian 16-bit words a pixel,
+    /// each sample in their top bits: Cb, Y, Cr and alpha, in that order in
+    /// memory (`VA_FOURCC_Y412`). HEVC Main 4:4:4 12's.
+    Y412,
 }
 
 impl SurfaceFormat {
@@ -49,6 +98,13 @@ impl SurfaceFormat {
         match self {
             Self::Nv12 => ffi::VA_RT_FORMAT_YUV420,
             Self::P010 => ffi::VA_RT_FORMAT_YUV420_10,
+            Self::P012 => ffi::VA_RT_FORMAT_YUV420_12,
+            Self::Yuy2 => ffi::VA_RT_FORMAT_YUV422,
+            Self::Y210 => ffi::VA_RT_FORMAT_YUV422_10,
+            Self::Y212 => ffi::VA_RT_FORMAT_YUV422_12,
+            Self::Xyuv => ffi::VA_RT_FORMAT_YUV444,
+            Self::Y410 => ffi::VA_RT_FORMAT_YUV444_10,
+            Self::Y412 => ffi::VA_RT_FORMAT_YUV444_12,
         }
     }
 
@@ -56,22 +112,66 @@ impl SurfaceFormat {
         match self {
             Self::Nv12 => ffi::VA_FOURCC_NV12,
             Self::P010 => ffi::VA_FOURCC_P010,
+            Self::P012 => ffi::VA_FOURCC_P012,
+            Self::Yuy2 => ffi::VA_FOURCC_YUY2,
+            Self::Y210 => ffi::VA_FOURCC_Y210,
+            Self::Y212 => ffi::VA_FOURCC_Y212,
+            Self::Xyuv => ffi::VA_FOURCC_XYUV,
+            Self::Y410 => ffi::VA_FOURCC_Y410,
+            Self::Y412 => ffi::VA_FOURCC_Y412,
         }
     }
 
-    /// Bits a pixel takes, over both planes.
+    /// Bits a pixel takes, over its planes.
     pub(crate) fn bits_per_pixel(self) -> u32 {
         match self {
             Self::Nv12 => 12,
-            Self::P010 => 24,
+            Self::P010 | Self::P012 => 24,
+            Self::Yuy2 => 16,
+            Self::Y210 | Self::Y212 | Self::Xyuv | Self::Y410 => 32,
+            Self::Y412 => 64,
         }
     }
 
-    /// The bytes one sample takes.
+    /// The bytes one sample takes as it is read back into two planes: one at 8 bits, two
+    /// deeper.
     pub(crate) fn bytes_per_sample(self) -> usize {
+        if self.bit_depth() == 8 { 1 } else { 2 }
+    }
+
+    /// The bytes a pixel takes in its first plane: a luma sample, or a packed pixel's.
+    pub(crate) fn first_plane_bytes_per_pixel(self) -> usize {
         match self {
             Self::Nv12 => 1,
-            Self::P010 => 2,
+            Self::P010 | Self::P012 | Self::Yuy2 => 2,
+            Self::Y210 | Self::Y212 | Self::Xyuv | Self::Y410 => 4,
+            Self::Y412 => 8,
+        }
+    }
+
+    /// Its planes: luma and chroma, or one of packed pixels.
+    pub(crate) fn planes(self) -> u32 {
+        match self {
+            Self::Nv12 | Self::P010 | Self::P012 => 2,
+            Self::Yuy2 | Self::Y210 | Self::Y212 | Self::Xyuv | Self::Y410 | Self::Y412 => 1,
+        }
+    }
+
+    /// How its chroma is sampled.
+    pub(crate) fn chroma(self) -> Chroma {
+        match self {
+            Self::Nv12 | Self::P010 | Self::P012 => Chroma::Yuv420,
+            Self::Yuy2 | Self::Y210 | Self::Y212 => Chroma::Yuv422,
+            Self::Xyuv | Self::Y410 | Self::Y412 => Chroma::Yuv444,
+        }
+    }
+
+    /// The bits a sample holds.
+    pub(crate) fn bit_depth(self) -> u8 {
+        match self {
+            Self::Nv12 | Self::Yuy2 | Self::Xyuv => 8,
+            Self::P010 | Self::Y210 | Self::Y410 => 10,
+            Self::P012 | Self::Y212 | Self::Y412 => 12,
         }
     }
 
@@ -80,11 +180,21 @@ impl SurfaceFormat {
         match self {
             Self::Nv12 => "NV12",
             Self::P010 => "P010",
+            Self::P012 => "P012",
+            Self::Yuy2 => "YUY2",
+            Self::Y210 => "Y210",
+            Self::Y212 => "Y212",
+            Self::Xyuv => "XYUV",
+            Self::Y410 => "Y410",
+            Self::Y412 => "Y412",
         }
     }
 }
 
-/// A pool of surfaces of one format and coded size.
+/// A pool of surfaces of one format and coded size. On Windows a decoder's context holds its
+/// pool too, and is kept with it once let go, for a decoder of its shape
+/// (`Context::new_decoder`).
+#[cfg_attr(windows, derive(Clone))]
 pub(crate) struct SurfacePool {
     inner: Arc<PoolInner>,
 }
@@ -99,6 +209,7 @@ struct PoolInner {
     times: Mutex<ReadbackTimes>,
     /// The image [`Surface::copy_to`] copies through, made on first use:
     /// `None` until then, `Some(None)` where the driver makes none.
+    #[cfg(unix)]
     copy_image: Mutex<Option<Option<Image>>>,
     /// The video-processing context [`Surface::copy_to`] copies a target through, made on first
     /// use: `None` until then, `Some(None)` where the driver makes none.
@@ -109,12 +220,39 @@ struct PoolInner {
     /// Each surface's export as dma-bufs, made at its first frame asked
     /// so ([`Surface::export`]) and kept while the pool lives.
     exports: Mutex<Vec<(ffi::VASurfaceID, Arc<SurfaceExport>)>>,
+    /// On Windows, the shared texture each surface is, where the pool made
+    /// it of one ([`shared_surfaces`]), kept while the pool lives and let
+    /// go behind its surfaces' destruction.
+    #[cfg(windows)]
+    textures: Mutex<Vec<(ffi::VASurfaceID, Arc<SharedTexture>)>>,
 }
 
+#[derive(Debug, Default)]
 struct PoolState {
     /// Every surface the pool made, lent or not.
     all: Vec<ffi::VASurfaceID>,
     free: Vec<ffi::VASurfaceID>,
+}
+
+impl PoolState {
+    /// A surface to lend: the one freed last, where one is free; else one `make` makes, given
+    /// how many the pool made before it, where that is fewer than [`MAX_SURFACES`]; else
+    /// [`Error::OutOfSurfaces`]. A surface made is the pool's from then on; a make that fails
+    /// leaves the pool as it was.
+    fn take_or_make(
+        &mut self,
+        make: impl FnOnce(usize) -> Result<ffi::VASurfaceID, Error>,
+    ) -> Result<ffi::VASurfaceID, Error> {
+        if let Some(id) = self.free.pop() {
+            return Ok(id);
+        }
+        if self.all.len() >= MAX_SURFACES {
+            return Err(Error::OutOfSurfaces);
+        }
+        let id = make(self.all.len())?;
+        self.all.push(id);
+        Ok(id)
+    }
 }
 
 /// How frames are read back (`super::readback`): staged through host
@@ -134,20 +272,27 @@ impl Drop for PoolInner {
         // The processing context goes before the surfaces it wrote into.
         drop(self.processing.get_mut().take());
         let mut all = std::mem::take(&mut self.state.get_mut().all);
+        // The textures the surfaces are go after them.
+        #[cfg(windows)]
+        let textures = std::mem::take(self.textures.get_mut());
         if !all.is_empty() {
             let count = i32::try_from(all.len()).unwrap_or(0);
             // SAFETY: every surface was made by vaCreateSurfaces on this
             // display, and none is lent, since each lent Surface holds the
             // pool; destroyed once, here, behind every call on them.
-            self.display.release(move |raw| unsafe {
-                ffi::vaDestroySurfaces(raw, all.as_mut_ptr(), count);
-            });
+            self.display
+                .release_teardown(Teardown::Surfaces, move |raw| unsafe {
+                    ffi::vaDestroySurfaces(raw, all.as_mut_ptr(), count);
+                    #[cfg(windows)]
+                    drop(textures);
+                });
         }
     }
 }
 
 impl SurfacePool {
-    /// Makes `count` surfaces of `format`, `width` by `height`.
+    /// A pool of surfaces of `format`, `width` by `height`, with `count` of them made now: none
+    /// for a pool that makes each as it is asked for one ([`Self::get`]).
     pub(crate) fn new(
         display: &Display,
         format: SurfaceFormat,
@@ -160,19 +305,22 @@ impl SurfacePool {
             format,
             width,
             height,
-            state: Mutex::new(PoolState {
-                all: Vec::new(),
-                free: Vec::new(),
-            }),
+            state: Mutex::new(PoolState::default()),
             readback: Mutex::new(Readback::Unknown),
             times: Mutex::new(ReadbackTimes::default()),
+            #[cfg(unix)]
             copy_image: Mutex::new(None),
             processing: Mutex::new(None),
             stalled: OnceLock::new(),
             exports: Mutex::new(Vec::new()),
+            #[cfg(windows)]
+            textures: Mutex::new(Vec::new()),
         });
-        let made = create_surfaces(display, format, width, height, count)?;
-        {
+        if count > 0 {
+            #[cfg(unix)]
+            let made = create_surfaces(display, format, width, height, count)?;
+            #[cfg(windows)]
+            let made = shared_surfaces(&inner, count)?;
             let mut state = inner.state.lock();
             state.all.extend(&made);
             state.free.extend(made.iter().rev());
@@ -185,24 +333,32 @@ impl SurfacePool {
         self.inner.state.lock().all.clone()
     }
 
-    /// A free surface, making one more when none is free; none from a
-    /// stalled pool.
+    /// How many surfaces the pool made, lent or not.
+    #[cfg(test)]
+    pub(crate) fn made(&self) -> usize {
+        self.inner.state.lock().all.len()
+    }
+
+    /// A free surface, making one more when none is free (`PoolState::take_or_make`); none from
+    /// a stalled pool.
     pub(crate) fn get(&self) -> Result<Surface, Error> {
         self.inner.stalled()?;
-        let mut state = self.inner.state.lock();
-        let id = match state.free.pop() {
-            Some(id) => id,
-            None => {
-                if state.all.len() >= MAX_SURFACES {
-                    return Err(Error::OutOfSurfaces);
-                }
-                let inner = &self.inner;
-                let made =
-                    create_surfaces(&inner.display, inner.format, inner.width, inner.height, 1)?;
-                state.all.extend(&made);
-                made[0]
-            }
-        };
+        let inner = &self.inner;
+        let id = inner.state.lock().take_or_make(|made_before| {
+            #[cfg(unix)]
+            let _ = made_before;
+            #[cfg(unix)]
+            let made = create_surfaces(&inner.display, inner.format, inner.width, inner.height, 1)?;
+            // On Windows, of the kind the pool's first surface is: shared where it could be made
+            // so, else the driver's own (`shared_surfaces`).
+            #[cfg(windows)]
+            let made = if made_before == 0 || !inner.textures.lock().is_empty() {
+                shared_surfaces(inner, 1)?
+            } else {
+                create_surfaces(&inner.display, inner.format, inner.width, inner.height, 1)?
+            };
+            Ok(made[0])
+        })?;
         Ok(Surface {
             id,
             pool: self.inner.clone(),
@@ -216,7 +372,7 @@ impl SurfacePool {
         let inner = &self.inner;
         let shape = target.shape();
         let fits = target.is_on(&inner.display)
-            && shape.format == TargetFormat::of(inner.format)
+            && TargetFormat::of(inner.format) == Some(shape.format)
             && shape.coded == (inner.width, inner.height)
             && inner.stalled().is_ok();
         fits.then(|| Surface {
@@ -226,12 +382,34 @@ impl SurfacePool {
         })
     }
 
-    /// The format and coded size of its surfaces, which a decode's target is asked for.
-    pub(crate) fn shape(&self) -> TargetShape {
-        TargetShape {
-            format: TargetFormat::of(self.inner.format),
+    /// The format and coded size of its surfaces, which a decode's target is asked for; `None`
+    /// for a format no target is of.
+    pub(crate) fn shape(&self) -> Option<TargetShape> {
+        Some(TargetShape {
+            format: TargetFormat::of(self.inner.format)?,
             coded: (self.inner.width, self.inner.height),
+        })
+    }
+
+    /// Whether the pool is stalled (module docs).
+    #[cfg(windows)]
+    pub(crate) fn is_stalled(&self) -> bool {
+        self.inner.stalled.get().is_some()
+    }
+
+    /// Readies the pool to be kept with its decoder's context for a decoder of its shape
+    /// (`Context`'s drop): `false`, with nothing done, where it is stalled, which no decoder is
+    /// to decode into again; else `true`, its video-processing context let go first, which as a
+    /// context living on the display would keep what is kept there from ever being destroyed
+    /// (`Display::release_teardown`).
+    #[cfg(windows)]
+    pub(crate) fn ready_to_keep(&self) -> bool {
+        if self.is_stalled() {
+            return false;
         }
+        let processing = self.inner.processing.lock().take();
+        drop(processing);
+        true
     }
 }
 
@@ -268,6 +446,25 @@ thread_local! {
     /// memory of the test's own (`super::target_probe`), in place of one the driver allocates.
     pub(crate) static MAKE_SURFACE: std::cell::RefCell<Option<MakeSurface>> =
         const { std::cell::RefCell::new(None) };
+
+    /// The surfaces a decoder's pool made on this thread makes with its context, which are the
+    /// context's render targets, for tests that compare such a pool with one that makes each
+    /// surface as a picture needs one: none where unset, as for every decoder's pool
+    /// ([`made_with_context`]).
+    pub(crate) static UP_FRONT: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+/// The surfaces a decoder's pool makes with its context (`Context::new_decoder`): none, each
+/// made as a picture needs one ([`SurfacePool::get`]); in tests, as many as `UP_FRONT` says.
+pub(crate) fn made_with_context() -> usize {
+    #[cfg(test)]
+    {
+        UP_FRONT.with(std::cell::Cell::get)
+    }
+    #[cfg(not(test))]
+    {
+        0
+    }
 }
 
 fn create_surfaces(
@@ -315,6 +512,131 @@ fn create_surfaces(
         })?,
     )?;
     Ok(ids)
+}
+
+/// `count` surfaces of `pool`'s format and size, on Windows: each a texture
+/// of the display's Direct3D 12 device that the driver takes as its resource
+/// (`super::d3d12`), so that the plane draws can read what decodes into it;
+/// or, where the device makes no such texture or the driver takes none,
+/// surfaces of the driver's own, as on Linux, with why at info once a process
+/// (`kind`).
+#[cfg(windows)]
+fn shared_surfaces(pool: &PoolInner, count: usize) -> Result<Vec<ffi::VASurfaceID>, Error> {
+    let display = &pool.display;
+    let (format, width, height) = (pool.format, pool.width, pool.height);
+    let own = |why: String| {
+        log::info!(
+            kind:% = why;
+            "{} {width}x{height} surfaces are the driver's own, not shared: {why}",
+            format.name()
+        );
+        create_surfaces(display, format, width, height, count)
+    };
+    let device = match display.d3d12() {
+        Ok(device) => device,
+        Err(why) => return own(format!("no Direct3D 12 device: {why}")),
+    };
+    let mut made = Vec::with_capacity(count);
+    for _ in 0..count {
+        let imported = device
+            .shared_texture(format, width, height)
+            .map_err(Error::Unsupported)
+            .and_then(|texture| {
+                Ok((
+                    import_texture(display, format, width, height, &texture)?,
+                    texture,
+                ))
+            });
+        match imported {
+            Ok((id, texture)) => {
+                made.push(id);
+                pool.textures.lock().push((id, Arc::new(texture)));
+            }
+            Err(error @ Error::Stalled(_)) => return Err(error),
+            Err(why) if made.is_empty() => return own(format!("a shared texture: {why}")),
+            Err(why) => return Err(why),
+        }
+    }
+    Ok(made)
+}
+
+/// Whether the driver takes a Direct3D 12 resource as the surface of an
+/// H.264 or HEVC decode (`VA_SURFACE_ATTRIB_MEM_TYPE_D3D12_RESOURCE` among
+/// the memory types of H.264 High's or HEVC Main's decode surfaces), the one
+/// way a pool hands it a texture ([`import_texture`]): `Err` where a decode's
+/// surfaces list memory types without it, so that the display, and with it
+/// the hardware's decodes, are refused. A driver that decodes neither is
+/// refused by its caps, not here.
+#[cfg(windows)]
+pub(super) fn takes_resources(display: &Display) -> Result<(), Error> {
+    let mut without = None;
+    for profile in [Profile::H264_HIGH, Profile::HEVC_MAIN] {
+        let Ok(surfaces) = display.surface_capabilities(profile, Entrypoint::VLD) else {
+            continue;
+        };
+        let types = surfaces.memory_types.unwrap_or(0);
+        if types & ffi::VA_SURFACE_ATTRIB_MEM_TYPE_D3D12_RESOURCE != 0 {
+            return Ok(());
+        }
+        without = Some(types);
+    }
+    match without {
+        Some(types) => Err(Error::Unsupported(format!(
+            "a Direct3D 12 resource as a decode's surface: its memory types are {types:#010x}, \
+             without VA_SURFACE_ATTRIB_MEM_TYPE_D3D12_RESOURCE"
+        ))),
+        None => Ok(()),
+    }
+}
+
+/// A surface of `format`, `width` by `height`, that the driver makes over
+/// `texture`'s resource (`VA_SURFACE_ATTRIB_MEM_TYPE_D3D12_RESOURCE`), never
+/// by an NT handle, whose import adds a charge to the process's GPU memory
+/// counters that never comes down (`super::d3d12`).
+#[cfg(windows)]
+fn import_texture(
+    display: &Display,
+    format: SurfaceFormat,
+    width: u32,
+    height: u32,
+    texture: &SharedTexture,
+) -> Result<ffi::VASurfaceID, Error> {
+    let mut resources = [texture.raw_resource()];
+    let mut attributes = [ffi::VASurfaceAttrib::zeroed(); 3];
+    attributes[0].type_ = ffi::VASurfaceAttribPixelFormat;
+    attributes[0].value.type_ = ffi::VAGenericValueTypeInteger;
+    attributes[0].value.value.i = i32::from_ne_bytes(format.fourcc().to_ne_bytes());
+    attributes[1].type_ = ffi::VASurfaceAttribMemoryType;
+    attributes[1].value.type_ = ffi::VAGenericValueTypeInteger;
+    attributes[1].value.value.i =
+        i32::from_ne_bytes(ffi::VA_SURFACE_ATTRIB_MEM_TYPE_D3D12_RESOURCE.to_ne_bytes());
+    attributes[2].type_ = ffi::VASurfaceAttribExternalBufferDescriptor;
+    attributes[2].value.type_ = ffi::VAGenericValueTypePointer;
+    attributes[2].value.value.p = resources.as_mut_ptr().cast();
+    for attribute in &mut attributes {
+        attribute.flags = ffi::VA_SURFACE_ATTRIB_SETTABLE;
+    }
+    let mut id = ffi::VA_INVALID_SURFACE;
+    check(
+        "vaCreateSurfaces",
+        // SAFETY: `id` holds one entry; the attributes are valid, the
+        // descriptor points at one resource of the adapter's Direct3D 12
+        // device, the driver's own (`super::d3d12`), which the texture keeps
+        // and the surface takes a reference of.
+        display.call(|raw| unsafe {
+            ffi::vaCreateSurfaces(
+                raw,
+                format.rt_format(),
+                width,
+                height,
+                &mut id,
+                1,
+                attributes.as_mut_ptr(),
+                3,
+            )
+        })?,
+    )?;
+    Ok(id)
 }
 
 /// A surface on loan from its pool, back in the pool when dropped; or a target over the caller's
@@ -385,6 +707,7 @@ enum Release {
     /// it drops.
     Derived(Image),
     /// A read of a decode surface's own dma-buf, to end.
+    #[cfg(unix)]
     EndRead(std::os::fd::RawFd),
 }
 
@@ -416,51 +739,127 @@ impl SurfaceReadBack<'_> {
         uv_stride: usize,
     ) -> Result<(), Error> {
         let pool = &self.surface.pool;
+        if pool.format.planes() != 2 {
+            return Err(Error::Unsupported(format!(
+                "copying {} pixels as they are into two planes",
+                pool.format.name()
+            )));
+        }
         let [(luma_bytes, luma_rows), (chroma_bytes, chroma_rows)] =
             readback::plane_extents(pool.format, rect);
+        self.check_planes(
+            rect,
+            (y.len(), y_stride, luma_rows, luma_bytes),
+            (uv.len(), uv_stride, chroma_rows, chroma_bytes),
+        )?;
+        let started = pool.display.runtime().now();
+        let destinations = [(y, y_stride), (uv, uv_stride)];
+        copy_rect(
+            self.bytes(),
+            self.read.planes,
+            pool.format,
+            rect,
+            destinations,
+            self.read.copy,
+        )?;
+        self.count_copy(started);
+        Ok(())
+    }
+
+    /// Copies `rect` of a packed surface into two planes, as CoreVideo's two-plane formats of
+    /// its chroma format and depth lay them out (`readback::split_packed`): `y` with `y_stride`
+    /// bytes a row, and `cbcr`, each pair's Cb then Cr, with `cbcr_stride`; `rect.height` rows
+    /// each. The CPU's copy alone: each row is read whole with the way back's row copy, then
+    /// split.
+    pub(crate) fn copy_packed_to(
+        &self,
+        rect: Rect,
+        (y, y_stride): (&mut [u8], usize),
+        (cbcr, cbcr_stride): (&mut [u8], usize),
+    ) -> Result<(), Error> {
+        let pool = &self.surface.pool;
+        if pool.format.planes() != 1 {
+            return Err(Error::Unsupported(format!(
+                "reading a {} frame back as packed pixels",
+                pool.format.name()
+            )));
+        }
+        let (width, rows) = (to_usize(rect.width), to_usize(rect.height));
+        let sample = pool.format.bytes_per_sample();
+        let pairs = readback::packed_pairs(pool.format, width);
+        self.check_planes(
+            rect,
+            (y.len(), y_stride, rows, width.saturating_mul(sample)),
+            (
+                cbcr.len(),
+                cbcr_stride,
+                rows,
+                pairs.saturating_mul(2 * sample),
+            ),
+        )?;
+        let started = pool.display.runtime().now();
+        readback::split_packed(
+            self.bytes(),
+            pool.format,
+            self.read.planes[0],
+            rect,
+            [(y, y_stride), (cbcr, cbcr_stride)],
+            self.read.copy,
+        )?;
+        self.count_copy(started);
+        Ok(())
+    }
+
+    /// `Err` where a destination plane, given as its length, its stride, and the rows and the
+    /// bytes a row of `rect` it is to hold, holds less, or where `rect` lies past what was read
+    /// back.
+    fn check_planes(
+        &self,
+        rect: Rect,
+        luma: (usize, usize, usize, usize),
+        chroma: (usize, usize, usize, usize),
+    ) -> Result<(), Error> {
         // Whether a plane of `len` bytes holds `rows` rows of `bytes`,
         // `stride` apart.
-        let holds = |len: usize, stride: usize, rows: usize, bytes: usize| {
+        let holds = |(len, stride, rows, bytes): (usize, usize, usize, usize)| {
             stride >= bytes
                 && stride
                     .checked_mul(rows.saturating_sub(1))
                     .and_then(|start| start.checked_add(bytes))
                     .is_some_and(|end| end <= len)
         };
-        if !holds(y.len(), y_stride, luma_rows, luma_bytes) {
+        if !holds(luma) {
             return Err(Error::PlaneTooSmall("luma"));
         }
-        if !holds(uv.len(), uv_stride, chroma_rows, chroma_bytes) {
+        if !holds(chroma) {
             return Err(Error::PlaneTooSmall("chroma"));
         }
-        let read = &self.read;
+        let bounds = self.read.bounds;
         let within = |at: u32, length: u32, bound: u32| {
             at.checked_add(length).is_some_and(|end| end <= bound)
         };
-        if !within(rect.x, rect.width, read.bounds.0) || !within(rect.y, rect.height, read.bounds.1)
-        {
+        if !within(rect.x, rect.width, bounds.0) || !within(rect.y, rect.height, bounds.1) {
             return Err(Error::Unsupported("a crop larger than its surface".into()));
         }
-        let started = pool.display.runtime().now();
+        Ok(())
+    }
+
+    /// The read back's bytes.
+    fn bytes(&self) -> &[u8] {
         // SAFETY: the read back's `len` bytes, readable until it drops:
         // the staging surface's memory, held by the pool's way back, which
         // this keeps locked, or a mapping undone only as it drops.
-        let bytes = unsafe { core::slice::from_raw_parts(read.bytes, read.len) };
-        let destinations = [(y, y_stride), (uv, uv_stride)];
-        copy_rect(
-            bytes,
-            read.planes,
-            pool.format,
-            rect,
-            destinations,
-            read.copy,
-        )?;
+        unsafe { core::slice::from_raw_parts(self.read.bytes, self.read.len) }
+    }
+
+    /// Counts a copy out of the read back, begun at `started`, in the pool's times.
+    fn count_copy(&self, started: MonoTime) {
+        let pool = &self.surface.pool;
         pool.times.lock().add(
             self.wait,
             self.transfer,
             pool.display.runtime().elapsed_since(started),
         );
-        Ok(())
     }
 }
 
@@ -474,6 +873,7 @@ impl Drop for SurfaceReadBack<'_> {
             // Mapped by the read back, unmapped once, before the image is
             // destroyed as the field drops after this.
             Release::Derived(image) => image::unmap_buffer(display, image.raw().buf),
+            #[cfg(unix)]
             Release::EndRead(fd) => readback::end_read(*fd),
         }
     }
@@ -599,7 +999,10 @@ impl Surface {
                     planes: mapped.planes,
                     bounds: (pool.width, pool.height),
                     copy: readback::copy_row_streaming,
+                    #[cfg(unix)]
                     release: Release::EndRead(mapped.fd),
+                    #[cfg(windows)]
+                    release: Release::Nothing,
                 })
             }
             // The region is the whole surface, which the image matches.
@@ -790,10 +1193,11 @@ impl PoolInner {
 }
 
 impl Surface {
-    /// Copies the whole surface into `to`, a surface of the same pool,
-    /// through an image of the pool's format: `vaGetImage`, then
-    /// `vaPutImage`. `false`, with nothing copied, where the driver makes no
-    /// such image.
+    /// Copies the whole surface into `to`, a surface of the same pool: on
+    /// Linux through an image of the pool's format, `vaGetImage` then
+    /// `vaPutImage`, and on Windows on the GPU, between the surfaces' shared
+    /// textures. `false`, with nothing copied, where the driver makes no such
+    /// image, or a surface is no shared texture.
     ///
     /// A target over the caller's memory is copied by one video-processing run instead, which
     /// reads it on the GPU: the driver's CPU map of an import may fault (`super::target`), and the
@@ -866,7 +1270,54 @@ impl Surface {
         Ok(true)
     }
 
+    /// [`Surface::copy_to`] of a surface of the same pool, on Windows: a copy
+    /// of the surface's shared texture into `to`'s, on the GPU
+    /// (`super::d3d12`), once its decode is done. `false`, with nothing
+    /// copied, where either is not a shared texture.
+    ///
+    /// Not through an image, as on Linux: `vaon12`'s `vaPutImage` writes the
+    /// luma wrong (measured on the UHD 630, Mesa 26.2.7, 2026-11-16: of a
+    /// 1080p NV12 picture put and got back, 2065503 of the 2073600 luma
+    /// samples differed, the chroma exact).
+    #[cfg(windows)]
+    fn copy_within_pool(&self, to: &Surface) -> Result<bool, Error> {
+        let (Some(from_texture), Some(to_texture)) = (self.texture(), to.texture()) else {
+            return Ok(false);
+        };
+        self.sync()?;
+        let display = self.display();
+        let deadline = wait::current(display);
+        let left = deadline.saturating_duration_since(display.runtime().now());
+        let device = display.d3d12().map_err(Error::Unsupported)?;
+        match device.copy(&from_texture, &to_texture, left) {
+            Ok(()) => Ok(true),
+            Err(CopyError::Late(copy)) => {
+                wait::keep_work(display, "a stand-in's texture copy", Box::new(copy));
+                Err(Error::Stalled("a stand-in's texture copy in time".into()))
+            }
+            Err(CopyError::Failed(why, copy)) => {
+                if let Some(copy) = copy {
+                    wait::keep_work(display, "a failed stand-in's texture copy", Box::new(copy));
+                }
+                Err(Error::Unsupported(format!(
+                    "a stand-in's texture copy: {why}"
+                )))
+            }
+        }
+    }
+
+    /// The shared texture the surface is, on Windows, where its pool made it
+    /// of one ([`shared_surfaces`]).
+    #[cfg(windows)]
+    pub(crate) fn texture(&self) -> Option<Arc<SharedTexture>> {
+        let textures = self.pool.textures.lock();
+        (textures.iter())
+            .find(|(id, _)| *id == self.id)
+            .map(|(_, texture)| Arc::clone(texture))
+    }
+
     /// [`Surface::copy_to`] of a surface of the same pool.
+    #[cfg(unix)]
     fn copy_within_pool(&self, to: &Surface) -> Result<bool, Error> {
         self.sync()?;
         let pool = &self.pool;
@@ -904,15 +1355,16 @@ fn create_image(
 }
 
 /// Maps a filled image of `format`, `derived` or made by `vaCreateImage`
-/// (`image::map_buffer`): its bytes, their length and its two planes'
-/// offsets and pitches, readable until `vaUnmapBuffer` of its buffer.
+/// (`image::map_buffer`): its bytes, their length and its first two planes'
+/// offsets and pitches (the second unused for a format of one), readable
+/// until `vaUnmapBuffer` of its buffer.
 fn map_image(
     display: &Display,
     format: SurfaceFormat,
     image: &ffi::VAImage,
     derived: bool,
 ) -> Result<MappedImage, Error> {
-    if image.format.fourcc != format.fourcc() || image.num_planes < 2 {
+    if image.format.fourcc != format.fourcc() || image.num_planes < format.planes() {
         return Err(Error::Unsupported(format!(
             "reading back an image of {}",
             super::caps::Fourcc(image.format.fourcc)

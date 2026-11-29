@@ -117,6 +117,54 @@ pub trait Buffer<P: Platform>: GpuResource<P> {
     fn external_write_done(&self) -> Result<(), String> {
         Ok(())
     }
+    /// No Metal counterpart: makes the memory of a buffer made deferred
+    /// ([`GpuDevice::new_deferred_buffer_of_length`](super::device::GpuDevice::new_deferred_buffer_of_length))
+    /// where it is not made yet, once, as zeros: whether the buffer holds its memory, `false`
+    /// where the platform refused it. The caller makes it so ahead of each use of the buffer that
+    /// can answer a refusal: a copy it does not make, a command that names the buffer dropped and
+    /// its command buffer failed ([`CommandBuffer::fail_out_of_memory`](super::command::CommandBuffer::fail_out_of_memory)).
+    /// `true` by default, for every buffer of a platform that defers none. `made_for` is the use
+    /// it is made for, which the platform's counts may name.
+    fn make_memory(&self, made_for: MemoryFor) -> bool {
+        let _ = made_for;
+        true
+    }
+    /// No Metal counterpart: whether the buffer holds its memory: any but one made deferred whose
+    /// memory is not made yet ([`Self::make_memory`]). `true` by default.
+    fn memory_made(&self) -> bool {
+        true
+    }
+    /// No Metal counterpart: the copy of host pages the buffer lies over, where the platform made
+    /// it over one, which a command buffer that may reach the buffer through memory with no use
+    /// naming it brings up to date ([`EscapedCopies`](super::command::EscapedCopies)). `None` by
+    /// default, where the platform keeps no copy.
+    fn escaped_copy(&self) -> Option<super::command::EscapedCopy> {
+        None
+    }
+}
+
+/// No Metal counterpart: the use a deferred buffer's memory is made ahead of
+/// ([`Buffer::make_memory`]), which the platform's counts may name.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum MemoryFor {
+    /// A write one shape of a surface took, reconciled into the others through the buffer.
+    Reconcile,
+    /// An early copy of the buffer into a surface's pages, behind its writer.
+    EarlyCopy,
+    /// A fill of the buffer from a surface's pages.
+    Fill,
+    /// A fill of a surface's shapes from the buffer.
+    FillShapes,
+    /// A copy of the buffer into a surface's pages.
+    WriteBack,
+    /// A surface's download.
+    Download,
+    /// A surface's release.
+    Release,
+    /// A command of the guest's that names the buffer itself.
+    Command,
+    /// A texture made over the buffer's bytes.
+    Texture,
 }
 
 /// A buffer's memory, exported for another API to import: from [`Buffer::export_memory`], an
@@ -140,6 +188,150 @@ pub struct ExportedMemory {
     pub length: u64,
     /// Whether the allocation is the buffer's dedicated one, which an import names so.
     pub dedicated: bool,
+}
+
+/// No Metal counterpart: the kind of handle an exported surface's memory is shared through
+/// ([`GpuDevice::new_exported_surface`](super::device::GpuDevice::new_exported_surface)).
+#[cfg(unix)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum SurfaceHandle {
+    /// An opaque fd, which CUDA imports (NVDEC's landing).
+    OpaqueFd,
+    /// A dma-buf, which VA-API imports.
+    DmaBuf,
+}
+
+/// No Metal counterpart: one plane of an exported surface: a 2D texture of one level, slice and
+/// sample, of `pixel_format` (a colour format of one texel an element), `width` by `height`, of
+/// Metal's `usage`, with `rows_below` rows of room below its own before the next plane's start.
+#[cfg(unix)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct SurfacePlaneDesc {
+    /// The plane's `MTLPixelFormat`.
+    pub pixel_format: u64,
+    /// Its width in texels.
+    pub width: u64,
+    /// Its height in texels.
+    pub height: u64,
+    /// Its texture's `MTLTextureUsage`.
+    pub usage: u64,
+    /// Rows of room below its own, before the next plane's start.
+    pub rows_below: u32,
+}
+
+/// No Metal counterpart: what
+/// [`GpuDevice::new_exported_surface`](super::device::GpuDevice::new_exported_surface) makes: the
+/// planes, in their order in memory, shared through `handle`, their one pitch a multiple of
+/// `pitch_multiple` and each plane after the first starting on a multiple of `start_multiple`
+/// (the other API's rules).
+#[cfg(unix)]
+#[derive(Clone, Copy, Debug)]
+pub struct SurfaceDesc<'a> {
+    /// The handle the memory is shared through.
+    pub handle: SurfaceHandle,
+    /// What the planes' one pitch is a multiple of; at least 1.
+    pub pitch_multiple: u64,
+    /// What each plane's start after the first is a multiple of; at least 1.
+    pub start_multiple: u64,
+    /// The planes, in their order in memory.
+    pub planes: &'a [SurfacePlaneDesc],
+}
+
+/// No Metal counterpart: where a plane of an exported surface lies in its memory, as the other
+/// API imports it: its first byte, and the bytes from one of its rows to the next, the surface's
+/// one pitch. Plane 0 lies at 0.
+#[cfg(unix)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct SurfacePlaneLayout {
+    /// The plane's first byte in the memory.
+    pub offset: u64,
+    /// Bytes from one of its rows to the next.
+    pub row_pitch: u64,
+}
+
+/// No Metal counterpart: an exported surface's memory, which its planes' textures lie in
+/// ([`ExportedSurface`]), and what another API does with it.
+#[cfg(unix)]
+pub trait SurfaceMemory: Send + Sync {
+    /// The memory as a new descriptor of the surface's handle, with what an import names: the
+    /// whole allocation from its first byte ([`ExportedMemory::offset`] 0), and whether it is a
+    /// dedicated allocation. `Err` says why not.
+    fn export(&self) -> Result<ExportedMemory, String>;
+    /// Says that another API wrote the memory and that the caller waited for those writes, as
+    /// [`Buffer::external_write_done`] says of a buffer's: the device's later reads of the planes
+    /// see them. `Err` says why the device will not.
+    fn external_writes_done(&self) -> Result<(), String>;
+    /// The kind of handle the memory is shared through.
+    fn handle(&self) -> SurfaceHandle;
+    /// Whether the planes' textures lie in the shared memory itself; else each is the
+    /// platform's copy, which it moves the bytes into and back.
+    fn in_place(&self) -> bool;
+    /// Each plane's place in the memory, in the description's order.
+    fn layout(&self) -> &[SurfacePlaneLayout];
+}
+
+/// No Metal counterpart: an exported surface
+/// ([`GpuDevice::new_exported_surface`](super::device::GpuDevice::new_exported_surface)): each
+/// plane's texture, in the description's order, made with no resource index of the guest's, and
+/// the memory they lie in. The textures and the memory go together: a texture made as a view of
+/// a plane's holds the memory.
+#[cfg(unix)]
+pub struct ExportedSurface<P: Platform> {
+    /// Each plane's texture, in the description's order.
+    pub planes: Vec<P::Texture>,
+    /// The memory they lie in.
+    pub memory: std::sync::Arc<dyn SurfaceMemory>,
+}
+
+/// No Metal counterpart: one plane of a surface over Direct3D 11 textures that another API
+/// writes ([`GpuDevice::import_d3d11_surface`](super::device::GpuDevice::import_d3d11_surface)).
+/// The plane is the shared 2D texture `handle` names, of one level, slice and sample, and its
+/// elements are `image_format`'s, and it was made with `bind_flags`. Its texture is of
+/// `pixel_format`, `width` by `height`, with Metal's `usage`. The handle is borrowed for the
+/// call: the caller may close it afterwards.
+#[cfg(windows)]
+#[derive(Clone, Copy, Debug)]
+pub struct D3d11PlaneDesc<'a> {
+    /// The NT handle the texture is shared through.
+    pub handle: std::os::windows::io::BorrowedHandle<'a>,
+    /// The `MTLPixelFormat` of the texture's elements: `R8Unorm` or `R16Unorm` for a luma
+    /// plane, `R16Uint` or `R32Uint` for a chroma plane whose element is one packed pair.
+    pub image_format: u64,
+    /// The `MTLPixelFormat` of the plane's texture: `R8Unorm`, `RG8Unorm`, `R16Unorm` or
+    /// `RG16Unorm`.
+    pub pixel_format: u64,
+    /// Its width in texels.
+    pub width: u64,
+    /// Its height in texels.
+    pub height: u64,
+    /// Its texture's `MTLTextureUsage`.
+    pub usage: u64,
+    /// The `BindFlags` (`D3D11_TEXTURE2D_DESC`) the Direct3D 11 texture was made with: the
+    /// plane's image takes the uses they give and no other, so a texture usage they do not give
+    /// is refused.
+    pub bind_flags: u32,
+}
+
+/// No Metal counterpart: the memory of a surface over Direct3D 11 textures ([`ImportedSurface`]),
+/// which another API writes.
+#[cfg(windows)]
+pub trait ImportedSurfaceMemory: Send + Sync {
+    /// Says that the other API wrote the planes and waited for those writes to be done, so that
+    /// the device's later reads of the planes see the writes.
+    /// `Err` says why the device will not see them.
+    fn external_writes_done(&self) -> Result<(), String>;
+}
+
+/// No Metal counterpart: a surface over Direct3D 11 textures
+/// ([`GpuDevice::import_d3d11_surface`](super::device::GpuDevice::import_d3d11_surface)). It
+/// holds each plane's texture, in the description's order, with no resource index of the guest's,
+/// and the memory they lie in. The textures and the memory go together.
+#[cfg(windows)]
+pub struct ImportedSurface<P: Platform> {
+    /// Each plane's texture, in the description's order.
+    pub planes: Vec<P::Texture>,
+    /// The memory they lie in.
+    pub memory: std::sync::Arc<dyn ImportedSurfaceMemory>,
 }
 
 /// `MTLTexture` (with `MTLTextureSPI`).
@@ -265,6 +457,12 @@ pub trait Heap<P: Platform>: Handle {
     fn set_purgeable_state(&self, state: u64) -> RaiseResult<u64>;
     /// sel: storageMode
     fn storage_mode(&self) -> u64;
+    /// No Metal counterpart: the copy of host pages the heap lies over, as
+    /// [`Buffer::escaped_copy`] answers a buffer's. `None` by default, where the platform keeps no
+    /// copy.
+    fn escaped_copy(&self) -> Option<super::command::EscapedCopy> {
+        None
+    }
 }
 
 /// `MTLSamplerState` (with `MTLSamplerStateSPI`).
@@ -327,6 +525,84 @@ pub trait ComputePipeline<P: Platform>: Handle {
     fn guest_unique_identifier(&self) -> u64 {
         self.unique_identifier()
     }
+    /// No Metal counterpart: whether the kernel may write the texture bound at texture slot
+    /// `index` (`setTexture:atIndex:`), from the access its compiled interface states for the
+    /// slot (it writes it, or reads and writes it), not the argument's `access::` qualifier:
+    /// `Some(false)` where it only samples, reads or queries the slot's texture, or uses no such
+    /// slot. `None` where the platform knows no slot's access, the default: the caller then goes
+    /// by the texture's usage.
+    fn texture_slot_writes(&self, _index: u64) -> Option<bool> {
+        None
+    }
+    /// No Metal counterpart: makes ahead, on the calling thread, what a dispatch of the state
+    /// makes at its first use, so the dispatch finds it made: a platform whose pipeline depends
+    /// on the dispatch's threadgroup size, threadgroup memory lengths, imageblock size or grid
+    /// compiles it there. `dispatch` and `threads_per_threadgroup` are the dispatch's own
+    /// arguments, `threadgroup_memory_lengths` what `setThreadgroupMemoryLength:atIndex:` set on
+    /// its encoder before it, as (index, length) pairs, each index once, in the order first set,
+    /// and `imageblock_size` what `setImageblockWidth:height:` set on it last, width then height,
+    /// [`IMAGEBLOCK_UNSET`](super::compute::IMAGEBLOCK_UNSET) where it set none.
+    ///
+    /// It changes nothing the guest or the dispatch observes, and reports nothing: every result
+    /// and error is the dispatch's own. A dispatch that needs what another thread is making here
+    /// waits for that thread. What it makes is the pipeline
+    /// [`dispatch_variant`](Self::dispatch_variant) names. The default makes nothing.
+    fn prepare_dispatch(
+        &self,
+        _dispatch: super::compute::Dispatch,
+        _threads_per_threadgroup: MtlSize,
+        _threadgroup_memory_lengths: &[(u64, u64)],
+        _imageblock_size: [u64; 2],
+    ) {
+    }
+    /// No Metal counterpart: the key of the pipeline a dispatch of the state runs
+    /// ([`Platform::DispatchVariant`]), for the arguments [`prepare_dispatch`](Self::prepare_dispatch)
+    /// takes, and whether that pipeline is made: dispatches of equal keys, of this state or
+    /// another of the device's, run one pipeline, so a caller that makes ahead once for each key
+    /// it has not met makes each pipeline once, and none whose pipeline is made. `None` where
+    /// [`prepare_dispatch`](Self::prepare_dispatch) makes nothing (the dispatch would refuse its
+    /// arguments or record nothing), whatever was made before.
+    ///
+    /// The made flag is true only for a pipeline made: it may be false for one whose make ends
+    /// after the read, never true for one not made. It makes nothing, and changes nothing the
+    /// guest or the dispatch observes. The default is `None`, as its make ahead makes nothing.
+    fn dispatch_variant(
+        &self,
+        _dispatch: super::compute::Dispatch,
+        _threads_per_threadgroup: MtlSize,
+        _threadgroup_memory_lengths: &[(u64, u64)],
+        _imageblock_size: [u64; 2],
+    ) -> Option<(P::DispatchVariant, bool)> {
+        None
+    }
+    /// No Metal counterpart: the second step of the state's make, run once on the thread that
+    /// made it (the device's [`new_compute_pipeline_state_full`], the first), before the state
+    /// is stored for the guest's dispatches. The first step made the state and every answer the
+    /// create's reply carries; this one makes what the platform left of it, the driver's
+    /// pipeline where the platform defers its create. `Err` is the driver's failure, for the
+    /// host's log: it changes no answer the state gave, and a dispatch of the state then makes
+    /// what is left again at its encode, failing as an encode the platform refuses fails. A
+    /// second call does nothing.
+    ///
+    /// [`new_compute_pipeline_state_full`]: super::device::GpuDevice::new_compute_pipeline_state_full
+    fn finish(&self) -> Result<(), String>;
+}
+
+/// The function of a render pipeline a texture slot is bound for, as the render encoder's
+/// `set{Vertex,Fragment,Tile,Object,Mesh}Texture:atIndex:` names it
+/// ([`RenderPipeline::texture_slot_writes`]).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum RenderFunction {
+    /// The vertex function: `setVertexTexture:atIndex:`.
+    Vertex,
+    /// The fragment function: `setFragmentTexture:atIndex:`.
+    Fragment,
+    /// The tile function: `setTileTexture:atIndex:`.
+    Tile,
+    /// The object function: `setObjectTexture:atIndex:`.
+    Object,
+    /// The mesh function: `setMeshTexture:atIndex:`.
+    Mesh,
 }
 
 /// `MTLRenderPipelineState` (with `MTLRenderPipelineStateSPI`).
@@ -365,6 +641,23 @@ pub trait RenderPipeline: Handle {
     fn guest_unique_identifier(&self) -> u64 {
         self.unique_identifier()
     }
+    /// No Metal counterpart: whether `function`'s stage of the pipeline may write the texture
+    /// bound at its texture slot `index`, as
+    /// [`ComputePipeline::texture_slot_writes`] answers a kernel's: `Some(false)` where it only
+    /// samples, reads or queries the slot's texture, or uses no such slot; `None` where the
+    /// platform knows no slot's access, the default.
+    fn texture_slot_writes(&self, _function: RenderFunction, _index: u64) -> Option<bool> {
+        None
+    }
+    /// No Metal counterpart: the second step of the state's make, as
+    /// [`ComputePipeline::finish`] is a compute state's, run once on the thread that made it
+    /// before the state is stored for the guest's draws, or kept for the display's
+    /// ([`DisplayPipelineCache`]): `Err` is the driver's failure, for the host's log, and a draw
+    /// of the state then makes what is left again at its encode, failing as an encode the
+    /// platform refuses fails. A second call does nothing.
+    ///
+    /// [`DisplayPipelineCache`]: crate::core::display::pipeline::DisplayPipelineCache
+    fn finish(&self) -> Result<(), String>;
 }
 
 /// One function-constant value, keyed by its index (`setConstantValue:type:atIndex:`).

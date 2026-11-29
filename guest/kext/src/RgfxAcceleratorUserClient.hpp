@@ -44,8 +44,9 @@ public:
 	void free() override;
 
 	// Wakes the client's completion waiters (kRgfxAccelMethodWaitCompletions): a completion
-	// ring of one of its queues holds records it has not taken. Any thread, no lock of the
-	// client's held but its own.
+	// ring of one of its queues holds records it has not taken. Any thread, and the vector's
+	// filter at primary interrupt context (RgfxAccelerator::queueFilter): it takes only
+	// completionSpin, with interrupts disabled, and neither blocks nor allocates.
 	void wakeCompletions();
 
 	// Maps nothing: the region reaches the process only through the window.
@@ -93,6 +94,12 @@ public:
 	// of another process's own port is refused at once, where an IOKit call made on it kills the
 	// caller (measured on the 5300M and the 630, oracle_events connect). Connects nothing.
 	IOReturn connectClient(IOUserClient *client) override;
+
+	// A diagnostic's (RgfxAcceleratorContexts.cpp, nameAgedClients): the IOSurface of ID
+	// `surfaceId` as this client's process finds it (rgfxSurfaceLocksLookup), retained, or null.
+	// Inside an ask (beginAsk), which the close waits out, so the process's task outlives the
+	// lookup; null, `*asked` false, where the context is not open or its close has begun.
+	OSObject *lookupSurfaceOfProcess(uint32_t surfaceId, bool *asked);
 
 	// Dispatch our selectors (the doorbell).
 	IOReturn externalMethod(uint32_t selector, IOExternalMethodArguments *arguments,
@@ -143,6 +150,19 @@ private:
 	void openDoorbellPage();
 	void closeDoorbellPage();
 	IOReturn deviceInfoMethod(IOExternalMethodArguments *arguments);
+	// Every CPU's PAT (kRgfxAccelMethodCpuPats), on x86-64.
+	IOReturn cpuPatsMethod(IOExternalMethodArguments *arguments);
+	// The Shared pool's blocks (kRgfxAccelMethodPoolTake, kRgfxAccelMethodPoolGive,
+	// RgfxPoolBlocks.hpp): a take maps a block into the process and lists it, a give takes it off
+	// the list and out of the process and gives it back; closePoolBlocks takes every one out of
+	// the process at the release, before the CONTEXT_CLOSE that gives them back.
+	IOReturn poolTakeMethod(IOExternalMethodArguments *arguments);
+	IOReturn poolGiveMethod(IOExternalMethodArguments *arguments);
+	void closePoolBlocks();
+	// The context's Private blocks (kRgfxAccelMethodPrivateTake, kRgfxAccelMethodPrivateGive):
+	// asks of the host alone, which knows each context's blocks and gives them back at its close.
+	IOReturn privateTakeMethod(IOExternalMethodArguments *arguments);
+	IOReturn privateGiveMethod(IOExternalMethodArguments *arguments);
 	// The surfaces a command buffer writes (kRgfxAccelMethodSurfaceWrites), and whether a queue is
 	// one of the client's open ones.
 	IOReturn surfaceWritesMethod(IOExternalMethodArguments *arguments);
@@ -202,12 +222,16 @@ private:
 	UInt32 doorbellPage;
 	IOMemoryMap *doorbellMap;
 	UInt64 doorbellAddress;
+	// Under listLock: the context's Shared pool blocks, each mapped into the task
+	// (RgfxPoolBlocks.hpp); the array grows as they do, and goes at the client's free.
+	RgfxPoolBlockList poolBlocks;
 	IOLock *queueLock;
 	IOLock *listLock;
 
-	// Under completionLock: the count wakeCompletions raises, which a waiter sleeps on, and
-	// whether the context is released (every waiter then returns).
-	IOLock *completionLock;
+	// Under completionSpin, a spin lock every holder takes with interrupts disabled, as
+	// wakeCompletions runs at primary interrupt context too: the count wakeCompletions raises,
+	// which a waiter sleeps on, and whether the context is released (every waiter then returns).
+	IOSimpleLock *completionSpin;
 	UInt64 completionCount;
 	bool completionsClosed;
 

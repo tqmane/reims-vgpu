@@ -22,14 +22,33 @@
 //!
 //! **When an entry goes.** An entry removed (a destroy, an id made again, the context's close or
 //! the device's reset) while a view that names it is open is kept on the table's gone list, where
-//! only such views find it, and let go of when the last of them closes, on that view's thread,
-//! with the others it frees in the order they were removed: as an object destroyed after a whole
+//! only such views find it, and let go of once the last of them closes, on the thread of a view
+//! closing then, with the others it frees in the order they were removed: as an object destroyed after a whole
 //! message under one lock is let go of after it. A view names an entry where it was taken at or
 //! after the entry's make, or by the message that made it ([`View::made`]), and before its removal.
 //! Else it is let go of at once, by whoever removed it, as one is that only a view taken before its
 //! make saw nothing of: an older view open meanwhile (a message that waits) keeps only what it
 //! names, so the list holds no more than the open views name. Each release is made in a refusal
 //! scope ([`super::drop_refused`]).
+//!
+//! **After the buffers posted before it.** A destroy or a make over a live id is carried out on
+//! ring 0's lane as ring 0's order reaches it, while a command buffer its process posted before it,
+//! on any of its queues' rings, may not have taken its view yet (the queue's thread takes it
+//! later, or its begin has not come to its view): that buffer would see the entry gone, and its
+//! work, which reaches objects through argument buffers and heaps it names no entry of, would run
+//! after the platform let go of the object. So the removal reads, for each of the context's queues,
+//! the highest seqno of a command buffer its ring has published, taken or not, and where the
+//! queue's commit mark has not reached it, the entry waits on the gone list for that buffer's
+//! commit too ([`Pending`]): it is let go of once every such buffer is committed, stood in for or
+//! failed (its queue's commit mark, [`super::commit_order`]), and no open view names it, never at
+//! the buffers' completion, which the platform's release waits for itself. Ring 0 waits for
+//! nothing meanwhile: the entry is only moved, and a make of any id goes into the table at once.
+//! Whoever lets go of a waiting entry is the thread that sweeps then: a buffer's end past its
+//! commit ([`Context::settle`]), a view's close, or a queue's end. A queue that ends (its destroy,
+//! or its context's close) commits nothing more, so a wait for its buffers turns into a wait for
+//! the views open then, a buffer begun after the removal among them, each closed only after its
+//! commit. A close itself waits for no buffer: one its process posted before the close and not yet
+//! begun finds its context closed or its queue gone, and runs nothing.
 
 use std::cell::RefCell;
 use std::collections::{BTreeMap, HashMap};
@@ -41,13 +60,16 @@ use parking_lot::RwLock;
 use reims_vgpu_vulkan::core::collections::hasher::KeyBuild;
 use reims_vgpu_vulkan::core::host::HostPtr;
 use reims_vgpu_vulkan::core::platform::Platform;
+use reims_vgpu_vulkan::core::platform::command::EscapedCopies;
 use reims_vgpu_vulkan::core::sync::Mutex;
 
 use super::lane::Lane;
 use super::managed::ManagedCopy;
 use super::surface_cache::Repitched;
+use super::surface_cache::shapes::ShapeUse;
+use super::surface_order::Marks;
 use super::video::PlanePlace;
-use super::{Drain, ObjHandle, drop_refused};
+use super::{Drain, ObjHandle, TableObject, drop_refused};
 
 /// A command queue's counts of the host's command buffers made on it ([`super::cmdbuf`]), and its
 /// lane ([`super::lane`]), which closes as the queue's entry goes.
@@ -59,12 +81,22 @@ pub(crate) struct QueueCounts {
     /// How many command buffers the host made on it have not completed (a take on a doorbell's
     /// thread).
     pub(crate) in_flight: Arc<AtomicUsize>,
+    /// How many of those are committed: work of the queue's on the GPU, or on its way there, whose
+    /// completion is not yet seen. A walk behind one cuts its buffer's parts by their estimated
+    /// GPU time ([`super::split`], "How many parts").
+    pub(crate) out: Arc<AtomicUsize>,
+    /// Its last rate of GPU time to walk time, as a walk in parts of one of its buffers measured
+    /// it ([`super::split`], "How far ahead of the GPU").
+    pub(crate) rate: Arc<super::split::QueueRate>,
     /// Its marks in the surface order, which a command buffer that holds no op reads and writes
     /// with no lock ([`super::surface_order::Marks`]).
     pub(crate) order: Arc<super::surface_order::Marks>,
     /// Its committed command buffers' records the host may post ahead of the platform's
     /// submission, in commit order ([`super::cmdbuf::Line`]).
     pub(crate) line: Arc<super::cmdbuf::Line>,
+    /// Its command buffers' turns of their `CB_COMPLETE` posts, in commit order
+    /// ([`super::completions`]).
+    pub(crate) completions: Arc<super::completions::Completions>,
     /// Where its command buffers' walks and commits run, each in its turn; `None` for a queue
     /// whose buffers are carried out whole where they are taken (the decoder's own tests).
     pub(crate) lane: Option<Arc<Lane>>,
@@ -82,8 +114,11 @@ impl QueueCounts {
         QueueCounts {
             held: Arc::default(),
             in_flight: Arc::default(),
+            out: Arc::default(),
+            rate: Arc::default(),
             order,
             line: Arc::default(),
+            completions: Arc::default(),
             lane: Some(lane),
             answered: Mutex::default(),
         }
@@ -97,6 +132,11 @@ impl Drop for QueueCounts {
         }
     }
 }
+
+/// What keeps bytes the platform imports mapped (a lease on the guest's RAM, a pages block's view,
+/// a keep of a pool piece's block): a deallocator over them holds it, so they are unmapped only
+/// once the platform let go of its import of them, wherever the last of its holds goes.
+pub(crate) type BytesKeep = Arc<dyn std::any::Any + Send + Sync>;
 
 /// Where a buffer over the guest's memory has its contents, as the host reaches them: `length`
 /// bytes from `at`, past `ram` where it has one (a byte of the guest's RAM mapping, which lives as
@@ -133,6 +173,11 @@ pub(crate) struct Entry<P: Platform> {
     /// guest's RAM or the block's view, its first byte and length, which `span`, the block's, does
     /// not name.
     pub(crate) ram: Option<(HostPtr, u64)>,
+    /// What keeps `ram`'s bytes mapped, which the heap's deallocator holds too: the lease on the
+    /// guest's RAM for a pages block of one run, the block's view for one of more, or a keep of
+    /// the pool piece's block for a heap over the pool. What a no-copy buffer over them holds
+    /// (`BUFFER_MANAGED_AT_OFFSET`).
+    pub(crate) ram_kept: Option<BytesKeep>,
     /// A buffer whose contents are the guest's bytes: where they lie, which `span` names only for
     /// a buffer over its own block (`BUFFER_OVER_HOST_MEMORY`); `None` for any other object.
     pub(crate) bytes: Option<GuestBytes>,
@@ -152,11 +197,38 @@ pub(crate) struct Entry<P: Platform> {
     /// whether it lies in the cache or in the block's wide home ([`LaidUse`]); `None` for any
     /// other object.
     pub(crate) laid_use: Option<LaidUse>,
+    /// A texture, or a view of one, that is a view of a shape's image over a device cache in the
+    /// per-shape form, and the reference it holds to the shape ([`ShapeUse`]); in the default
+    /// form, one over a cache's buffer, and its reference to the shape the per-shape form would
+    /// give it, in the cache's shadow, for the counts alone. `None` for any other object.
+    pub(crate) shape: Option<ShapeUse>,
+    /// An object over a device cache's buffer itself, in the per-shape form not through a
+    /// shape's image: the buffer over a block's surface pages that is its cache, and each
+    /// texture or view over it that is no view of a shape's image. The GPU's work through it
+    /// writes the cache's buffer, which the cache's record of its written bytes holds none of: a
+    /// command buffer whose walk names it and that may write its block makes the record whole
+    /// ([`GraphicsDecoder::note_over_cache`]).
+    ///
+    /// [`GraphicsDecoder::note_over_cache`]: super::GraphicsDecoder::note_over_cache
+    pub(crate) over_cache: bool,
+    /// A no-copy buffer whose identity the guest may hand on with no message naming it, and
+    /// whether it did ([`super::escape`]); `None` for any other object.
+    pub(crate) escape: Option<super::escape::Escape>,
+    /// A heap over a copy of its pages on its process's escaped copies, which it leaves at its drop
+    /// ([`super::escape::Listed`]); `None` for any other object.
+    pub(crate) listed: Option<super::escape::Listed>,
+    /// A texture over an IOSurface's plane 0, which a present shows: the display's view of it
+    /// ([`crate::graphics::ShownView`]), kept while the entry lives and while the display shows
+    /// the texture; `None` for any other object.
+    pub(crate) shown_view: Option<Arc<crate::graphics::ShownView<P>>>,
     /// The table's clock at its make.
     made: u64,
     /// The first clock of a view that names it: its make's, or the making message's view's where
-    /// that was taken before ([`Context::insert`]'s `seen_from`).
+    /// that was taken before ([`Context::insert_after`]'s `seen_from`).
     seen: u64,
+    /// An object counted as made by its kind, live while its entry is ([`super::unkept`]); `None`
+    /// where none is counted. It drops after the object.
+    live: Option<super::unkept::Live>,
 }
 
 impl<P: Platform> Entry<P> {
@@ -169,19 +241,33 @@ impl<P: Platform> Entry<P> {
             place: None,
             queue: None,
             ram: None,
+            ram_kept: None,
             bytes: None,
             over_view: false,
             icb_dropped: None,
             laid_out: None,
             laid_use: None,
+            shape: None,
+            over_cache: false,
+            escape: None,
+            listed: None,
+            shown_view: None,
             made: 0,
             seen: 0,
+            live: None,
         }
     }
 
     /// The entry, lying over `span`.
     pub(crate) fn over(mut self, span: Option<(u64, u64)>) -> Self {
         self.span = span;
+        self
+    }
+
+    /// The entry, an object over a device cache's buffer itself where `over` (the field
+    /// `over_cache`).
+    pub(crate) fn over_cache(mut self, over: bool) -> Self {
+        self.over_cache = over;
         self
     }
 
@@ -202,6 +288,86 @@ impl<P: Platform> Entry<P> {
     pub(crate) fn with_bytes(mut self, bytes: Option<GuestBytes>) -> Self {
         self.bytes = bytes;
         self
+    }
+
+    /// The entry, of an object counted as made while it lives, where `live` is given (the field
+    /// `live`).
+    pub(crate) fn counted(mut self, live: Option<super::unkept::Live>) -> Self {
+        self.live = live;
+        self
+    }
+
+    /// The entry, a no-copy buffer whose identity the guest notes as it escapes (the field
+    /// `escape`).
+    pub(crate) fn escapes(mut self, escape: super::escape::Escape) -> Self {
+        self.escape = Some(escape);
+        self
+    }
+}
+
+/// A table's objects by kind as they are now, for the host's summary of each ten seconds
+/// (`crate::graphics::summary::kept`; [`Context::counts`]), so a boot's reader can tell the
+/// platform's buffers and textures a guest id names from those it holds for no id. Each count is
+/// of the live entries; those removed and kept for an open view or a command buffer posted before
+/// the removal are counted apart (`*_gone`). A diagnostic.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub(crate) struct TableCounts {
+    /// Textures and views of textures; of the live ones, the views of a device cache's shape's
+    /// image ([`Entry::shape`]), and those the display made its own view of
+    /// ([`Entry::shown_view`]).
+    pub(crate) textures: u64,
+    pub(crate) textures_gone: u64,
+    pub(crate) shape_views: u64,
+    pub(crate) shown_views: u64,
+    /// Buffers; of the live ones, those over a device cache's buffer itself
+    /// ([`Entry::over_cache`]), which are the cache's buffer, and those over a block's surface view
+    /// ([`Entry::over_view`]).
+    pub(crate) buffers: u64,
+    pub(crate) buffers_gone: u64,
+    pub(crate) over_cache: u64,
+    pub(crate) over_view: u64,
+    /// Heaps, live and gone.
+    pub(crate) heaps: u64,
+    /// The buffers over two-copy `Managed` objects' CPU copies.
+    pub(crate) managed_copies: u64,
+}
+
+impl TableCounts {
+    /// Counts `entry`, removed and kept where `gone`.
+    fn add<P: Platform>(&mut self, entry: &Entry<P>, gone: bool) {
+        let cpu = (entry.managed.as_ref()).is_some_and(|copy| copy.cpu.is_some());
+        self.managed_copies += u64::from(cpu);
+        match (&entry.handle, gone) {
+            (ObjHandle::Texture(_), true) => self.textures_gone += 1,
+            (ObjHandle::Texture(_), false) => {
+                self.textures += 1;
+                self.shape_views += u64::from(entry.shape.is_some());
+                let shown = (entry.shown_view.as_ref()).is_some_and(|view| view.is_made());
+                self.shown_views += u64::from(shown);
+            }
+            (ObjHandle::Buffer(_), true) => self.buffers_gone += 1,
+            (ObjHandle::Buffer(_), false) => {
+                self.buffers += 1;
+                self.over_cache += u64::from(entry.over_cache);
+                self.over_view += u64::from(entry.over_view);
+            }
+            (ObjHandle::Heap(_), _) => self.heaps += 1,
+            _ => {}
+        }
+    }
+
+    /// Adds `other`'s counts to these.
+    pub(crate) fn sum(&mut self, other: &TableCounts) {
+        self.textures += other.textures;
+        self.textures_gone += other.textures_gone;
+        self.shape_views += other.shape_views;
+        self.shown_views += other.shown_views;
+        self.buffers += other.buffers;
+        self.buffers_gone += other.buffers_gone;
+        self.over_cache += other.over_cache;
+        self.over_view += other.over_view;
+        self.heaps += other.heaps;
+        self.managed_copies += other.managed_copies;
     }
 }
 
@@ -260,6 +426,16 @@ impl<P: Platform> Drop for Owned<P> {
     }
 }
 
+/// What a removal of an entry tells of it ([`Context::remove_after`]).
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct Retired {
+    /// Whether it was a texture.
+    pub(crate) texture: bool,
+    /// The code its destroy counts where a command buffer of its context is posted or running,
+    /// where it lies at the platform's own address ([`super::unkept::Live::destroyed_in_flight`]).
+    pub(crate) in_flight: Option<&'static str>,
+}
+
 /// An entry removed from the table, owned by whoever lets it go.
 pub(crate) struct Removed<P: Platform> {
     id: u64,
@@ -280,6 +456,73 @@ impl<P: Platform> Removed<P> {
     /// The entry, to let go of in parts.
     pub(crate) fn into_entry(self) -> Entry<P> {
         self.owned.into_entry()
+    }
+}
+
+/// A command buffer an entry removed from its table waits for before it is let go of (the module
+/// doc, "After the buffers posted before it"): its queue's marks, and its seqno. Counted among the
+/// marks' waiting entries while it waits ([`Marks::park`]), so a buffer's end looks at its table
+/// only where an entry waits for its queue.
+pub(crate) struct Pending {
+    marks: Arc<Marks>,
+    seqno: u64,
+}
+
+impl Pending {
+    /// A wait for the buffer at `seqno` of the queue whose marks are `marks`: counted among them
+    /// before the removal looks at the queue's commit mark under the table's lock, so a buffer's
+    /// end that raises the mark and then finds no entry waiting is seen by that look.
+    pub(crate) fn new(marks: Arc<Marks>, seqno: u64) -> Self {
+        marks.park();
+        Pending { marks, seqno }
+    }
+
+    /// The buffer was committed, stood in for or failed.
+    fn committed(&self) -> bool {
+        self.marks.commit.committed_through(self.seqno)
+    }
+
+    /// Its queue ended: nothing of it is committed any more.
+    fn ended(&self) -> bool {
+        self.marks.commit.has_ended()
+    }
+}
+
+impl Drop for Pending {
+    fn drop(&mut self) {
+        self.marks.unpark();
+    }
+}
+
+/// An entry removed from the table while a view or a command buffer may still reach it (the module
+/// doc).
+struct Gone<P: Platform> {
+    removed: Removed<P>,
+    /// The table's clock at its removal.
+    at: u64,
+    /// The command buffers posted before its removal whose commits it waits for.
+    pending: Vec<Pending>,
+    /// Kept while a view taken before this clock is open: a queue whose buffers it waited for
+    /// ended; 0 for none.
+    open_before: u64,
+}
+
+impl<P: Platform> Gone<P> {
+    /// Whether the entry is still to be kept, with the views `open` open and the table's clock at
+    /// `clock`: a buffer it waits for is not yet committed, or an open view names it. A wait for a
+    /// buffer of a queue that ended turns into a wait for every view open now.
+    fn kept(&mut self, open: &BTreeMap<u64, usize>, clock: u64) -> bool {
+        self.pending.retain(|p| !p.committed());
+        if self.pending.iter().any(Pending::ended) {
+            self.pending.retain(|p| !p.ended());
+            self.open_before = self.open_before.max(clock + 1);
+        }
+        !self.pending.is_empty()
+            || open
+                .range(self.removed.owned.entry().seen..self.at)
+                .next()
+                .is_some()
+            || open.range(..self.open_before).next().is_some()
     }
 }
 
@@ -309,21 +552,19 @@ struct Tables<P: Platform> {
     /// The objects, by id: hashed by core's fixed integer hasher, so the order a context's objects
     /// drop in at its close is the same in every run.
     live: HashMap<u64, Owned<P>, KeyBuild>,
-    /// The entries removed while a view taken before the removal was open, in the order removed,
-    /// each with the clock at its removal.
-    gone: Vec<(Removed<P>, u64)>,
+    /// The entries removed while a view taken before the removal was open, or while a command
+    /// buffer posted before it was not yet committed, in the order removed ([`Gone`]).
+    gone: Vec<Gone<P>>,
     /// Moves at each make and removal.
     clock: u64,
-    /// The open views, by the clock at which each was taken: how many at each.
-    views: BTreeMap<u64, usize>,
     /// The region spans the live entries lie over ([`Entry::span`]), each with how many lie over
     /// it: what [`Context::span_in`] looks through, a few keys about the range it asks of, where
     /// the entries themselves are thousands. It cannot go stale: an entry's span is counted where
-    /// the entry goes into `live` ([`Context::insert`], [`Context::insert_if`]) and taken out where
-    /// it leaves ([`Self::retire`], which every removal from `live` goes through: a remove, a make
-    /// over its id again, a close's removal of every entry), each under the table's write lock with
-    /// the change itself, and a span is set at the entry's make and never changed while it is in
-    /// the table (the module doc). A context dropped takes its spans with it.
+    /// the entry goes into `live` ([`Context::insert_after`], [`Context::insert_if`]) and taken
+    /// out where it leaves ([`Self::retire`], which every removal from `live` goes through: a
+    /// remove, a make over its id again, a close's removal of every entry), each under the table's
+    /// write lock with the change itself, and a span is set at the entry's make and never changed
+    /// while it is in the table (the module doc). A context dropped takes its spans with it.
     spans: BTreeMap<(u64, u64), usize>,
     /// The longest span `spans` ever counted: how far before a range a span that reaches into it
     /// may start.
@@ -357,61 +598,108 @@ impl<P: Platform> Tables<P> {
         if let Some(owned) = self.live.get(&id).filter(|o| o.entry().made <= at) {
             return Some(owned.0);
         }
-        self.gone.iter().rev().find_map(|(r, removed_at)| {
-            (r.id == id && r.owned.entry().made <= at && at < *removed_at).then_some(r.owned.0)
+        self.gone.iter().rev().find_map(|g| {
+            let r = &g.removed;
+            (r.id == id && r.owned.entry().made <= at && at < g.at).then_some(r.owned.0)
         })
     }
 
-    /// Removes `owned`, `id`'s entry: onto the gone list where an open view names it (each open
-    /// view was taken before this), else handed back to let go of.
-    fn retire(&mut self, id: u64, owned: Owned<P>) -> Option<Removed<P>> {
+    /// Removes `owned`, `id`'s entry: onto the gone list where an open view of `views` names it
+    /// (each open view was taken before this) or a command buffer of `pending` is not yet
+    /// committed, else handed back to let go of.
+    fn retire(
+        &mut self,
+        id: u64,
+        owned: Owned<P>,
+        views: &mut Views,
+        pending: Vec<Pending>,
+    ) -> Option<Removed<P>> {
         self.clock += 1;
         self.uncount_span(owned.entry().span);
-        let removed = Removed { id, owned };
-        if self
-            .views
-            .range(removed.owned.entry().seen..)
-            .next()
-            .is_none()
-        {
-            return Some(removed);
+        let mut gone = Gone {
+            removed: Removed { id, owned },
+            at: self.clock,
+            pending,
+            open_before: 0,
+        };
+        if !gone.kept(&views.open, self.clock) {
+            return Some(gone.removed);
         }
-        self.gone.push((removed, self.clock));
+        self.gone.push(gone);
+        views.gone = true;
         None
     }
 
-    /// The gone entries no open view names any more, in the order removed: a view names one where
-    /// it was taken from the entry's `seen` up to its removal.
-    fn sweep(&mut self) -> Vec<Removed<P>> {
+    /// The gone entries no open view of `views` names any more and that wait for no command
+    /// buffer's commit, in the order removed: a view names one where it was taken from the entry's
+    /// `seen` up to its removal ([`Gone::kept`]).
+    fn sweep(&mut self, views: &mut Views) -> Vec<Removed<P>> {
         if self.gone.is_empty() {
             return Vec::new();
         }
-        if self.views.is_empty() {
-            return std::mem::take(&mut self.gone)
-                .into_iter()
-                .map(|(r, _)| r)
-                .collect();
+        let clock = self.clock;
+        let mut out = Vec::new();
+        let mut keep = Vec::new();
+        for mut g in std::mem::take(&mut self.gone) {
+            if g.kept(&views.open, clock) {
+                keep.push(g);
+            } else {
+                out.push(g.removed);
+            }
         }
-        let views = &self.views;
-        let (keep, out): (Vec<_>, Vec<_>) =
-            std::mem::take(&mut self.gone)
-                .into_iter()
-                .partition(|(r, removed_at)| {
-                    views
-                        .range(r.owned.entry().seen..*removed_at)
-                        .next()
-                        .is_some()
-                });
         self.gone = keep;
-        out.into_iter().map(|(r, _)| r).collect()
+        views.gone = !self.gone.is_empty();
+        out
     }
 }
+
+/// The open views of a context's table, by the clock at which each was taken: how many at each,
+/// and whether the table's gone list holds an entry. A view is counted with the table's read lock
+/// held, so no make or removal (each under its write lock) comes between its reading of the clock
+/// and its count, and a removal, which reads them with the write lock held, finds every view open
+/// then; a view's close uncounts it under this lock alone, and takes the write lock to sweep the
+/// gone list only where the list holds an entry. So a command buffer's view, taken at its begin
+/// on its queue's thread and closed after its walk on its lane's, holds up neither the lanes'
+/// lookups of the table nor ring 0's makes: as the write lock, the view's taking was 1.2 µs of a
+/// Super Resolution buffer's begin on the Iris Xe host, up to 9.8 µs in one of a hundred
+/// (**measured** 2026-11-14, laps of the begin, gpre m3-max-31335).
+#[derive(Default)]
+struct Views {
+    /// How many views are open at each clock.
+    open: BTreeMap<u64, usize>,
+    /// The table's gone list holds an entry: set as one goes on it, cleared as a sweep empties
+    /// it, both with the write lock held too.
+    gone: bool,
+}
+
+impl<P: Platform> Tables<P> {
+    /// Removes `id`'s live entry, where it has one, as [`Self::retire`] does.
+    fn retire_live(
+        &mut self,
+        id: u64,
+        views: &mut Views,
+        pending: Vec<Pending>,
+    ) -> Option<Option<Removed<P>>> {
+        let owned = self.live.remove(&id)?;
+        Some(self.retire(id, owned, views, pending))
+    }
+}
+
+/// What [`Context::each_object`] calls with each entry of the table: its id, whether it was
+/// removed and is kept for an open view, its handle and its `Managed` CPU copy's buffer.
+pub(super) type EachEntry<'a, P> =
+    dyn FnMut(u64, bool, &ObjHandle<P>, Option<&<P as Platform>::Buffer>) + 'a;
 
 /// One context's state: its objects, and the drain its command buffers join.
 pub(crate) struct Context<P: Platform> {
     /// The context's id.
     pub(crate) id: u32,
     tables: RwLock<Tables<P>>,
+    /// The table's open views ([`Views`]), taken with `tables`' lock held where both are.
+    views: Mutex<Views>,
+    /// What a test runs at a step of a view's taking or close ([`ViewStep`]).
+    #[cfg(test)]
+    view_step: Mutex<Option<ViewStepHook>>,
     /// The command buffers committed since the context's last drain began: each holds a clone
     /// until its completion handler has run ([`super::GraphicsDecoder::drain_context`]).
     pub(crate) drain: Mutex<Arc<Drain>>,
@@ -419,9 +707,70 @@ pub(crate) struct Context<P: Platform> {
     /// (`GraphicsDecoder::refill_managed`): a command buffer's begin past one refills those made
     /// before it, under this lock, so no command buffer of the context is begun between.
     pub(crate) managed_recoveries: Mutex<u64>,
+    /// The context's live buffers over a copy of their read-only pages whose identity escaped
+    /// ([`super::escape`]): each adds itself at its first note and leaves at its drop.
+    pub(crate) escaped_copies: Arc<AtomicUsize>,
+    /// The platform's copies under the context's objects whose identity escaped, which each of
+    /// its command buffers syncs at its commit ([`super::escape`]): each object adds its copy at
+    /// its first note, a heap at its make, and takes it off at its drop.
+    pub(crate) escapes: EscapedCopies,
+}
+
+/// Tells the object `entry` holds, which a table stores under `id`, and its `Managed` CPU copy,
+/// where it has one, that id, which the rt platform's device names them by in its history of
+/// released ranges and its lines of the command buffers in flight at its loss
+/// (`super::super::fault_walk::name`): for a buffer, texture or heap, a downcast and an atomic
+/// store on the rt platform, two for a CPU copy; nothing on another platform or for another
+/// object.
+fn name_for_loss<P: Platform>(id: u64, entry: &Entry<P>) {
+    let object = match &entry.handle {
+        ObjHandle::Buffer(buffer) => TableObject::<P>::Buffer(buffer),
+        ObjHandle::Texture(texture) => TableObject::Texture(texture),
+        ObjHandle::Heap(heap) => TableObject::Heap(heap),
+        _ => return,
+    };
+    super::super::fault_walk::name(id, object);
+    if let Some(cpu) = (entry.managed.as_ref()).and_then(|copy| copy.cpu.as_ref()) {
+        super::super::fault_walk::name(id, TableObject::<P>::ManagedCopy(cpu));
+    }
 }
 
 impl<P: Platform> Context<P> {
+    /// Calls `f` with each entry of the table, its id, whether it was removed and is kept for an
+    /// open view, its handle and its `Managed` CPU copy's buffer, under a read of the table's lock
+    /// had within `bound`; false where the lock was not had in it (a device's loss,
+    /// `super::TableWalk`).
+    pub(super) fn each_object(&self, bound: std::time::Duration, f: &mut EachEntry<'_, P>) -> bool {
+        let Some(tables) = self.tables.try_read_for(bound) else {
+            return false;
+        };
+        fn cpu<P: Platform>(entry: &Entry<P>) -> Option<&P::Buffer> {
+            (entry.managed.as_ref()).and_then(|copy| copy.cpu.as_ref())
+        }
+        for (&id, owned) in &tables.live {
+            let entry = owned.entry();
+            f(id, false, &entry.handle, cpu(entry));
+        }
+        for g in &tables.gone {
+            let entry = g.removed.entry();
+            f(g.removed.id(), true, &entry.handle, cpu(entry));
+        }
+        true
+    }
+
+    /// The table's objects by kind as they are now ([`TableCounts`]), under a read of the table's
+    /// lock had within `bound`; `None` where the lock was not had in it.
+    pub(crate) fn counts(&self, bound: std::time::Duration) -> Option<TableCounts> {
+        let tables = self.tables.try_read_for(bound)?;
+        let mut counts = TableCounts::default();
+        let live = tables.live.values().map(|owned| (owned.entry(), false));
+        let gone = tables.gone.iter().map(|g| (g.removed.entry(), true));
+        for (entry, gone) in live.chain(gone) {
+            counts.add(entry, gone);
+        }
+        Some(counts)
+    }
+
     /// A context with no objects.
     pub(crate) fn new(id: u32) -> Self {
         Context {
@@ -430,78 +779,154 @@ impl<P: Platform> Context<P> {
                 live: HashMap::default(),
                 gone: Vec::new(),
                 clock: 0,
-                views: BTreeMap::new(),
                 spans: BTreeMap::new(),
                 longest: 0,
             }),
+            views: Mutex::default(),
+            #[cfg(test)]
+            view_step: Mutex::new(None),
             drain: Mutex::new(Arc::default()),
             managed_recoveries: Mutex::new(0),
+            escaped_copies: Arc::default(),
+            escapes: EscapedCopies::default(),
         }
     }
 
+    /// [`Self::insert_after`] with no command buffer to wait for.
+    #[cfg(test)]
+    pub(crate) fn insert(&self, id: u64, entry: Entry<P>, seen_from: Option<u64>) -> Made<P> {
+        self.insert_after(id, entry, seen_from, Vec::new())
+    }
+
     /// Stores `entry` under `id`, in place of what the id named, and the pointer to it; what it
-    /// replaced, to let go of where no view needs it. `seen_from` is the clock of the making
-    /// message's view of this table, where it has one ([`View::at`]), which names the entry
-    /// though taken before its make ([`View::made`]).
-    pub(crate) fn insert(&self, id: u64, mut entry: Entry<P>, seen_from: Option<u64>) -> Made<P> {
+    /// replaced, to let go of where no view needs it and every command buffer of `pending` is
+    /// committed (the module doc, "After the buffers posted before it"). `seen_from` is the clock
+    /// of the making message's view of this table, where it has one ([`View::at`]), which names
+    /// the entry though taken before its make ([`View::made`]). The entry's object is told `id`
+    /// for its device's loss ([`name_for_loss`]).
+    pub(crate) fn insert_after(
+        &self,
+        id: u64,
+        mut entry: Entry<P>,
+        seen_from: Option<u64>,
+        pending: Vec<Pending>,
+    ) -> Made<P> {
         let mut t = self.tables.write();
+        name_for_loss(id, &entry);
         t.clock += 1;
         entry.made = t.clock;
         entry.seen = seen_from.map_or(t.clock, |at| at.min(t.clock));
         t.count_span(entry.span);
         let owned = Owned::new(entry);
         let at = owned.0;
-        let replaced = t.live.insert(id, owned).and_then(|old| t.retire(id, old));
+        let replaced = (t.live.insert(id, owned))
+            .and_then(|old| t.retire(id, old, &mut self.views.lock(), pending));
         (at, replaced)
     }
 
-    /// [`Self::insert`], where `live` answers, under the table's lock, that the entry is still to
-    /// be stored; `None` where it is not.
+    /// [`Self::insert_after`], where `live` answers, under the table's lock, that the entry is
+    /// still to be stored; `None` where it is not.
     pub(crate) fn insert_if(
         &self,
         id: u64,
         mut entry: Entry<P>,
         seen_from: Option<u64>,
+        pending: Vec<Pending>,
         live: impl FnOnce() -> bool,
     ) -> Option<Made<P>> {
         let mut t = self.tables.write();
         if !live() {
             return None;
         }
+        name_for_loss(id, &entry);
         t.clock += 1;
         entry.made = t.clock;
         entry.seen = seen_from.map_or(t.clock, |at| at.min(t.clock));
         t.count_span(entry.span);
         let owned = Owned::new(entry);
         let at = owned.0;
-        let replaced = t.live.insert(id, owned).and_then(|old| t.retire(id, old));
+        let replaced = (t.live.insert(id, owned))
+            .and_then(|old| t.retire(id, old, &mut self.views.lock(), pending));
         Some((at, replaced))
     }
 
-    /// Removes `id`'s entry, where it has one: whether it was a texture, and it, to let go of,
-    /// where no view needs it.
+    /// The table's clock now: a view taken now is taken at it ([`View::take`]).
+    pub(crate) fn clock(&self) -> u64 {
+        self.tables.read().clock
+    }
+
+    /// The entry of `id` that a view taken at `at` names though it may have been stored after
+    /// the view's taking, since the message that made it began before ([`Self::insert_after`]'s
+    /// `seen_from`, the entry's `seen`, at or before `at`): the live one, else one removed since
+    /// `at` and kept for such a view. A view names it then as it names its message's own make
+    /// ([`View::made`]).
+    pub(crate) fn stored_for(&self, id: u64, at: u64) -> Option<NonNull<Entry<P>>> {
+        let t = self.tables.read();
+        if let Some(owned) = t.live.get(&id).filter(|o| o.entry().seen <= at) {
+            return Some(owned.0);
+        }
+        t.gone.iter().rev().find_map(|g| {
+            let r = &g.removed;
+            (r.id == id && r.owned.entry().seen <= at && at < g.at).then_some(r.owned.0)
+        })
+    }
+
+    /// [`Self::remove_after`] with no command buffer to wait for.
+    #[cfg(test)]
     pub(crate) fn remove(&self, id: u64) -> Option<(bool, Option<Removed<P>>)> {
+        let (retired, removed) = self.remove_after(id, Vec::new())?;
+        Some((retired.texture, removed))
+    }
+
+    /// Removes `id`'s entry, where it has one: what it was ([`Retired`]), and it, to let go of
+    /// where no view needs it and every command buffer of `pending` is committed (the module doc,
+    /// "After the buffers posted before it").
+    pub(crate) fn remove_after(
+        &self,
+        id: u64,
+        pending: Vec<Pending>,
+    ) -> Option<(Retired, Option<Removed<P>>)> {
         let mut t = self.tables.write();
-        let owned = t.live.remove(&id)?;
-        let texture = matches!(owned.entry().handle, ObjHandle::Texture(_));
-        Some((texture, t.retire(id, owned)))
+        let entry = t.live.get(&id)?.entry();
+        let retired = Retired {
+            texture: matches!(entry.handle, ObjHandle::Texture(_)),
+            in_flight: entry.live.as_ref().and_then(|l| l.destroyed_in_flight()),
+        };
+        let removed = t.retire_live(id, &mut self.views.lock(), pending)?;
+        Some((retired, removed))
     }
 
     /// Removes every entry, in the table's order: those to let go of now, where no view needs
-    /// them, and how many there were.
+    /// them, and how many there were. They wait for no command buffer's commit: a buffer posted
+    /// before the close that has not taken its view finds its context closed or its queue gone,
+    /// and runs nothing (the module doc).
     pub(crate) fn remove_all(&self) -> (Vec<Removed<P>>, usize) {
         let mut t = self.tables.write();
+        let mut views = self.views.lock();
         let ids: Vec<u64> = t.live.keys().copied().collect();
         let count = ids.len();
         let mut out = Vec::new();
         for id in ids {
-            if let Some(owned) = t.live.remove(&id)
-                && let Some(removed) = t.retire(id, owned)
-            {
+            if let Some(Some(removed)) = t.retire_live(id, &mut views, Vec::new()) {
                 out.push(removed);
             }
         }
         (out, count)
+    }
+
+    /// Lets go of the removed entries no open view names and no command buffer's commit holds any
+    /// more: at a buffer's end past its commit, where an entry waits for its queue
+    /// ([`Marks::has_parked`]), and at a queue's end (the module doc, "After the buffers posted
+    /// before it").
+    pub(crate) fn settle(&self) {
+        if !self.views.lock().gone {
+            return;
+        }
+        let out = {
+            let mut t = self.tables.write();
+            t.sweep(&mut self.views.lock())
+        };
+        let_go(out);
     }
 
     /// Whether any entry in the table lies in the `size` bytes at region offset `offset`: a span
@@ -545,6 +970,16 @@ impl<P: Platform> Context<P> {
         made.map(|(&id, _)| id).collect()
     }
 
+    /// The objects in the table, not those that stand for a refused create, each with its kind's
+    /// name (for the tests' failure messages).
+    #[cfg(test)]
+    pub(crate) fn kinds(&self) -> Vec<(u64, &'static str)> {
+        let t = self.tables.read();
+        let made = t.live.iter().filter(|(_, o)| o.made());
+        made.map(|(&id, o)| (id, o.entry().handle.kind_name()))
+            .collect()
+    }
+
     /// The ids that stand for a refused create ([`super::refused`]; for the tests).
     #[cfg(test)]
     pub(crate) fn refused_ids(&self) -> Vec<u64> {
@@ -581,7 +1016,7 @@ impl<P: Platform> Drop for Context<P> {
             .drain()
             .map(|(id, owned)| Removed { id, owned })
             .collect();
-        out.extend(std::mem::take(&mut t.gone).into_iter().map(|(r, _)| r));
+        out.extend(std::mem::take(&mut t.gone).into_iter().map(|g| g.removed));
         let_go(out);
     }
 }
@@ -593,7 +1028,7 @@ const SEEN_ROOM: usize = 32;
 /// How many entries [`View::find_all`] looks for under one hold of the table's lock: a command
 /// buffer of a few dispatches finds every name it has in one, and the table's makes and removals
 /// wait no longer than as many lookups.
-const FOUND_A_HOLD: usize = 32;
+pub(super) const FOUND_A_HOLD: usize = 32;
 
 /// A message's view of one context's table (the module doc): open from its taking until it drops,
 /// which lets go of the removed entries only it still kept. It lends the entries it finds for its
@@ -615,9 +1050,11 @@ impl<P: Platform> View<P> {
     /// A view of `context`'s table, taken now.
     pub(crate) fn take(context: Arc<Context<P>>) -> Self {
         let at = {
-            let mut t = context.tables.write();
+            let t = context.tables.read();
             let at = t.clock;
-            *t.views.entry(at).or_default() += 1;
+            #[cfg(test)]
+            context.step(ViewStep::Taking);
+            *context.views.lock().open.entry(at).or_default() += 1;
             at
         };
         View {
@@ -635,10 +1072,9 @@ impl<P: Platform> View<P> {
     /// buffer walked on another thread beside the rest ([`super::split`], "Two threads at once").
     /// The entries it keeps are let go of once both have closed, as any open view's are.
     pub(crate) fn twin(&self) -> Self {
-        {
-            let mut t = self.context.tables.write();
-            *t.views.entry(self.at).or_default() += 1;
-        }
+        // This view, open at the same clock, holds its count there: no removal's or sweep's answer
+        // changes with the twin's, so no lock of the table's is needed for it.
+        *self.context.views.lock().open.entry(self.at).or_default() += 1;
         View {
             context: Arc::clone(&self.context),
             at: self.at,
@@ -668,10 +1104,17 @@ impl<P: Platform> View<P> {
         };
         // SAFETY: the entry was in the table, made by the view's taking, or removed after it; or
         // it is the message's own make, whose `seen` is this view's clock or earlier (the
-        // decoder's `view_at`), removed (if at all) after this view's taking. Either way this view
+        // decoder's `view_at`), or one stored for the view since ([`Context::stored_for`]), whose
+        // `seen` is too, either removed (if at all) after this view's taking. Either way this view
         // names it, so it is freed only once no such view is open, and this one is until it
         // drops: it outlives `&self`.
         found.map(|p| unsafe { p.as_ref() })
+    }
+
+    /// Whether the view has its answer for `id` already, found, made or removed: a
+    /// [`Self::get`] of it takes no lock of the table's.
+    pub(crate) fn found(&self, id: u64) -> bool {
+        self.seen.borrow().contains_key(&id)
     }
 
     /// Finds each of `ids` the view has not found yet, [`FOUND_A_HOLD`] of them under each hold
@@ -718,18 +1161,59 @@ impl<P: Platform> View<P> {
 }
 
 impl<P: Platform> Drop for View<P> {
+    /// Uncounts the view; then, where the table's gone list holds an entry, lets go of those no
+    /// open view names any more ([`Views`]).
     fn drop(&mut self) {
-        let out = {
-            let mut t = self.context.tables.write();
-            if let Some(n) = t.views.get_mut(&self.at) {
+        let gone = {
+            let mut views = self.context.views.lock();
+            if let Some(n) = views.open.get_mut(&self.at) {
                 *n -= 1;
                 if *n == 0 {
-                    t.views.remove(&self.at);
+                    views.open.remove(&self.at);
                 }
             }
-            t.sweep()
+            views.gone
+        };
+        if !gone {
+            return;
+        }
+        #[cfg(test)]
+        self.context.step(ViewStep::Uncounted);
+        let out = {
+            let mut t = self.context.tables.write();
+            t.sweep(&mut self.context.views.lock())
         };
         let_go(out);
+    }
+}
+
+/// A step of a view's taking or close, at which a test runs what it set
+/// ([`Context::on_view_step`]), to put another thread's work there.
+#[cfg(test)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum ViewStep {
+    /// The table's clock read for the view, its read lock held, the view not yet counted.
+    Taking,
+    /// The view uncounted, the gone list holding an entry, before the sweep.
+    Uncounted,
+}
+
+/// What a test runs at a [`ViewStep`].
+#[cfg(test)]
+type ViewStepHook = Arc<dyn Fn(ViewStep) + Send + Sync>;
+
+#[cfg(test)]
+impl<P: Platform> Context<P> {
+    /// Runs `hook` at each step of a view's taking or close from now on.
+    pub(crate) fn on_view_step(&self, hook: impl Fn(ViewStep) + Send + Sync + 'static) {
+        *self.view_step.lock() = Some(Arc::new(hook));
+    }
+
+    fn step(&self, step: ViewStep) {
+        let hook = self.view_step.lock().clone();
+        if let Some(hook) = hook {
+            hook(step);
+        }
     }
 }
 
@@ -771,6 +1255,176 @@ mod tests {
         );
         let late = View::take(Arc::clone(&ctx));
         assert!(late.get(1).is_none());
+        assert!(late.get(2).is_some());
+    }
+
+    /// The table's counts tell its textures and buffers by kind, live apart from those removed and
+    /// kept for an open view, and leave out every other kind of object.
+    #[test]
+    fn the_counts_tell_live_textures_and_buffers_apart_from_the_kept() {
+        use reims_vgpu_vulkan::core::platform::device::GpuDevice as _;
+        use reims_vgpu_vulkan::core::platform::values::TextureDesc;
+        use reims_vgpu_vulkan::core::raise::OnFault;
+        let p = FakePlatform::new();
+        let device = p.device();
+        let buffer = || {
+            let made = device.new_buffer_of_length(OnFault::Die, 64, 0);
+            ObjHandle::Buffer(made.unwrap().unwrap())
+        };
+        let desc = p.texture_descriptor(&TextureDesc {
+            width: 4,
+            height: 4,
+            ..TextureDesc::default()
+        });
+        let texture = || {
+            let made = device.new_texture(OnFault::Die, &desc);
+            ObjHandle::Texture(made.unwrap().unwrap())
+        };
+        let ctx = Arc::new(Context::<FakePlatform>::new(1));
+        drop(ctx.insert(1, Entry::of(texture()), None));
+        drop(ctx.insert(2, Entry::of(texture()), None));
+        drop(ctx.insert(3, Entry::of(buffer()).over_cache(true), None));
+        drop(ctx.insert(4, Entry::of(buffer()).over_view(), None));
+        drop(ctx.insert(5, Entry::of(fence(&p)), None));
+        let view = View::take(Arc::clone(&ctx));
+        assert!(view.get(2).is_some());
+        assert!(
+            ctx.remove(2).is_some_and(|(_, now)| now.is_none()),
+            "kept for the view"
+        );
+        let counts = ctx.counts(std::time::Duration::from_secs(1)).unwrap();
+        assert_eq!((counts.textures, counts.textures_gone), (1, 1));
+        assert_eq!((counts.buffers, counts.buffers_gone), (2, 0));
+        assert_eq!((counts.over_cache, counts.over_view), (1, 1));
+        assert_eq!(
+            (counts.shape_views, counts.shown_views, counts.heaps),
+            (0, 0, 0)
+        );
+        drop(view);
+        let mut sum = ctx.counts(std::time::Duration::from_secs(1)).unwrap();
+        assert_eq!(sum.textures_gone, 0, "let go of with the view");
+        sum.sum(&counts);
+        assert_eq!((sum.textures, sum.buffers), (2, 4));
+    }
+
+    /// Holds the first view step of `want` a thread comes to, there, until the test lets it go:
+    /// the step's answer on `at` once there, and the thread goes on once `go` is sent to. Every
+    /// later step runs on.
+    fn hold_first(
+        ctx: &Context<FakePlatform>,
+        want: ViewStep,
+    ) -> (std::sync::mpsc::Receiver<()>, std::sync::mpsc::Sender<()>) {
+        let (at_tx, at) = std::sync::mpsc::channel();
+        let (go, go_rx) = std::sync::mpsc::channel::<()>();
+        let held = std::sync::atomic::AtomicBool::new(false);
+        let (at_tx, go_rx) = (Mutex::new(at_tx), Mutex::new(go_rx));
+        ctx.on_view_step(move |step| {
+            if step == want && !held.swap(true, std::sync::atomic::Ordering::AcqRel) {
+                at_tx.lock().send(()).unwrap();
+                go_rx.lock().recv().unwrap();
+            }
+        });
+        (at, go)
+    }
+
+    /// A view's taking reads the table's clock and counts the view with the table's read lock
+    /// held: a removal, which takes its write lock, comes wholly before it or after it. Held
+    /// between the two, the taking keeps the write lock from every removal; the removal after it
+    /// keeps the entry for the view, which finds it, and lets go of it once the view closes. A
+    /// removal before a taking is not seen by its view.
+    #[test]
+    fn a_views_taking_and_a_removal_come_one_after_the_other() {
+        let p = FakePlatform::new();
+        let ctx = Arc::new(Context::<FakePlatform>::new(1));
+        for id in [1, 2] {
+            let (_, replaced) = ctx.insert(id, Entry::of(fence(&p)), None);
+            assert!(replaced.is_none());
+        }
+        let (at, go) = hold_first(&ctx, ViewStep::Taking);
+        std::thread::scope(|scope| {
+            let taking = scope.spawn(|| View::take(Arc::clone(&ctx)));
+            at.recv().unwrap();
+            assert!(
+                ctx.tables.try_write().is_none(),
+                "no removal while the taking holds the read lock"
+            );
+            assert!(
+                ctx.views.lock().open.is_empty(),
+                "not counted yet, the clock read"
+            );
+            go.send(()).unwrap();
+            let view = taking.join().unwrap();
+            assert!(
+                ctx.remove(1).is_some_and(|(_, now)| now.is_none()),
+                "kept for the view taken before the removal"
+            );
+            assert!(view.get(1).is_some(), "the view finds it");
+            assert_eq!(ctx.gone_len(), 1);
+            drop(view);
+            assert_eq!(ctx.gone_len(), 0, "let go of as the view closes");
+        });
+        assert!(
+            ctx.remove(2).is_some_and(|(_, now)| now.is_some()),
+            "no view open: let go of at once"
+        );
+        let late = View::take(Arc::clone(&ctx));
+        assert!(late.get(2).is_none(), "removed before the view: not seen");
+    }
+
+    /// A view's close uncounts it before it sweeps the gone list, with no lock of the table's
+    /// held between: a removal there finds the view closed and lets go of its entry at once, a
+    /// view closed meanwhile sweeps what neither names, and the sweep after lets go of what is
+    /// left, each entry once.
+    #[test]
+    fn a_removal_between_a_views_uncounting_and_its_sweep_lets_go_at_once() {
+        let p = FakePlatform::new();
+        let ctx = Arc::new(Context::<FakePlatform>::new(1));
+        for id in [1, 2, 3] {
+            let (_, replaced) = ctx.insert(id, Entry::of(fence(&p)), None);
+            assert!(replaced.is_none());
+        }
+        let first = View::take(Arc::clone(&ctx));
+        let second = View::take(Arc::clone(&ctx));
+        assert!(first.get(1).is_some() && second.get(1).is_some());
+        assert!(
+            ctx.remove(3).is_some_and(|(_, now)| now.is_none()),
+            "kept for the open views"
+        );
+        let (at, go) = hold_first(&ctx, ViewStep::Uncounted);
+        std::thread::scope(|scope| {
+            let closing = scope.spawn(move || drop(first));
+            at.recv().unwrap();
+            assert!(
+                ctx.tables.try_write().is_some(),
+                "no lock of the table's held between the two"
+            );
+            assert_eq!(
+                ctx.views.lock().open.values().sum::<usize>(),
+                1,
+                "the first uncounted"
+            );
+            drop(second);
+            assert_eq!(
+                ctx.gone_len(),
+                0,
+                "the second's sweep let go of what neither names"
+            );
+            assert!(
+                ctx.remove(1).is_some_and(|(_, now)| now.is_some()),
+                "both closed: let go of at once"
+            );
+            go.send(()).unwrap();
+            closing.join().unwrap();
+        });
+        assert_eq!(ctx.gone_len(), 0, "the first's sweep found nothing more");
+        let views = ctx.views.lock();
+        assert!(
+            views.open.is_empty() && !views.gone,
+            "nothing open, nothing gone"
+        );
+        drop(views);
+        let late = View::take(Arc::clone(&ctx));
+        assert!(late.get(1).is_none() && late.get(3).is_none());
         assert!(late.get(2).is_some());
     }
 

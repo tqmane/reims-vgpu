@@ -10,7 +10,8 @@
 //! - **A buffer**, on any GPU: the platform's no-copy `Managed` buffer over its CPU copy's bytes,
 //!   at the guest's address. The platform keeps the copies Metal keeps: one where the GPU shares
 //!   the CPU's memory; on any other GPU a GPU copy in the GPU's memory, with the guest's bytes its
-//!   CPU copy, copied in whole at the make, a range at each `didModifyRange:` by the next
+//!   CPU copy, copied in whole at the make (but for the bytes a `MANAGED_BUFFER_CREATE` says read
+//!   zero, which start as zeros the GPU writes), a range at each `didModifyRange:` by the next
 //!   submission, and copied out whole at each `synchronizeResource:` where the blit encoder runs
 //!   it (the Vulkan platform's runtime, whose `managed_copy` module says so; where the GPU's
 //!   memory has no room for the copy, the buffer lies in its bytes, as a `Shared` one does, which
@@ -33,7 +34,13 @@
 //! out once the process's command buffers answered `CB_SUBMITTED` before it are committed, with no
 //! wait on ring 0 ([`GraphicsDecoder::after_submitted`]); every command buffer of the process
 //! begun after it, on any queue, is committed after it, so it is ordered before every command
-//! buffer committed after it, as Metal promises.
+//! buffer committed after it, as Metal promises. The bytes a command buffer wrote in its own
+//! `Managed` chunks of `set*Bytes:` data ride its stream instead (`RGFX_OP_UPLOADS_WRITTEN`, where
+//! the guest took `RGFX_FEATURE_UPLOADS_WRITTEN`), each the platform's `didModifyRange:` from the
+//! buffer's start as the buffer begins, on its thread, before its commit
+//! ([`GraphicsDecoder::uploads_written`]): no command buffer committed before it uses a chunk it
+//! names, as the bundle gives a chunk back to its pool only once the buffer that used it has
+//! completed, so the buffer waits for no message on ring 0 for them.
 //!
 //! A shape the platform cannot make in place takes the two copies on any GPU: more than one level,
 //! a cube, a 3D texture, a block-compressed format. No creator of a texture over a buffer makes
@@ -57,6 +64,16 @@
 //! past a full device-local heap), and lays a buffer whose GPU copy has no room in its bytes, so
 //! its refusal comes only where that memory is gone too.
 //!
+//! **At the copy's address.** Where the guest's driver took `RGFX_FEATURE_MANAGED_AT_COPY`
+//! ([`GraphicsDecoder::set_managed_at_copy`]), which a host offers where the GPU shares the CPU's
+//! memory and the platform keeps pins only in its known blocks, a `MANAGED_BUFFER_CREATE`'s
+//! address is its CPU copy's first byte's: a `Managed` buffer there is its bytes, a range of the
+//! block its copy lies in. A buffer the platform makes at any other address, its copy's bytes in no
+//! block it knows, is kept where the platform made it, as the same create makes it where the guest
+//! did not take the bit: Metal makes the buffer, so the create is not refused, and the guest's
+//! pointers to it hold the address the guest posted. Each is counted ([`MANAGED_AT_COPY_UNKEPT`]),
+//! the first logged.
+//!
 //! **After a recovery of the device** (the platform made its lost GPU again,
 //! [`GpuDevice::recoveries`]), a texture of two copies keeps its CPU copy, the guest's bytes, but
 //! the platform carries its GPU copy with its contents lost. Metal documents no loss of a
@@ -67,14 +84,15 @@
 //! are the platform's, and its runtime carries them with the host copy's bytes.
 
 use std::sync::Arc;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 
 use reims_vgpu_graphics::managed::LinearLayout;
+use reims_vgpu_graphics::ops::RgfxUploadWritten;
 use reims_vgpu_graphics::region::Region;
 use reims_vgpu_graphics::wire::{
-    RGFX_MANAGED_TEXTURE_LINEAR, RgfxBufferDidModifyRange, RgfxBufferManagedAtOffset,
-    RgfxBufferOverHostMemory, RgfxManagedBufferCreate, RgfxManagedTextureCreate,
-    RgfxTextureReplaceRegion,
+    RGFX_MANAGED_BUFFER_ZERO_OFFSET, RGFX_MANAGED_TEXTURE_LINEAR, RgfxBufferDidModifyRange,
+    RgfxBufferManagedAtOffset, RgfxBufferOverHostMemory, RgfxManagedBufferCreate,
+    RgfxManagedBufferZero, RgfxManagedTextureCreate, RgfxTextureReplaceRegion,
 };
 use reims_vgpu_vulkan::core::host::HostPtr;
 use reims_vgpu_vulkan::core::platform::blit::{BlitCmd, BlitEncoder};
@@ -85,10 +103,21 @@ use reims_vgpu_vulkan::core::platform::values::{BufferDesc, OptionSet};
 use reims_vgpu_vulkan::core::platform::{Handle, HostRange, Platform};
 use reims_vgpu_vulkan::core::raise::{OnFault, RaiseResult};
 
+use super::surface_pages::TEARDOWN;
 use super::tables::{Entry, GuestBytes};
+use super::worker::Worker;
 use super::{
-    DecodeError, Drain, GraphicsDecoder, ObjHandle, op_fault, read, refusing, texture_desc,
+    DecodeError, Drain, GraphicsDecoder, ObjHandle, op_fault, read, read_at, refusing, texture_desc,
 };
+
+/// The degradation code of a `MANAGED_BUFFER_CREATE` at its CPU copy's address, where the guest
+/// took `MANAGED_AT_COPY`, that the platform made at another (the module doc, "At the copy's
+/// address"): kept there, as the create makes it without the bit, and counted per create.
+pub(crate) const MANAGED_AT_COPY_UNKEPT: &str = "managed-at-copy-unkept";
+
+/// Whether a create counted as [`MANAGED_AT_COPY_UNKEPT`] was logged: its line is logged the
+/// first time alone, the rest counted (docs/conventions.md).
+static AT_COPY_LOGGED: AtomicBool = AtomicBool::new(false);
 
 /// `MTLStorageModeManaged`.
 pub(super) const STORAGE_MODE_MANAGED: u64 = 1;
@@ -135,6 +164,60 @@ pub(crate) struct ManagedCopy<P: Platform> {
     /// its GPU copy holds what the uploads from its CPU copy brought, its make's, then each
     /// refill's ([`GraphicsDecoder::refill_managed`]). Unread for any other.
     pub(super) gpu_as_of: AtomicU64,
+}
+
+/// What a no-copy `Managed` buffer over the guest's bytes holds until the platform runs its
+/// deallocator, so the bytes stay mapped until then ([`GraphicsDecoder::buffer_over_bytes`]).
+enum BytesHold<P: Platform> {
+    /// The `Shared` buffer whose contents the bytes are (`MANAGED_BUFFER_CREATE`), which holds
+    /// what keeps them mapped: its block of the region, its heap, or a pages block's view.
+    Buffer(CopyBufferHold<P>),
+    /// What keeps the bytes of the heap they lie in mapped, where it lies over any but the
+    /// region's ([`Entry::ram_kept`], `BUFFER_MANAGED_AT_OFFSET`).
+    Kept {
+        _kept: Option<super::tables::BytesKeep>,
+    },
+}
+
+/// A `MANAGED_BUFFER_CREATE`'s hold of its CPU copy's `Shared` buffer ([`BytesHold::Buffer`]),
+/// which the deallocator of the no-copy buffer over its bytes keeps: the buffer is let go of on
+/// the surface worker ([`TEARDOWN`]), never where the hold goes.
+///
+/// The Vulkan platform runs the deallocator from rt's release of its import of the bytes, on rt's
+/// block-maker thread, or at the device's teardown on the thread that ends it, and that release
+/// makes no call into rt and drops no handle of rt's (metal2vulkan-runtime's `import.rs`). The
+/// CPU copy's buffer is such a handle, perhaps its device's last. So the hold hands it over: the
+/// release ends once the job is queued, a lock of the worker's alone taken and no wait, and a
+/// thread of the worker's, outside every callback of rt's, lets go of it after the release, where
+/// rt's teardown may run if it was the device's last handle. Where the OS refuses the worker a
+/// thread, the buffer waits for one of the worker's threads running, and where none runs, the
+/// process ends at the refused spawn ([`Worker::drop_from_release`]). The hold keeps the worker,
+/// so the hand-over works after the decoder went too. The bytes stay mapped the hop longer, never
+/// shorter: rt reads none of them once it ran the release.
+///
+/// A release at the device's teardown never holds one: the buffer keeps the device alive, the
+/// platform's handle of it and rt's own, and rt tears a device down only once every handle of it
+/// and of every object made from it is gone, so a hold still in a release keeps its device from
+/// teardown until the release has run and the worker has let go of the buffer.
+///
+/// Where the platform refuses the no-copy buffer, it drops the deallocator unrun before the make
+/// returns, on the decoder's thread (core's `NoCopyDeallocator`): the hold goes then as any hold
+/// goes, the buffer on the surface worker, so a refused create keeps no handle of the
+/// platform's. The guest sees nothing of it: its CPU copy's object holds the buffer.
+struct CopyBufferHold<P: Platform> {
+    /// The CPU copy's guest object, which names it where its release is refused.
+    obj_id: u64,
+    /// Taken as it goes.
+    buffer: Option<P::Buffer>,
+    worker: Arc<Worker>,
+}
+
+impl<P: Platform> Drop for CopyBufferHold<P> {
+    fn drop(&mut self) {
+        if let Some(buffer) = self.buffer.take() {
+            self.worker.drop_from_release(TEARDOWN, self.obj_id, buffer);
+        }
+    }
 }
 
 /// A two-copy `Managed` texture whose GPU copy a recovery lost, to fill again from its CPU copy
@@ -196,8 +279,9 @@ impl<P: Platform> Refill<P> {
 /// Whether a texture over a buffer can have the shape `create` names: a one-level, one-sample 2D
 /// texture or 2D array of a pixel format the guest calls linear, the shapes the platform's two
 /// creators over a buffer make (`newTextureWithDescriptor:offset:bytesPerRow:` a 2D texture, the
-/// linear SPI a 2D array too). Neither makes a texture of more than one level, a cube, a 3D
-/// texture or one of a block-compressed format, as Metal's do not.
+/// linear SPI a 2D array too; the Vulkan platform's makes none, and a 2D array is two copies
+/// there, logged). Neither makes a texture of more than one level, a cube, a 3D texture or one of
+/// a block-compressed format, as Metal's do not.
 fn in_place_shape(create: &RgfxManagedTextureCreate) -> bool {
     let d = &create.desc;
     let shaped = match d.texture_type {
@@ -209,6 +293,20 @@ fn in_place_shape(create: &RgfxManagedTextureCreate) -> bool {
         && shaped
         && d.mipmap_level_count == 1
         && d.sample_count <= 1
+}
+
+/// Logs, the first time, an `UPLOADS_WRITTEN` record the host drops: `what` it does wrong.
+fn log_upload_dropped(w: &RgfxUploadWritten, what: &str) {
+    static LOGGED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+    if !LOGGED.swap(true, std::sync::atomic::Ordering::Relaxed) {
+        log::warn!(
+            target: "reims_vgpu::graphics",
+            "an UPLOADS_WRITTEN record of object {:#x}, {} bytes, {what}: dropped, and its \
+             command buffer runs (logged once)",
+            w.buffer_obj_id,
+            w.length
+        );
+    }
 }
 
 /// Logs, the first time, a `Managed` texture of a shape that lies over its CPU copy on a GPU that
@@ -284,6 +382,7 @@ impl<P: Platform> GraphicsDecoder<P> {
             contents: Some(bytes),
             no_copy: true,
             deallocator: Some(Box::new(move |_, _| drop(keep))),
+            zero_from: None,
         })
     }
 
@@ -297,12 +396,14 @@ impl<P: Platform> GraphicsDecoder<P> {
     ) -> RaiseResult<Result<(), DecodeError>> {
         let options = u64::from(m.options);
         let pin = (m.gpu_address != 0).then_some(m.gpu_address);
-        let Some(buffer) =
-            self.buffer_over_block(device, m.region_offset, m.length, options, pin)?
+        let kind = super::unkept::Kind::managed(self.unified());
+        let Some(buffer) = kind
+            .making(|| self.buffer_over_block(device, m.region_offset, m.length, options, pin))?
         else {
             return Ok(Err(DecodeError::Refused));
         };
-        self.store_managed_buffer(m.obj_id, buffer, m.region_offset, m.length);
+        let live = self.made_as(kind, pin, buffer.gpu_address());
+        self.store_managed_buffer(m.obj_id, buffer, (m.region_offset, m.length), live);
         Ok(Ok(()))
     }
 
@@ -363,10 +464,18 @@ impl<P: Platform> GraphicsDecoder<P> {
             at,
             length: m.length,
         };
-        let Some(buffer) = self.buffer_over_bytes(device, bytes, m.length, options, pin, None)?
+        // The buffer holds what keeps the heap's bytes mapped, as the heap does: the heap may go
+        // first.
+        let keep = BytesHold::Kept {
+            _kept: self.ram_kept_of(m.heap_obj_id),
+        };
+        let kind = super::unkept::Kind::managed(self.unified());
+        let Some(buffer) = kind
+            .making(|| self.buffer_over_bytes(device, bytes, m.length, options, pin, keep, None))?
         else {
             return Ok(Err(DecodeError::Refused));
         };
+        let live = self.made_as(kind, pin, buffer.gpu_address());
         let copy = ManagedCopy {
             at,
             length: m.length,
@@ -375,7 +484,7 @@ impl<P: Platform> GraphicsDecoder<P> {
             ram,
             gpu_as_of: AtomicU64::new(0),
         };
-        self.store_managed(m.obj_id, buffer, span, copy);
+        self.store_managed(m.obj_id, buffer, span, copy, live);
         Ok(Ok(()))
     }
 
@@ -390,6 +499,13 @@ impl<P: Platform> GraphicsDecoder<P> {
     /// than the buffer, is a bad reference; a buffer of no bytes is malformed, and one of options
     /// other than `Managed`, or whose CPU copy lies over pages its process maps read-only, which
     /// the copies would write ([`Self::copy_admitted`]), is refused.
+    ///
+    /// Where the message carries an [`RgfxManagedBufferZero`] from a byte before the buffer's
+    /// length, the guest says the CPU copy reads zero from there, and the platform is told so
+    /// (`BufferDesc::zero_from`): a GPU copy of the platform's starts with zeros its GPU writes
+    /// there, rather than with those bytes copied in, as Metal's GPU copy of a buffer made with no
+    /// bytes holds. A message without it, or from the length or past it, tells the platform
+    /// nothing, and the GPU copy starts as the CPU copy's bytes.
     pub(super) fn managed_buffer_create(
         &self,
         device: &P::Device,
@@ -405,6 +521,9 @@ impl<P: Platform> GraphicsDecoder<P> {
         if m.length == 0 {
             return Ok(Err(DecodeError::Malformed));
         }
+        let zero_from = read_at::<RgfxManagedBufferZero>(message, RGFX_MANAGED_BUFFER_ZERO_OFFSET)
+            .map(|zero| zero.zero_from)
+            .filter(|&from| from < m.length);
         let (Some(ObjHandle::Buffer(cpu)), Some(bytes)) = (
             self.named(m.cpu_buffer_obj_id),
             self.bytes_of(m.cpu_buffer_obj_id),
@@ -420,11 +539,34 @@ impl<P: Platform> GraphicsDecoder<P> {
         }
         let cpu = cpu.clone_ref();
         let pin = (m.gpu_address != 0).then_some(m.gpu_address);
-        let Some(buffer) =
-            self.buffer_over_bytes(device, bytes, m.length, options, pin, Some(cpu))?
+        let kind = super::unkept::Kind::managed(self.unified());
+        let keep = BytesHold::Buffer(CopyBufferHold {
+            obj_id: m.cpu_buffer_obj_id,
+            buffer: Some(cpu),
+            worker: Arc::clone(&self.shared.surface_worker),
+        });
+        let Some(buffer) = kind.making(|| {
+            self.buffer_over_bytes(device, bytes, m.length, options, pin, keep, zero_from)
+        })?
         else {
             return Ok(Err(DecodeError::Refused));
         };
+        let made = buffer.gpu_address();
+        // The at-copy create the platform made elsewhere: kept there, as the create without the
+        // bit makes it, since Metal makes the buffer (the module doc, "At the copy's address").
+        if (self.shared.managed_at_copy).load(Ordering::Acquire) && pin != Some(made) {
+            reims_vgpu_vulkan::answer::count_kind(MANAGED_AT_COPY_UNKEPT);
+            if !AT_COPY_LOGGED.swap(true, Ordering::Relaxed) {
+                log::warn!(
+                    target: "reims_vgpu::graphics", kind:% = MANAGED_AT_COPY_UNKEPT;
+                    "the Managed buffer {:#x} at its CPU copy {:#x}'s address {:#x}: the \
+                     platform made it at {made:#x}, where it is kept, as without \
+                     MANAGED_AT_COPY ({MANAGED_AT_COPY_UNKEPT}; the rest are counted)",
+                    m.obj_id, m.cpu_buffer_obj_id, m.gpu_address
+                );
+            }
+        }
+        let live = self.made_as(kind, pin, made);
         let copy = ManagedCopy {
             at: bytes.at,
             length: m.length,
@@ -433,16 +575,23 @@ impl<P: Platform> GraphicsDecoder<P> {
             ram: bytes.ram,
             gpu_as_of: AtomicU64::new(0),
         };
-        let mut entry = Entry::of(ObjHandle::Buffer(buffer)).over(span);
+        let mut entry = Entry::of(ObjHandle::Buffer(buffer))
+            .over(span)
+            .counted(live);
         entry.managed = Some(copy);
         self.store(m.obj_id, entry);
         Ok(Ok(()))
     }
 
     /// A no-copy buffer of `options` over the first `length` bytes of the guest's `bytes`, at the
-    /// guest's `pin`: a `Managed` buffer over its CPU copy. It keeps `keep`, where given, the
-    /// `Shared` buffer whose contents the bytes are, until the platform frees it, so a pages
-    /// block's view they lie in stays mapped.
+    /// guest's `pin`: a `Managed` buffer over its CPU copy, whose bytes from `zero_from`, where
+    /// the guest said so, read zero. It keeps `keep` ([`BytesHold`]) until the platform runs its
+    /// deallocator, once it let go of its import of the bytes, so the guest's RAM or a pages
+    /// block's view they lie in stays mapped until then.
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "the buffer's descriptor, its guest bytes and what it keeps"
+    )]
     fn buffer_over_bytes(
         &self,
         device: &P::Device,
@@ -450,7 +599,8 @@ impl<P: Platform> GraphicsDecoder<P> {
         length: u64,
         options: u64,
         pin: Option<u64>,
-        keep: Option<P::Buffer>,
+        keep: BytesHold<P>,
+        zero_from: Option<u64>,
     ) -> RaiseResult<Option<P::Buffer>> {
         let region = Arc::clone(&self.region);
         let first = match bytes.ram {
@@ -458,9 +608,9 @@ impl<P: Platform> GraphicsDecoder<P> {
             None => HostPtr::from_ptr(region.base().wrapping_add(bytes.at as usize)),
         };
         // SAFETY: the bytes lie in the guest's memory (the caller checked `length` against
-        // them): in the guest's RAM mapping, which stays mapped as long as the device, in a view
-        // `keep` keeps mapped, or in the region, which `region` keeps mapped; the deallocator
-        // holds both until the platform frees the buffer.
+        // them): in the guest's RAM or a pages block's view, which `keep` keeps mapped, or in the
+        // region, which `region` keeps mapped; the deallocator holds both until the platform runs
+        // it.
         let range = unsafe { HostRange::new(first, length) };
         device.new_buffer(BufferDesc {
             length,
@@ -469,12 +619,19 @@ impl<P: Platform> GraphicsDecoder<P> {
             contents: Some(range),
             no_copy: true,
             deallocator: Some(Box::new(move |_, _| drop((keep, region)))),
+            zero_from,
         })
     }
 
     /// Stores the `Managed` buffer `obj_id`, whose CPU copy is the `length` bytes at `at` in the
-    /// region.
-    fn store_managed_buffer(&self, obj_id: u64, buffer: P::Buffer, at: u64, length: u64) {
+    /// region, counted as made while it lives where `live` is given.
+    fn store_managed_buffer(
+        &self,
+        obj_id: u64,
+        buffer: P::Buffer,
+        (at, length): (u64, u64),
+        live: Option<super::unkept::Live>,
+    ) {
         let copy = ManagedCopy {
             at,
             length,
@@ -483,18 +640,22 @@ impl<P: Platform> GraphicsDecoder<P> {
             ram: None,
             gpu_as_of: AtomicU64::new(0),
         };
-        self.store_managed(obj_id, buffer, (at, length), copy);
+        self.store_managed(obj_id, buffer, (at, length), copy, live);
     }
 
-    /// Stores the `Managed` buffer `obj_id`, lying over the region's `span`, and its CPU copy.
+    /// Stores the `Managed` buffer `obj_id`, lying over the region's `span`, and its CPU copy,
+    /// counted as made while it lives where `live` is given.
     fn store_managed(
         &self,
         obj_id: u64,
         buffer: P::Buffer,
         span: (u64, u64),
         copy: ManagedCopy<P>,
+        live: Option<super::unkept::Live>,
     ) {
-        let mut entry = Entry::of(ObjHandle::Buffer(buffer)).over(Some(span));
+        let mut entry = Entry::of(ObjHandle::Buffer(buffer))
+            .over(Some(span))
+            .counted(live);
         entry.managed = Some(copy);
         self.store(obj_id, entry);
     }
@@ -502,8 +663,9 @@ impl<P: Platform> GraphicsDecoder<P> {
     /// `BUFFER_DID_MODIFY_RANGE`: the platform's `didModifyRange:` of the range, which brings it
     /// from the CPU copy to the GPU's where the buffer is two copies, after the context's buffers
     /// answered before it are committed ([`Self::after_submitted`], which `drain` is held
-    /// through). A bad reference for an object that is no `Managed` buffer; malformed for a range
-    /// past it: both found here.
+    /// through), counted among the app's ranges once carried out (`summary::managed`). A bad
+    /// reference for an object that is no `Managed` buffer; malformed for a range past it: both
+    /// found here.
     pub(super) fn did_modify_range(
         &self,
         message: &[u8],
@@ -531,9 +693,58 @@ impl<P: Platform> GraphicsDecoder<P> {
         }
         let buffer = buffer.clone_ref();
         self.after_submitted("BUFFER_DID_MODIFY_RANGE", m.obj_id, drain, move || {
-            buffer.did_modify_range(OnFault::Return, NsRange::new(m.location, m.length))
+            buffer.did_modify_range(OnFault::Return, NsRange::new(m.location, m.length))?;
+            super::super::summary::managed::range_carried_out(m.length);
+            Ok(())
         });
         Ok(Ok(()))
+    }
+
+    /// A command buffer's `UPLOADS_WRITTEN` records, `written`, as it begins: the platform's
+    /// `didModifyRange:` of each buffer's bytes from its start, which brings them to its GPU copy
+    /// by the buffer's commit, at once, as the buffer's own chunks are used by no command buffer
+    /// committed before it (the module doc). A buffer whose create the host refused holds
+    /// nothing to bring over ([`super::refused`]). A record of an object that is no `Managed`
+    /// buffer, or of bytes past one, is dropped (logged once), and so is one the platform raises
+    /// at (logged), as a range message the host refuses or cannot carry out is, and the buffer
+    /// runs, as it would behind such a message, the same whether or not it was answered at its
+    /// doorbell before its begin. The records carried out are counted as the buffer's upload
+    /// chunks (`summary::managed`).
+    pub(super) fn uploads_written(&self, written: &[RgfxUploadWritten]) {
+        let (mut chunks, mut bytes) = (0, 0);
+        for w in written {
+            if let Some(ObjHandle::Refused(r)) = self.named(w.buffer_obj_id) {
+                r.used(w.buffer_obj_id);
+                continue;
+            }
+            let (Some(ObjHandle::Buffer(buffer)), Some(copy)) = (
+                self.named(w.buffer_obj_id),
+                self.managed_copy(w.buffer_obj_id),
+            ) else {
+                log_upload_dropped(w, "names no Managed buffer");
+                continue;
+            };
+            if copy.layout.is_some() || w.length > copy.length {
+                log_upload_dropped(w, "reaches past its Managed buffer");
+                continue;
+            }
+            if w.length == 0 {
+                continue;
+            }
+            let (obj_id, range) = (w.buffer_obj_id, NsRange::new(0, w.length));
+            match refusing(|| buffer.did_modify_range(OnFault::Return, range)) {
+                Ok(()) => {
+                    chunks += 1;
+                    bytes += w.length;
+                }
+                Err(raise) => log::warn!(
+                    target: "reims_vgpu::graphics", kind:% = raise;
+                    "UPLOADS_WRITTEN of object {obj_id:#x} was not carried out: the platform \
+                     raised ({raise:?})"
+                ),
+            }
+        }
+        super::super::summary::managed::uploads_carried_out(chunks, bytes);
     }
 
     /// Whether a `Managed` object `name` makes may take the CPU copy that lies over `span` (its
@@ -597,9 +808,9 @@ impl<P: Platform> GraphicsDecoder<P> {
                 return Ok(None);
             };
             // A 2D array by the linear SPI, which lays each slice at its rows' bytes rounded up
-            // to 128 (`RgfxTexture.mm`'s rgfxBufferSlicePitch, measured on the M3 Max; the
-            // Vulkan platform's runtime alike): the layout's slices, whose rows are multiples of
-            // 256 bytes.
+            // to 128 (`RgfxTexture.mm`'s rgfxBufferSlicePitch, measured on the M3 Max): the
+            // layout's slices, whose rows are multiples of 256 bytes. The Vulkan platform makes
+            // no linear 2D array and answers nil, so there the texture is a copy of its own.
             match m.desc.texture_type {
                 TEXTURE_TYPE_2D_ARRAY => cpu.new_linear_texture(
                     &descriptor,
@@ -612,6 +823,7 @@ impl<P: Platform> GraphicsDecoder<P> {
         };
         if self.unified() && in_place_shape(&m) {
             if let Some(texture) = in_place(self)? {
+                self.count_texture_pick(m.gpu_address);
                 let copy = (bytes, None, layout, made_at);
                 return self.store_managed_texture(m.obj_id, texture, span, copy);
             }
@@ -620,6 +832,7 @@ impl<P: Platform> GraphicsDecoder<P> {
         let descriptor = self.platform.texture_descriptor(&desc);
         match device.new_texture(OnFault::Return, &descriptor)? {
             Some(texture) => {
+                self.count_texture_pick(m.gpu_address);
                 let copy = (bytes, Some(cpu), layout, made_at);
                 self.store_managed_texture(m.obj_id, texture, span, copy)
             }
@@ -1118,6 +1331,7 @@ mod tests {
             contents: Some(bytes),
             no_copy: true,
             deallocator: Some(Box::new(|_, _| {})),
+            zero_from: None,
         })
     }
 
@@ -1188,6 +1402,218 @@ mod tests {
             assert!(r.dec.managed_copy(10).is_none() && r.dec.object_count() == 1);
             assert!(!r.dec.span_in_use(at, 0x100));
         }
+    }
+
+    /// The summary's `Managed` part counts what the platform's `didModifyRange:` carried out by
+    /// who named it: each app's range message with its bytes, apart from the chunks of a command
+    /// buffer's `UPLOADS_WRITTEN`, their bytes and the buffers that named at least one. A range or
+    /// record the host refuses, drops or skips, or whose call the platform raised at, counts in
+    /// neither, and a take counts from none again.
+    #[test]
+    fn the_summary_counts_the_app_s_ranges_apart_from_the_upload_chunks() {
+        use super::super::super::summary::managed::{self, Period};
+
+        managed::count();
+        let mut r = rig(false);
+        assert_eq!(r.buffer(10, BLOCKS, 0x1000, MANAGED), Ok(()));
+        assert_eq!(r.buffer(11, BLOCKS + 0x1000, 0x1000, MANAGED), Ok(()));
+        assert_eq!(r.buffer(12, BLOCKS + 0x2000, 0x1000, 0), Ok(()));
+        let raise = || Step::raise("NSInternalInconsistencyException", "scripted");
+
+        // The app's: two carried out; one past its buffer, a Shared buffer's and no object's
+        // refused; one the platform raises at.
+        assert_eq!(r.modified(10, 0x40, 0x10), Ok(()));
+        assert_eq!(r.modified(11, 0, 0x800), Ok(()));
+        assert_eq!(r.modified(10, 0xff8, 0x10), Err(DecodeError::Malformed));
+        assert_eq!(r.modified(12, 0, 0x10), Err(DecodeError::BadReference));
+        assert_eq!(r.modified(13, 0, 0x10), Err(DecodeError::BadReference));
+        r.p.script().push("didModifyRange:", raise());
+        assert_eq!(r.modified(10, 0, 0x20), Ok(()));
+
+        // A buffer's records: two carried out beside a Shared buffer's, one past its buffer and
+        // one of no bytes, all dropped or skipped.
+        let w = |buffer_obj_id, length| RgfxUploadWritten {
+            buffer_obj_id,
+            length,
+        };
+        r.dec.uploads_written(&[
+            w(10, 0x110),
+            w(12, 0x10),
+            w(11, 0x1000),
+            w(10, 0x1001),
+            w(11, 0),
+        ]);
+        // Buffers that carried out no chunk: none named, one whose record is no object's, and one
+        // whose one call the platform raises at.
+        r.dec.uploads_written(&[]);
+        r.dec.uploads_written(&[w(13, 0x10)]);
+        r.p.script().push("didModifyRange:", raise());
+        r.dec.uploads_written(&[w(10, 0x100)]);
+
+        let sels = r.p.call_log().sels();
+        let made = sels.iter().filter(|sel| **sel == "didModifyRange:").count();
+        assert_eq!(
+            made,
+            2 + 1 + 2 + 1,
+            "the platform's calls, those it raised at among them"
+        );
+        assert_eq!(
+            managed::take(),
+            Period {
+                app_ranges: 2,
+                app_range_bytes: 0x10 + 0x800,
+                upload_buffers: 1,
+                chunks: 2,
+                chunk_bytes: 0x110 + 0x1000,
+            }
+        );
+        assert_eq!(
+            managed::take(),
+            Period::default(),
+            "counted from none again"
+        );
+    }
+
+    /// On a platform that keeps a pin only inside a block it knows, each buffer and heap a guest's
+    /// create makes is counted by its kind, made and live at once, and each pin the platform
+    /// dropped once under the object's kind, so the kinds' counts sum to the pins dropped; a
+    /// `Managed` buffer is its own kind where the GPU shares the CPU's memory. A texture at the
+    /// guest's pick is counted apart. Where the platform keeps pins anywhere, nothing is counted.
+    #[test]
+    fn each_pin_not_kept_is_counted_under_its_kind() {
+        use super::super::unkept::{KINDS, Kind, TEXTURE_PICKS};
+        use reims_vgpu_graphics::wire::{
+            RGFX_CMD_BUFFER_CREATE, RGFX_CMD_HEAP_CREATE, RgfxBufferCreate, RgfxHeapCreate,
+        };
+        use reims_vgpu_vulkan::answer::{counted_kinds, live_now};
+        let count = |code: &str| {
+            (counted_kinds().into_iter())
+                .find(|&(c, _)| c == code)
+                .map_or(0, |(_, n)| n)
+        };
+        let unpinned = || KINDS.map(|k| count(k.codes().unpinned));
+        let made = || KINDS.map(|k| count(k.codes().made.made));
+        let rise = |after: [u64; KINDS.len()], before: [u64; KINDS.len()], kind: Kind| {
+            let at = KINDS.iter().position(|&k| k == kind).unwrap();
+            after[at] - before[at]
+        };
+
+        // Pins dropped where the decoder was not told: nothing counted.
+        let mut r = rig(false);
+        r.p.world().drop_pins(true);
+        let (u, m) = (unpinned(), made());
+        assert_eq!(r.buffer(10, BLOCKS, 0x100, 0), Ok(()));
+        assert_eq!(r.p.world().dropped_pins(), 1);
+        assert_eq!((unpinned(), made()), (u, m));
+
+        let mut r = rig(false);
+        r.dec.set_pins_in_blocks();
+        r.p.world().drop_pins(true);
+        let (u, m, picks) = (unpinned(), made(), count(TEXTURE_PICKS));
+        let buffers = live_now(Kind::Buffer.codes().made);
+        // Over the region: a Shared buffer (the texture's CPU copy below) and a heap; a `Managed`
+        // buffer over its block.
+        assert_eq!(r.buffer(10, BLOCKS, 0x1000, 0), Ok(()));
+        assert_eq!(r.buffer(11, BLOCKS + 0x1000, 0x100, MANAGED), Ok(()));
+        assert_eq!(
+            r.send(&RgfxHeapOverHostMemory {
+                header: header(RGFX_CMD_HEAP_OVER_HOST_MEMORY),
+                obj_id: 17,
+                gpu_address: 0x4_0000_0000,
+                region_offset: BLOCKS + 0x1_0000,
+                size_bytes: 0x1_0000,
+                options: 0,
+                heap_type: 1,
+            }),
+            Ok(())
+        );
+        // Placed by the device: Shared, Private and unpinned buffers, Shared and Private heaps.
+        let create = |obj_id, gpu_address, options| RgfxBufferCreate {
+            header: header(RGFX_CMD_BUFFER_CREATE),
+            obj_id,
+            gpu_address,
+            length: 0x100,
+            options,
+            reserved_2c: 0,
+        };
+        assert_eq!(r.send(&create(12, 0x2_0000_0000, 0)), Ok(()));
+        assert_eq!(r.send(&create(13, 0x2_0010_0000, 2 << 4)), Ok(()));
+        assert_eq!(r.send(&create(14, 0, 0)), Ok(()));
+        let heap = |obj_id, gpu_address, options| RgfxHeapCreate {
+            header: header(RGFX_CMD_HEAP_CREATE),
+            obj_id,
+            gpu_address,
+            size_bytes: 0x1_0000,
+            options,
+            heap_type: 1,
+        };
+        assert_eq!(r.send(&heap(15, 0x3_0000_0000, 0)), Ok(()));
+        assert_eq!(r.send(&heap(16, 0x3_0010_0000, 2 << 4)), Ok(()));
+        // A `Managed` texture over buffer 10 at the guest's pick.
+        assert_eq!(
+            r.send(&RgfxManagedTextureCreate {
+                header: header(RGFX_CMD_MANAGED_TEXTURE_CREATE),
+                obj_id: 18,
+                gpu_address: 0x5_0000_0000,
+                resource_id: 18,
+                cpu_buffer_obj_id: 10,
+                bytes_per_block: 4,
+                block_width: 1,
+                block_height: 1,
+                flags: RGFX_MANAGED_TEXTURE_LINEAR,
+                desc: rgba(4, 4, 1),
+            }),
+            Ok(())
+        );
+        let (u2, m2) = (unpinned(), made());
+        let unpinned_by = |kind| rise(u2, u, kind);
+        let made_by = |kind| rise(m2, m, kind);
+        assert_eq!(
+            [
+                Kind::Region,
+                Kind::Managed,
+                Kind::Buffer,
+                Kind::Private,
+                Kind::Heap
+            ]
+            .map(unpinned_by),
+            [2, 1, 1, 2, 1]
+        );
+        assert_eq!(
+            [
+                Kind::Region,
+                Kind::Managed,
+                Kind::Buffer,
+                Kind::Private,
+                Kind::Heap
+            ]
+            .map(made_by),
+            [2, 1, 2, 2, 1]
+        );
+        let total: u64 = KINDS.iter().map(|&k| unpinned_by(k)).sum();
+        assert_eq!(total, r.p.world().dropped_pins());
+        assert_eq!(total, 7);
+        assert_eq!(count(TEXTURE_PICKS) - picks, 1);
+        // Live while the guest holds them.
+        assert_eq!(live_now(Kind::Buffer.codes().made), buffers + 2);
+        assert_eq!(
+            r.send(&RgfxObjectDestroy {
+                header: header(RGFX_CMD_OBJECT_DESTROY),
+                obj_id: 12,
+            }),
+            Ok(())
+        );
+        assert_eq!(live_now(Kind::Buffer.codes().made), buffers + 1);
+
+        // On a GPU that shares the CPU's memory, a `Managed` buffer is a kind of its own.
+        let mut r = rig(true);
+        r.dec.set_pins_in_blocks();
+        r.p.world().drop_pins(true);
+        let u = unpinned();
+        assert_eq!(r.buffer(10, BLOCKS, 0x100, MANAGED), Ok(()));
+        let u2 = unpinned();
+        assert_eq!(rise(u2, u, Kind::ManagedUnified), 1);
+        assert_eq!(KINDS.iter().map(|&k| rise(u2, u, k)).sum::<u64>(), 1);
     }
 
     /// `BUFFER_MANAGED_AT_OFFSET` on a GPU of its own memory: a no-copy `Managed` buffer at the
@@ -1780,6 +2206,7 @@ mod tests {
                         contents: Some(bytes),
                         no_copy: true,
                         deallocator: Some(Box::new(|_, _| {})),
+                        zero_from: None,
                     }),
                     "copy {cpu}, unified {unified}"
                 );
@@ -1811,6 +2238,500 @@ mod tests {
         }
     }
 
+    /// A `MANAGED_BUFFER_CREATE`'s deallocator, which the Vulkan platform runs from rt's release
+    /// of its import of the bytes, lets go of no handle of the platform's: the CPU copy's buffer
+    /// it holds, its last hold once the guest destroyed the copy, goes on the surface worker after
+    /// the deallocator ran, wherever the copy lies, whether the platform runs the deallocator at
+    /// the buffer's death or later. Nor do the deallocators of what the copies lie over: the
+    /// buffer over the pages block's view, and the heaps over the block's RAM and over the region.
+    #[test]
+    fn a_managed_buffer_s_deallocator_lets_go_of_its_cpu_copy_s_buffer_on_the_surface_worker() {
+        let destroy = |r: &mut Rig, obj_id: u64| {
+            let m = RgfxObjectDestroy {
+                header: header(RGFX_CMD_OBJECT_DESTROY),
+                obj_id,
+            };
+            assert_eq!(r.send(&m), Ok(()), "destroy {obj_id}");
+        };
+        for late in [false, true] {
+            let (mut r, ram, page) = pages_rig();
+            let copies = shared_copies(&mut r, &ram, page);
+            if late {
+                r.p.world().run_deallocators_late();
+            }
+            for (i, (cpu, _)) in copies.into_iter().enumerate() {
+                let obj_id = 60 + i as u64;
+                assert_eq!(r.send(&managed_over(obj_id, cpu, 0x300, MANAGED)), Ok(()));
+                let gone = match r.dec.named(cpu) {
+                    Some(ObjHandle::Buffer(b)) => Arc::downgrade(b.obj()),
+                    _ => panic!("no buffer {cpu:#x}"),
+                };
+                destroy(&mut r, cpu);
+                destroy(&mut r, obj_id);
+                r.dec.surface_worker().flush();
+                if late {
+                    assert!(
+                        gone.upgrade().is_some(),
+                        "copy {cpu}: the deallocator, not yet run, holds it"
+                    );
+                    r.dec.surface_worker().hold();
+                    assert_eq!(r.p.world().run_late_deallocators(), 1, "copy {cpu}");
+                    assert!(
+                        gone.upgrade().is_some(),
+                        "copy {cpu}: handed to the worker, which has not run"
+                    );
+                    r.dec.surface_worker().release();
+                    r.dec.surface_worker().flush();
+                }
+                assert!(gone.upgrade().is_none(), "copy {cpu}, late {late}");
+            }
+            destroy(&mut r, 20);
+            destroy(&mut r, 40);
+            r.dec.surface_worker().flush();
+            if late {
+                r.p.world().run_late_deallocators();
+                r.dec.surface_worker().flush();
+            }
+            let dropped = r.p.world().handles_dropped_in_deallocators();
+            assert!(dropped.is_empty(), "late {late}: {dropped:?}");
+        }
+    }
+
+    /// Where the OS refuses the surface worker a thread, a `Managed` buffer's deallocator run from
+    /// the platform's release still leaves its CPU copy's buffer to a thread the worker runs, which
+    /// lets go of it once its own job ends: never inside the deallocator.
+    #[test]
+    fn a_refused_surface_thread_leaves_the_cpu_copy_s_buffer_to_a_running_one() {
+        use super::super::worker::POOL_THREADS;
+        let (mut r, ram, page) = pages_rig();
+        let copies = shared_copies(&mut r, &ram, page);
+        r.p.world().run_deallocators_late();
+        let (cpu, _) = copies[0];
+        assert_eq!(r.send(&managed_over(60, cpu, 0x300, MANAGED)), Ok(()));
+        let gone = match r.dec.named(cpu) {
+            Some(ObjHandle::Buffer(b)) => Arc::downgrade(b.obj()),
+            _ => panic!("no buffer {cpu:#x}"),
+        };
+        for obj_id in [cpu, 60] {
+            let m = RgfxObjectDestroy {
+                header: header(RGFX_CMD_OBJECT_DESTROY),
+                obj_id,
+            };
+            assert_eq!(r.send(&m), Ok(()), "destroy {obj_id}");
+        }
+        let worker = r.dec.surface_worker();
+        worker.flush();
+        // Every thread the worker runs, one at least, held in a job of a key of the test's.
+        worker.hold();
+        let running = worker.threads().max(1);
+        assert!(
+            running < POOL_THREADS,
+            "{running} threads: one more may start"
+        );
+        for key in 0..running as u64 {
+            worker.submit(1 << 48 | key, Box::new(|| {}));
+        }
+        worker.refuse_threads(true);
+        assert_eq!(r.p.world().run_late_deallocators(), 1);
+        assert!(
+            gone.upgrade().is_some(),
+            "handed to the worker's threads, all busy"
+        );
+        worker.release();
+        worker.flush();
+        worker.refuse_threads(false);
+        assert!(
+            gone.upgrade().is_none(),
+            "let go of on a thread of the worker's"
+        );
+        let dropped = r.p.world().handles_dropped_in_deallocators();
+        assert!(dropped.is_empty(), "{dropped:?}");
+    }
+
+    /// Where the guest's driver took `MANAGED_AT_COPY`, a `MANAGED_BUFFER_CREATE` at its CPU
+    /// copy's address is the buffer there where the platform keeps the pin. Where the platform
+    /// makes the buffer at another address (a copy in no block it knows), the buffer is kept
+    /// there, counted ([`MANAGED_AT_COPY_UNKEPT`]), with every answer of the same create where the
+    /// driver did not take the bit: the create's result, the platform's calls, the binding of the
+    /// id, the buffer's GPU address (the platform's, not the one posted), the pins counted unkept,
+    /// and a `didModifyRange:` and a synchronize of it. Where the driver did not take the bit,
+    /// nothing is counted as it.
+    #[test]
+    fn a_managed_buffer_at_its_copy_made_elsewhere_is_kept_as_without_the_bit() {
+        use super::super::unkept::Kind;
+        use reims_vgpu_vulkan::answer::counted_kinds;
+        let counted = |code: &str| {
+            (counted_kinds().into_iter())
+                .find(|&(c, _)| c == code)
+                .map_or(0, |(_, n)| n)
+        };
+        let count = || counted(MANAGED_AT_COPY_UNKEPT);
+        let unpinned = || counted(Kind::ManagedUnified.codes().unpinned);
+        let (mut r, ram, page) = pages_rig();
+        r.dec.set_unified_memory(true);
+        r.dec.set_pins_in_blocks();
+        let _ = shared_copies(&mut r, &ram, page);
+        let address = |r: &Rig, obj_id: u64| match r.dec.named(obj_id) {
+            Some(ObjHandle::Buffer(b)) => b.gpu_address(),
+            _ => panic!("no buffer {obj_id:#x}"),
+        };
+        let at_copy = |obj_id, cpu, gpu_address| RgfxManagedBufferCreate {
+            gpu_address,
+            ..managed_over(obj_id, cpu, 0x300, MANAGED)
+        };
+        let decode = |r: &mut Rig, m: RgfxManagedBufferCreate| {
+            r.dec.decode_refusing(&r.device, m.as_bytes()).unwrap()
+        };
+
+        // Taken, the pin kept: the buffer at its copy's address, over the pages block's view.
+        r.dec.set_managed_at_copy(true);
+        let before = count();
+        let at = address(&r, 50);
+        assert_eq!(decode(&mut r, at_copy(60, 50, at)), Ok(()));
+        assert_eq!(address(&r, 60), at);
+        assert_eq!(count(), before);
+
+        // The pin dropped, taken (61) and not (62): the same create, with the same answers.
+        r.p.world().drop_pins(true);
+        let at = address(&r, 41);
+        let mut answers = Vec::new();
+        for (obj_id, taken) in [(61, true), (62, false)] {
+            r.dec.set_managed_at_copy(taken);
+            let (counted_before, unpinned_before) = (count(), unpinned());
+            let mark = r.p.call_log().mark();
+            let made = decode(&mut r, at_copy(obj_id, 41, at));
+            let calls: Vec<_> = (r.p.call_log().since(mark).into_iter())
+                .map(|c| (c.class, c.sel, c.args))
+                .collect();
+            assert_eq!(
+                count() - counted_before,
+                u64::from(taken),
+                "counted where taken"
+            );
+            let placed = address(&r, obj_id);
+            assert_ne!(placed, at, "where the platform placed it");
+            let bound = r.dec.require_buffer(obj_id).ok().map(|b| b.gpu_address());
+            let unkept = unpinned() - unpinned_before;
+            let modified = r.modified(obj_id, 0, 4);
+            let synchronized = r.synchronize(obj_id, RGFX_BLIT_RESOURCE_BUFFER).unwrap();
+            answers.push((
+                made,
+                calls,
+                bound == Some(placed),
+                unkept,
+                modified,
+                synchronized,
+            ));
+        }
+        assert_eq!(answers[0].0, Ok(()));
+        assert_eq!(answers[0].3, 1, "its pin counted unkept");
+        assert_eq!(
+            answers[0], answers[1],
+            "the bit's answers are the create's without it"
+        );
+        assert_eq!(count(), before + 1);
+    }
+
+    /// On metal2vulkan-runtime's platform, a `Managed` buffer over a slab's CPU copy (a Shared
+    /// buffer in a heap over a block of the guest's Shared pool, at the block's GPU address,
+    /// `POOL_ADDRESSES`), which the GPU reads and writes by a blit. On a GPU that shares the CPU's
+    /// memory the device offers `MANAGED_AT_COPY`, the guest posts its copy's address, and the
+    /// buffer is the copy's bytes at that address: the GPU reads what the CPU wrote, before and
+    /// after a later CPU write with no `didModifyRange:`, and the CPU reads the GPU's write. There
+    /// a create over a copy the platform placed in no block it knows (a buffer over the region, at
+    /// an address of rt's own and not the guest's) is kept where rt made it, counted, with the
+    /// answers of the same create without the bit: made, bound, and at rt's address rather than
+    /// the one posted. On a GPU of its own memory no such bit is offered, and the buffer keeps two
+    /// copies: the GPU reads its own, which holds the CPU's bytes as of the first commit after the
+    /// make, until a `didModifyRange:` brings a later write over; and the CPU's bytes keep out the
+    /// GPU's write.
+    #[test]
+    fn on_vulkan_rt_s_managed_buffer_at_its_copy_is_the_copy_s_bytes_where_memory_is_shared() {
+        use std::sync::mpsc;
+        use std::time::Duration;
+
+        use reims_vgpu_graphics::wire::{
+            RGFX_CMD_HEAP_OVER_POOL, RGFX_CONTEXT_OBJ_ID_SHIFT, RGFX_FEATURE_MANAGED_AT_COPY,
+        };
+        use reims_vgpu_vulkan::RtPlatform;
+        use reims_vgpu_vulkan::answer::counted_kinds;
+        use reims_vgpu_vulkan::core::platform::os::Clock as _;
+
+        use crate::platform::ApiPlatform;
+        use crate::pool::{Pool as SharedPool, PoolConfig, PoolHost};
+
+        let _pool = reims_vgpu_vulkan::core::rt::Pool::here();
+        // A platform of the test's own, whose device goes before the process exits.
+        let platform = crate::rt_test_end::platform();
+        let device = platform.metal_device(None).unwrap();
+        let unified = (device.identity_caps().flags.has_unified_memory).unwrap_or(false);
+        let pins = <RtPlatform as ApiPlatform>::PINS_IN_BLOCKS;
+        let offered = crate::graphics::managed_at_copy(unified, pins, true);
+        assert_eq!(
+            offered == RGFX_FEATURE_MANAGED_AT_COPY,
+            unified,
+            "offered on unified alone"
+        );
+        let unkept = || {
+            (counted_kinds().into_iter())
+                .find(|&(c, _)| c == MANAGED_AT_COPY_UNKEPT)
+                .map_or(0, |(_, n)| n)
+        };
+
+        // The guest's Shared pool, its blocks rt's, and one block of context 1's.
+        let source = platform.block_source(&device).expect("rt's blocks");
+        let (added, adds) = mpsc::channel();
+        let host = PoolHost {
+            add: Arc::new(move |at, _, _| {
+                let _ = added.send(at);
+            }),
+            remove: Arc::new(|_, _| {}),
+        };
+        let clock = Arc::clone(&platform);
+        let now = Box::new(move || clock.clock().now_mono());
+        let range = PoolConfig {
+            physical_address: 52 << 30,
+            physical_length: 4 << 30,
+        };
+        let shared_pool = SharedPool::new(range, host, now, source).expect("a pool");
+        let ledger = shared_pool.ledger();
+        assert!(ledger.keep_headroom());
+        let at = adds.recv_timeout(Duration::from_secs(60)).expect("a piece");
+        shared_pool.added(at).unwrap();
+        let (taken, takes) = mpsc::channel();
+        let answer = move |block| {
+            let _ = taken.send(block);
+        };
+        ledger.take(1, 0x1_0000, Box::new(answer)).unwrap();
+        let block = (takes.recv_timeout(Duration::from_secs(60)).unwrap()).expect("a block");
+
+        let size = BLOCKS + 0x10_0000 + RGFX_CURSOR_SPAN;
+        let region = Arc::new(crate::platform::test_region(&*platform, size as usize));
+        let mut dec = GraphicsDecoder::<RtPlatform>::new(Arc::clone(&platform), region);
+        dec.set_unified_memory(unified);
+        dec.set_pins_in_blocks();
+        dec.set_pool(ledger.clone());
+        dec.set_managed_at_copy(offered != 0);
+        let buffer_of = |dec: &GraphicsDecoder<RtPlatform>, obj_id: u64| match dec.named(obj_id) {
+            Some(ObjHandle::Buffer(b)) => b.clone_ref(),
+            _ => panic!("no buffer {obj_id:#x}"),
+        };
+
+        // A copy over the region, which rt places at an address of its own, not the guest's: on
+        // unified memory the guest posts the address it holds, and rt makes the buffer at its own,
+        // where it is kept, as the same create without the bit is.
+        if unified {
+            const GUEST_ADDRESS: u64 = 0x3_0000_0000;
+            let over = RgfxBufferOverHostMemory {
+                header: header(RGFX_CMD_BUFFER_OVER_HOST_MEMORY),
+                obj_id: 30,
+                gpu_address: GUEST_ADDRESS,
+                region_offset: BLOCKS + 0x8_0000,
+                length: 0x400,
+                options: 0,
+                ..RgfxBufferOverHostMemory::default()
+            };
+            assert_eq!(dec.decode(&device, over.as_bytes()).unwrap(), Ok(()));
+            let placed = buffer_of(&dec, 30).gpu_address();
+            assert_ne!(placed, GUEST_ADDRESS, "rt keeps no pin outside its blocks");
+            let mut answers = Vec::new();
+            for (obj_id, taken) in [(31, true), (32, false)] {
+                dec.set_managed_at_copy(taken);
+                let before = unkept();
+                let managed = RgfxManagedBufferCreate {
+                    gpu_address: GUEST_ADDRESS,
+                    ..managed_over(obj_id, 30, 0x100, MANAGED)
+                };
+                let made = dec.decode_refusing(&device, managed.as_bytes()).unwrap();
+                assert_eq!(unkept() - before, u64::from(taken), "counted where taken");
+                let bound = dec.require_buffer(obj_id).ok().map(|b| b.gpu_address());
+                answers.push((made, bound.is_some_and(|at| at != GUEST_ADDRESS)));
+            }
+            dec.set_managed_at_copy(true);
+            assert_eq!(
+                answers[0],
+                (Ok(()), true),
+                "made, bound, at rt's own address"
+            );
+            assert_eq!(
+                answers[0], answers[1],
+                "the bit's answers are the create's without it"
+            );
+        }
+
+        // The slab's copy, at the pool block's address plus its offset.
+        dec.set_context(Some(1));
+        let of_1 = |n: u64| (1 << RGFX_CONTEXT_OBJ_ID_SHIFT) | n;
+        let heap = RgfxHeapOverHostMemory {
+            header: header(RGFX_CMD_HEAP_OVER_POOL),
+            obj_id: of_1(20),
+            gpu_address: block.gpu_address,
+            region_offset: block.offset,
+            size_bytes: 0x1_0000,
+            options: 0,
+            // MTLHeapTypePlacement.
+            heap_type: 1,
+        };
+        assert_eq!(dec.decode(&device, heap.as_bytes()).unwrap(), Ok(()));
+        let copy = RgfxBufferAtOffset {
+            header: header(RGFX_CMD_BUFFER_AT_OFFSET),
+            obj_id: of_1(21),
+            heap_obj_id: of_1(20),
+            offset: 0x1000,
+            length: 0x400,
+            options: 0,
+            reserved_34: 0,
+        };
+        assert_eq!(dec.decode(&device, copy.as_bytes()).unwrap(), Ok(()));
+        let copy = buffer_of(&dec, of_1(21));
+        let copy_at = block.gpu_address + 0x1000;
+        assert_eq!(copy.gpu_address(), copy_at);
+        let words = copy.contents().as_ptr::<u32>();
+        let write = |at: usize, value: u32| {
+            // SAFETY: a word of the copy's 0x400 bytes, written while no command runs.
+            unsafe { words.add(at).write_volatile(value) }
+        };
+        // SAFETY: a word of the copy's 0x400 bytes, read while no command runs.
+        let read = |at: usize| unsafe { words.add(at).read_volatile() };
+        const OLD: u32 = 0x1111_1111;
+        const NEW: u32 = 0x2222_2222;
+        const AFTER: u32 = 0x5a5a_5a5a;
+        const GPU: u32 = 0x3333_3333;
+        write(0, OLD);
+        write(1, AFTER);
+
+        // The Managed buffer, at the copy's address where the guest posts it (unified memory),
+        // else where rt places its GPU copy.
+        let posted = if unified { copy_at } else { 0 };
+        let managed = RgfxManagedBufferCreate {
+            gpu_address: posted,
+            ..managed_over(of_1(22), of_1(21), 0x100, MANAGED)
+        };
+        assert_eq!(dec.decode(&device, managed.as_bytes()).unwrap(), Ok(()));
+        let buffer = buffer_of(&dec, of_1(22));
+        if unified {
+            assert_eq!(
+                buffer.gpu_address(),
+                posted,
+                "at the address the guest posted"
+            );
+        }
+
+        let shared = |length: u64| {
+            device
+                .new_buffer_of_length(OnFault::Die, length, 0)
+                .unwrap()
+                .unwrap()
+        };
+        // The word the GPU reads from the buffer, and the one it writes into the buffer's second.
+        let (out, from) = (shared(4), shared(4));
+        // SAFETY: a Shared buffer of 4 bytes, which no command uses yet.
+        unsafe { from.contents().as_ptr::<u32>().write(GPU) };
+        let queue = device.new_command_queue().unwrap();
+        // The GPU's read of the buffer's first word, and its write of the second.
+        let reach = || {
+            let cb = queue.command_buffer(OnFault::Die).unwrap().unwrap();
+            let e = cb.blit_encoder(OnFault::Die).unwrap().unwrap();
+            for cmd in [
+                BlitCmd::CopyBufferToBuffer {
+                    source_buffer: Some(&buffer),
+                    source_offset: 0,
+                    destination_buffer: Some(&out),
+                    destination_offset: 0,
+                    size: 4,
+                },
+                BlitCmd::CopyBufferToBuffer {
+                    source_buffer: Some(&from),
+                    source_offset: 0,
+                    destination_buffer: Some(&buffer),
+                    destination_offset: 4,
+                    size: 4,
+                },
+                BlitCmd::EndEncoding,
+            ] {
+                e.encode(OnFault::Die, cmd).unwrap();
+            }
+            cb.commit(OnFault::Die).unwrap();
+            cb.wait_until_completed(OnFault::Die).unwrap();
+            assert!(cb.error().is_none(), "{:?}", cb.error());
+            // SAFETY: a Shared buffer's word, read after the command buffer completed.
+            unsafe { out.contents().as_ptr::<u32>().read() }
+        };
+        if unified {
+            assert_eq!(reach(), OLD, "the CPU's bytes");
+            assert_eq!(read(1), GPU, "the GPU's write, in the CPU's bytes");
+            write(0, NEW);
+            assert_eq!(
+                reach(),
+                NEW,
+                "the CPU's later write, with no didModifyRange"
+            );
+        } else {
+            assert_eq!(reach(), OLD, "the GPU's copy, as of the first commit");
+            assert_eq!(read(1), AFTER, "the GPU's write, in its own copy alone");
+            write(0, NEW);
+            assert_eq!(reach(), OLD, "the GPU's copy, before a didModifyRange");
+            (buffer.did_modify_range(OnFault::Die, NsRange::new(0, 4))).unwrap();
+            assert_eq!(reach(), NEW, "the GPU's copy, after a didModifyRange");
+        }
+        drop((buffer, copy, from, out));
+        drop(dec);
+        drop(ledger);
+        drop(shared_pool);
+    }
+
+    /// A `MANAGED_BUFFER_CREATE` that says its CPU copy reads zero from a byte before its length
+    /// ([`RgfxManagedBufferZero`]) tells the platform so (`BufferDesc::zero_from`), on any GPU
+    /// and wherever the copy lies; one from its length or past it, and one without it (the
+    /// message of a guest that sends none), tell it nothing. The buffer is made as without it.
+    #[test]
+    fn a_managed_buffer_s_zero_bytes_reach_the_platform() {
+        let (mut r, ram, page) = pages_rig();
+        let copies = shared_copies(&mut r, &ram, page);
+        let mut obj_id = 60;
+        for (cpu, first) in copies {
+            for (zero, want) in [
+                (Some(0), Some(0)),
+                (Some(0x101), Some(0x101)),
+                (Some(0x2ff), Some(0x2ff)),
+                (Some(0x300), None),
+                (Some(u64::MAX), None),
+                (None, None),
+            ] {
+                let mut message = managed_over(obj_id, cpu, 0x300, MANAGED)
+                    .as_bytes()
+                    .to_vec();
+                if let Some(zero_from) = zero {
+                    message.extend_from_slice(RgfxManagedBufferZero { zero_from }.as_bytes());
+                }
+                let size = u32::try_from(message.len()).unwrap();
+                message[4..8].copy_from_slice(&size.to_le_bytes());
+                let mark = r.p.call_log().mark();
+                assert_eq!(r.dec.decode(&r.device, &message).unwrap(), Ok(()));
+                let calls = r.p.call_log().since(mark);
+                let news: Vec<_> = calls.iter().filter(|c| c.sel.starts_with("new")).collect();
+                assert_eq!(news.len(), 1, "copy {cpu}, zero {zero:?}");
+                // SAFETY: the range is only formatted.
+                let bytes = unsafe { HostRange::new(HostPtr::from_ptr(first as *mut u8), 0x300) };
+                assert_eq!(
+                    news[0].args[0],
+                    Arg::val(&BufferDesc {
+                        length: 0x300,
+                        options: vec![OptionSet::ResourceOptions(MANAGED.into())],
+                        pinned_gpu_address: Some(0x1_0000_0000 + obj_id * 0x10_0000),
+                        contents: Some(bytes),
+                        no_copy: true,
+                        deallocator: Some(Box::new(|_, _| {})),
+                        zero_from: want,
+                    }),
+                    "copy {cpu}, zero {zero:?}"
+                );
+                assert!(r.dec.managed_copy(obj_id).is_some());
+                obj_id += 1;
+            }
+        }
+    }
+
     /// A `MANAGED_BUFFER_CREATE` whose buffer the platform refuses is refused, as Metal's answers
     /// nil, with no other buffer made over its CPU copy in its place.
     #[test]
@@ -1833,6 +2754,145 @@ mod tests {
             );
             assert!(r.dec.named(obj_id).is_none());
         }
+    }
+
+    /// Where the platform refuses a `MANAGED_BUFFER_CREATE`'s buffer, it drops the deallocator
+    /// unrun at the refusal (core's `NoCopyDeallocator`), and the create keeps no hold of its own
+    /// past it: the CPU copy's buffer the deallocator held goes on the surface worker, wherever the
+    /// copy lies, so no handle of the platform's is kept, and the region it held goes with it. The
+    /// CPU copy's object is kept, and no handle is dropped inside a deallocator.
+    #[test]
+    fn a_refused_managed_buffer_lets_go_of_its_cpu_copy_s_buffer_and_its_region() {
+        let (mut r, ram, page) = pages_rig();
+        let copies = shared_copies(&mut r, &ram, page);
+        for (i, (cpu, _)) in copies.into_iter().enumerate() {
+            let obj_id = 60 + i as u64;
+            let buffer = match r.dec.named(cpu) {
+                Some(ObjHandle::Buffer(b)) => Arc::clone(b.obj()),
+                _ => panic!("no buffer {cpu:#x}"),
+            };
+            r.dec.surface_worker().flush();
+            let (handles, regions) = (buffer.handle_count(), Arc::strong_count(&r.region));
+            r.p.script().push("newBufferWithDescriptor:", Step::Nil);
+            assert_eq!(
+                r.send(&managed_over(obj_id, cpu, 0x300, MANAGED)),
+                Err(DecodeError::Refused),
+                "copy {cpu}"
+            );
+            r.dec.surface_worker().flush();
+            assert_eq!(buffer.handle_count(), handles, "copy {cpu}: let go of");
+            assert_eq!(
+                Arc::strong_count(&r.region),
+                regions,
+                "copy {cpu}: the region let go of"
+            );
+            assert!(r.dec.named(cpu).is_some(), "copy {cpu}: its object kept");
+        }
+        let dropped = r.p.world().handles_dropped_in_deallocators();
+        assert!(dropped.is_empty(), "{dropped:?}");
+    }
+
+    /// Where the platform refuses a `BUFFER_MANAGED_AT_OFFSET` in a heap over a block of the
+    /// guest's Shared pool (`HEAP_OVER_POOL`), the deallocator it drops at the refusal held a keep
+    /// of the pool's piece, and the create keeps none past it: the piece is kept by the heap alone,
+    /// so once the decoder let go of the heap the pool's release, at its last ledger's drop, waits
+    /// on no keep and gives every block back to the source.
+    #[test]
+    fn a_refused_managed_buffer_in_a_pool_heap_lets_go_of_its_piece() {
+        use std::sync::mpsc;
+        use std::time::Duration;
+
+        use reims_vgpu_graphics::wire::{RGFX_CMD_HEAP_OVER_POOL, RGFX_CONTEXT_OBJ_ID_SHIFT};
+        use reims_vgpu_vulkan::core::platform::os::Clock as _;
+
+        use crate::pool::{BlockSource, HostBlocks, Pool as SharedPool, PoolConfig, PoolHost};
+
+        let mut r = rig(false);
+        // The guest's Shared pool over host blocks, and one block of context 1's.
+        let source = Arc::new(HostBlocks::new());
+        let (added, adds) = mpsc::channel();
+        let host = PoolHost {
+            add: Arc::new(move |at, _, _| {
+                let _ = added.send(at);
+            }),
+            remove: Arc::new(|_, _| {}),
+        };
+        let clock = Arc::clone(&r.p);
+        let now = Box::new(move || clock.clock().now_mono());
+        let range = PoolConfig {
+            physical_address: 52 << 30,
+            physical_length: 4 << 30,
+        };
+        let blocks = Arc::clone(&source) as Arc<dyn BlockSource>;
+        let shared_pool = SharedPool::new(range, host, now, blocks).expect("a pool");
+        let ledger = shared_pool.ledger();
+        assert!(ledger.keep_headroom());
+        let at = adds.recv_timeout(Duration::from_secs(60)).expect("a piece");
+        shared_pool.added(at).unwrap();
+        let (taken, takes) = mpsc::channel();
+        let answer = move |block| {
+            let _ = taken.send(block);
+        };
+        ledger.take(1, 0x1_0000, Box::new(answer)).unwrap();
+        let block = (takes.recv_timeout(Duration::from_secs(60)).unwrap()).expect("a block");
+        r.dec.set_pool(ledger.clone());
+        r.dec.set_context(Some(1));
+        let of_1 = |n: u64| (1 << RGFX_CONTEXT_OBJ_ID_SHIFT) | n;
+        let heap = RgfxHeapOverHostMemory {
+            header: header(RGFX_CMD_HEAP_OVER_POOL),
+            obj_id: of_1(20),
+            gpu_address: block.gpu_address,
+            region_offset: block.offset,
+            size_bytes: 0x1_0000,
+            options: 0,
+            // MTLHeapTypePlacement.
+            heap_type: 1,
+        };
+        assert_eq!(r.send(&heap), Ok(()));
+        let kept = r
+            .dec
+            .ram_kept_of(of_1(20))
+            .expect("the heap's keep of its piece");
+        let keeps = Arc::strong_count(&kept);
+
+        r.p.script().push("newBufferWithDescriptor:", Step::Nil);
+        let managed = RgfxBufferManagedAtOffset {
+            header: header(RGFX_CMD_BUFFER_MANAGED_AT_OFFSET),
+            obj_id: of_1(21),
+            gpu_address: 0,
+            heap_obj_id: of_1(20),
+            offset: 0x1000,
+            length: 0x100,
+            options: MANAGED,
+            reserved_3c: 0,
+        };
+        let mark = r.p.call_log().mark();
+        assert_eq!(r.send(&managed), Err(DecodeError::Refused));
+        assert_eq!(
+            made(r.p.call_log().sels_since(mark)),
+            ["newBufferWithDescriptor:"]
+        );
+        assert_eq!(Arc::strong_count(&kept), keeps, "no keep of the piece kept");
+        assert!(r.dec.named(of_1(21)).is_none());
+
+        // The decoder lets go of the heap, and the pool's release waits on no keep.
+        drop(kept);
+        drop(r);
+        drop(shared_pool);
+        let (ended, end) = mpsc::channel();
+        let release = std::thread::Builder::new().name("x-release".into());
+        let release = release.spawn(move || {
+            drop(ledger);
+            let _ = ended.send(());
+        });
+        let release = release.expect("a thread");
+        assert_eq!(
+            end.recv_timeout(Duration::from_secs(10)),
+            Ok(()),
+            "the pool's release waits on no keep"
+        );
+        release.join().unwrap();
+        assert_eq!(source.counts().0, 0, "every block back");
     }
 
     /// A `MANAGED_BUFFER_CREATE` names a `Shared` buffer over the guest's memory the sender
@@ -2024,11 +3084,12 @@ mod tests {
 
     /// What a one-level `Managed` 2D array of 3 slices of 48 x 16 RGBA8 texels shows on `P` on
     /// unified memory, made by the decoder over its CPU copy in a region block: each texel's bytes
-    /// in the copy name its slice, row and column. In order: slice 2 read back by a blit (the GPU
+    /// in the copy name its slice, row and column, which the guest's `replaceRegion:` of each
+    /// slice sends. In order: slice 2 read back by a blit (the GPU
     /// reads the copy where its layout puts the slice: rows 256 bytes apart, slices 16 rows), and
     /// the copy after a blit wrote 0x5a into slice 1 and synchronized it, as a guest does (the GPU
-    /// writes it there, slices 0 and 2 kept).
-    fn managed_array_in_place_on<P: crate::platform::ApiPlatform>() -> (Vec<u8>, Vec<u8>) {
+    /// writes it there, slices 0 and 2 kept); first, whether the texture lies over the copy.
+    fn managed_array_in_place_on<P: crate::platform::ApiPlatform>() -> (bool, (Vec<u8>, Vec<u8>)) {
         use reims_vgpu_vulkan::core::platform::blit::{BlitCmd, BlitEncoder as _};
         use reims_vgpu_vulkan::core::platform::command::{CommandBuffer as _, CommandQueue as _};
         use reims_vgpu_vulkan::core::platform::device::GpuDevice as _;
@@ -2088,19 +3149,41 @@ mod tests {
             },
         };
         send(&mut dec, texture.as_bytes());
-        assert!(
-            dec.managed_copy(21).unwrap().cpu.is_none(),
-            "over its CPU copy"
-        );
+        // The guest's replaceRegion: of each slice, which brings the CPU copy's bytes to the
+        // texture where it is a copy of its own, and has nothing to bring where it lies over them.
+        for slice in 0..3 {
+            let replace = RgfxTextureReplaceRegion {
+                header: header(RGFX_CMD_TEXTURE_REPLACE_REGION),
+                obj_id: 21,
+                level: 0,
+                slice,
+                origin: [0; 3],
+                size: [W as u32, H as u32, 1],
+            };
+            send(&mut dec, replace.as_bytes());
+        }
+        let in_place = dec.managed_copy(21).unwrap().cpu.is_none();
         let Some(ObjHandle::Texture(t)) = dec.named(21) else {
             panic!("no texture 21");
         };
         let queue = device.new_command_queue().unwrap();
-        let run = |cmds: Vec<BlitCmd<'_, P>>| {
+        // A blit pass of `cmds`, then, where given, the guest's synchronizeTexture: of a slice
+        // through the decoder's blit op: the platform's own where the texture lies over its CPU
+        // copy, else the decoder's copy of the slice into it (`synchronize_managed`).
+        let run = |cmds: Vec<BlitCmd<'_, P>>, synchronized: Option<u64>| {
             let cb = queue.command_buffer(OnFault::Return).unwrap().unwrap();
             let e = cb.blit_encoder(OnFault::Return).unwrap().unwrap();
             for cmd in cmds {
                 e.encode(OnFault::Return, cmd).unwrap();
+            }
+            if let Some(slice) = synchronized {
+                let m = RgfxBlitOpSynchronizeTexture {
+                    texture_obj_id: 21,
+                    slice,
+                    level: 0,
+                };
+                let op = RGFX_OP_BLIT_SYNCHRONIZE_TEXTURE;
+                assert!(decode_op(op, m.as_bytes(), &dec, &e, OnFault::Return).unwrap());
             }
             e.encode(OnFault::Return, BlitCmd::EndEncoding).unwrap();
             cb.commit(OnFault::Return).unwrap();
@@ -2115,17 +3198,20 @@ mod tests {
         };
         let out = shared();
         let whole = MtlSize::new(W, H, 1);
-        run(vec![BlitCmd::CopyTextureToBuffer {
-            source_texture: t,
-            source_slice: 2,
-            source_level: 0,
-            source_origin: MtlOrigin::new(0, 0, 0),
-            source_size: whole,
-            destination_buffer: &out,
-            destination_offset: 0,
-            destination_bytes_per_row: W * 4,
-            destination_bytes_per_image: W * H * 4,
-        }]);
+        run(
+            vec![BlitCmd::CopyTextureToBuffer {
+                source_texture: t,
+                source_slice: 2,
+                source_level: 0,
+                source_origin: MtlOrigin::new(0, 0, 0),
+                source_size: whole,
+                destination_buffer: &out,
+                destination_offset: 0,
+                destination_bytes_per_row: W * 4,
+                destination_bytes_per_image: W * H * 4,
+            }],
+            None,
+        );
         // SAFETY: a Shared buffer's bytes, read after the blit completed.
         let read = unsafe {
             std::slice::from_raw_parts(out.contents().as_ptr::<u8>(), (W * H * 4) as usize)
@@ -2136,10 +3222,9 @@ mod tests {
         unsafe {
             std::ptr::write_bytes(fill.contents().as_ptr::<u8>(), 0x5a, (W * H * 4) as usize)
         };
-        // The guest's synchronizeTexture: of the slice after the write, which the platform's own
-        // takes for a texture over its CPU copy (`synchronize_managed`).
-        run(vec![
-            BlitCmd::CopyBufferToTexture {
+        // The guest's synchronizeTexture: of the slice after the write.
+        run(
+            vec![BlitCmd::CopyBufferToTexture {
                 source_buffer: &fill,
                 source_offset: 0,
                 source_bytes_per_row: W * 4,
@@ -2149,22 +3234,19 @@ mod tests {
                 destination_slice: 1,
                 destination_level: 0,
                 destination_origin: MtlOrigin::new(0, 0, 0),
-            },
-            BlitCmd::SynchronizeTexture {
-                texture: t,
-                slice: 1,
-                level: 0,
-            },
-        ]);
+            }],
+            Some(1),
+        );
         // SAFETY: the region's block, which the blit's writes finished.
         let after =
             unsafe { std::slice::from_raw_parts(copy(0).cast_const(), (3 * SLICE) as usize) }
                 .to_vec();
-        (read, after)
+        (in_place, (read, after))
     }
 
-    /// Checks [`managed_array_in_place_on`]'s answers against the layout.
-    fn check_managed_array_in_place((read, after): (Vec<u8>, Vec<u8>)) {
+    /// Checks [`managed_array_in_place_on`]'s answers against the layout, the texture over its
+    /// CPU copy where `in_place`.
+    fn check_managed_array_in_place(in_place: bool, (read, after): (Vec<u8>, Vec<u8>)) {
         let (w, h, row, slice) = (48usize, 16usize, 256usize, 256 * 16usize);
         for y in 0..h {
             for x in 0..w {
@@ -2172,7 +3254,7 @@ mod tests {
                 assert_eq!(
                     read[at..at + 4],
                     [2, y as u8, x as u8, 0xa5],
-                    "slice 2 ({x}, {y})"
+                    "slice 2 ({x}, {y}), in place: {in_place}"
                 );
             }
         }
@@ -2184,18 +3266,29 @@ mod tests {
                         1 => [0x5a; 4],
                         _ => [s as u8, y as u8, x as u8, 0xa5],
                     };
-                    assert_eq!(after[at..at + 4], want, "the copy's slice {s} ({x}, {y})");
+                    assert_eq!(
+                        after[at..at + 4],
+                        want,
+                        "the copy's slice {s} ({x}, {y}), in place: {in_place}"
+                    );
                 }
             }
         }
     }
 
-    /// A one-level `Managed` 2D array on unified memory lies over its CPU copy where the layout
-    /// puts its slices: the GPU reads and writes the copy's bytes.
+    /// A one-level `Managed` 2D array on unified memory shows the guest its CPU copy's bytes where
+    /// the layout puts its slices: the GPU reads them once the guest's `replaceRegion:` sent them,
+    /// and its writes land there once the guest synchronizes. On the Vulkan platform, which makes
+    /// no linear 2D array, it is a copy of its own, which the `replaceRegion:` fills: the platform
+    /// answers the decoder's ask of a linear 2D array over the copy nil without asking rt, so no
+    /// refusal of rt's is counted (`rt-refused-gap`).
     #[test]
-    fn on_vulkan_a_managed_2d_array_lies_over_its_cpu_copy() {
-        check_managed_array_in_place(
-            managed_array_in_place_on::<reims_vgpu_vulkan::VulkanPlatform>(),
-        );
+    fn on_vulkan_a_managed_2d_array_shows_its_cpu_copy() {
+        let refused = crate::platform::counted("rt-refused-gap");
+        let (in_place, answers) = managed_array_in_place_on::<reims_vgpu_vulkan::RtPlatform>();
+        assert!(!in_place, "a copy of its own");
+        let counted = crate::platform::counted("rt-refused-gap") - refused;
+        assert_eq!(counted, 0, "no refusal of rt's");
+        check_managed_array_in_place(in_place, answers);
     }
 }

@@ -22,21 +22,37 @@
 //!   `reims-vgpu` in the user's local application data folder on Windows) is a header of
 //!   [`HEADER_BYTES`] (its magic, [`ANSWERS_FORMAT`], the record size, the identity and a
 //!   checksum of them) and then records of [`RECORD_BYTES`] each (kept or dropped, the key, the
-//!   answer and a checksum of them with the identity), appended in the order learnt and never
-//!   rewritten in place. Any record whose checksum or kind does not read, bytes past the last whole
-//!   record, or a header that is not this identity's, and the whole file reads as none and is
-//!   started again: the kext takes what the device hands it, so no damaged or foreign answer
-//!   reaches it. At most [`CAPACITY`] records are appended; past half of them the file is written
-//!   again at its next open with the newest answers kept, a quarter of the capacity at most (the
-//!   2,048 answers the kext's table holds). The newest
-//!   [`KEEP_FILES`] files of the directory are kept, and the rest removed.
+//!   answer and a checksum of them with the identity), appended and never rewritten in place: a
+//!   record of an answer when it is learnt or dropped, and the kept record again at the first
+//!   create of its key in a run that read it from an earlier one. An answer is as new as its key's
+//!   last record, the order the next run reads, so it ages from the last run that used it. Any
+//!   record whose checksum or kind does not read, bytes past the last whole record, or a
+//!   header that is not this identity's, and the whole file reads as none and is started again:
+//!   the kext takes what the device hands it, so no damaged or foreign answer reaches it. A file
+//!   holds at most [`CAPACITY`] records: past half of them it is written again at its next open,
+//!   and at all of them before the next record, with the newest answers it holds kept, a quarter
+//!   of the capacity at most (the 2,048 answers the kext's table holds); the store keeps in
+//!   memory only those of its answers. As each run appends a record of each key it uses, a host
+//!   whose runs each use all 2,048 writes its file again at every second open. A drop that cannot
+//!   be written, or a full file that cannot be written again, removes the file, so no answer the
+//!   device dropped reaches a later run. The newest [`KEEP_FILES`] files of the directory are
+//!   kept, and the rest removed.
+//! - **Shared.** Every store of one identity (each QEMU of one build on the host) writes the one
+//!   file. A store takes the file's lock (`File::lock`: `flock` on Linux and macOS, `LockFileEx`
+//!   on Windows) for each record it appends and each rewrite or removal, and with it the file the
+//!   path names now, where another store wrote it again or removed it meanwhile; a rewrite reads
+//!   every store's records from the file under that lock. So no record goes to a file no later
+//!   run reads, and no rewrite brings back an answer another store dropped. A rewrite renames over
+//!   a file other stores may hold open: on Windows, std's `rename` replaces it with POSIX
+//!   semantics (each of std's opens shares the file's deletion), which Windows has from 10 1607;
+//!   where the rename fails, the full file is removed.
 //! - A test build keeps no file ([`KEPT`]): its answers are kept in memory for the device's life
 //!   alone, so no test's pipelines reach a host's later guests.
 
 use std::cmp::Reverse;
 use std::collections::{HashMap, HashSet};
 use std::fs::{File, OpenOptions};
-use std::io::Write;
+use std::io::{Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
 
 use reims_vgpu_graphics::wire::{
@@ -53,15 +69,16 @@ mod unix;
 #[cfg(windows)]
 mod windows;
 
-// A file's build ([`library_build`]), each OS's own, and the tests' link to a file.
-#[cfg(unix)]
-use unix::file_build;
+// A file's build ([`library_build`]) and whether a path still names an open file, each OS's own,
+// and the tests' link to a file.
 #[cfg(all(test, unix))]
 use unix::symlink;
-#[cfg(windows)]
-use windows::file_build;
+#[cfg(unix)]
+use unix::{file_build, same_file};
 #[cfg(all(test, windows))]
 use windows::symlink;
+#[cfg(windows)]
+use windows::{file_build, same_file};
 
 /// A pipeline create's key ([`RGFX_PIPELINE_REFLECT_KEYED`]).
 pub(crate) type AnswerKey = [u8; 32];
@@ -77,7 +94,8 @@ pub(crate) const KEPT: bool = !cfg!(any(test, feature = "testkit"));
 /// The directory of the files, in the user's cache directory ([`directory`]).
 const DIR: &str = "reims-vgpu-pipeline-answers";
 
-/// The most records a file holds: past them, no record is appended (about 1 MiB).
+/// The most records a file holds (about 1 MiB): at them, it is written again before the next
+/// record (the module docs).
 pub(crate) const CAPACITY: usize = 8192;
 
 /// How many files of the directory are kept, the newest: one for each identity a host ran lately.
@@ -116,15 +134,23 @@ pub(crate) struct PipelineAnswers {
 struct State {
     /// The identity, where answers are kept in a file.
     identity: Option<[u8; 32]>,
-    /// The answers, each with when it was learnt (the newer the larger).
+    /// The file's path, where answers are kept in a file and none of this run's drops failed to
+    /// reach it ([`State::discard`]).
+    path: Option<PathBuf>,
+    /// The answers, each with its last record's place (the newer the larger).
     kept: HashMap<AnswerKey, (RgfxPipelineReflection, u64)>,
     /// The keys whose answers were dropped for answering otherwise, which this run learns no more.
     unsteady: HashSet<AnswerKey>,
-    /// The next answer's stamp.
+    /// The last stamp given.
     next: u64,
-    /// The file, where it is written, and the records it holds.
+    /// The last stamp of the records of earlier runs: a key stamped past it was learnt or used in
+    /// this run, and its record appended in it.
+    run_start: u64,
+    /// The file at the path as this store last found it, open to read and append: another store
+    /// of the identity can write it again or remove it meanwhile ([`State::lock_file`]).
     file: Option<File>,
-    records: usize,
+    /// Whether a kept answer's record failed to reach the file in this run (its line given).
+    unwritten: bool,
 }
 
 /// How a create of a key the device keeps an answer of was answered now ([`PipelineAnswers::observe`]).
@@ -168,41 +194,38 @@ impl PipelineAnswers {
         let path = dir.join(hex(&identity));
         let mut state = State {
             identity: Some(identity),
+            path: Some(path.clone()),
             ..State::default()
         };
-        let read = std::fs::read(&path)
-            .ok()
-            .and_then(|bytes| read(&bytes, &identity));
+        // The file is locked while it is read and, where it must be, written again, so no record
+        // of another store falls between the two.
+        let read = state
+            .lock_file()
+            .then(|| {
+                state
+                    .file
+                    .as_ref()
+                    .and_then(|file| read_file(file, &identity))
+            })
+            .flatten();
         let unread = read.is_none();
-        let records = read.as_ref().map_or(0, |records| records.len());
-        for (kind, key, answer) in read.into_iter().flatten() {
-            state.next += 1;
-            if kind == KEPT_RECORD {
-                state.kept.insert(key, (answer, state.next));
-            } else {
-                state.kept.remove(&key);
-            }
-        }
+        let records = read.as_ref().map_or(0, Vec::len);
+        state.kept = kept_by(read.unwrap_or_default());
+        state.next = records as u64;
+        state.run_start = state.next;
         // A missing, damaged or foreign file is started again, and one past half its capacity
         // written again with its newest answers: as many as the kext's table holds.
-        let rewrite = unread || records > CAPACITY / 2;
-        state.file = if rewrite {
-            state.records = 0;
-            let newest = newest(&state.kept, CAPACITY / 4);
-            let keys: HashSet<AnswerKey> = newest.iter().map(|(key, _)| *key).collect();
-            state.kept.retain(|key, _| keys.contains(key));
-            rewrite_file(dir, &path, &identity, &newest).inspect(|_| state.records = newest.len())
-        } else {
-            state.records = records;
-            OpenOptions::new().append(true).open(&path).ok()
-        };
+        if unread || records > CAPACITY / 2 {
+            state.rewrite_with(newest(&state.kept, CAPACITY / 4));
+        }
+        state.unlock();
         prune(dir, &path);
         log::info!(
             target: "reims_vgpu::graphics::answers",
             "kept pipeline answers: {} of earlier runs read from {}{}",
             state.kept.len(),
             path.display(),
-            if state.file.is_none() { " (none is kept in it this run)" } else { "" }
+            if state.file.is_none() { " (it could not be written)" } else { "" }
         );
         PipelineAnswers {
             state: Mutex::new(state),
@@ -213,7 +236,8 @@ impl PipelineAnswers {
     /// where it was refused. A refusal drops the kept answer. A made answer is kept where none is;
     /// one whose values differ from the kept answer drops it (the platform answers otherwise
     /// under one identity: a degradation, its line once per boot), and the key is kept no more in
-    /// this run.
+    /// this run. One equal to an answer an earlier run kept makes it the newest, in the file too,
+    /// at the first such create in this run.
     pub(crate) fn observe(
         &self,
         key: &AnswerKey,
@@ -228,7 +252,10 @@ impl PipelineAnswers {
                 Observed::Refused
             }
             (None, None) => Observed::Nothing,
-            (Some(answer), Some(kept)) if answer == kept => Observed::Same,
+            (Some(answer), Some(kept)) if answer == kept => {
+                state.renew(key, &answer);
+                Observed::Same
+            }
             (Some(_), Some(_)) => {
                 state.drop_answer(key);
                 state.unsteady.insert(*key);
@@ -253,8 +280,8 @@ impl PipelineAnswers {
         }
     }
 
-    /// The keyed replies of the kept answers, newest first, from the `first`th, at most `most` of
-    /// them, each stamped with `seqno` ([`KEYED_REPLY_BYTES`] each).
+    /// The keyed replies of the kept answers, newest first (the module docs), from the `first`th,
+    /// at most `most` of them, each stamped with `seqno` ([`KEYED_REPLY_BYTES`] each).
     pub(crate) fn replies(&self, first: u32, most: u32, seqno: u64) -> Vec<Vec<u8>> {
         let state = self.state.lock();
         let mut all: Vec<(&AnswerKey, &(RgfxPipelineReflection, u64))> =
@@ -281,6 +308,21 @@ impl PipelineAnswers {
 }
 
 impl State {
+    /// Makes the kept `answer` of `key` the newest, in memory and in the file, where no record of
+    /// it was appended in this run yet.
+    fn renew(&mut self, key: &AnswerKey, answer: &RgfxPipelineReflection) {
+        let run_start = self.run_start;
+        let Some((_, stamp)) = self.kept.get_mut(key) else {
+            return;
+        };
+        if *stamp > run_start {
+            return;
+        }
+        self.next += 1;
+        *stamp = self.next;
+        self.append(KEPT_RECORD, key, answer);
+    }
+
     /// Drops the answer of `key`, in memory and in the file.
     fn drop_answer(&mut self, key: &AnswerKey) {
         if let Some((answer, _)) = self.kept.remove(key) {
@@ -288,26 +330,146 @@ impl State {
         }
     }
 
-    /// Appends a record of `kind` to the file, where one is written and has room.
+    /// Appends a record of `kind` to the file, with its lock held ([`State::lock_file`]): one at
+    /// its capacity is written again first, from the answers it holds. A drop that cannot be
+    /// written removes the file ([`State::discard`]).
     fn append(&mut self, kind: u32, key: &AnswerKey, answer: &RgfxPipelineReflection) {
-        let (Some(identity), Some(file)) = (self.identity, self.file.as_mut()) else {
+        let Some(identity) = self.identity else {
             return;
         };
-        if self.records >= CAPACITY {
+        let locked = self.lock_file()
+            && (self.records_in_file() < CAPACITY || {
+                self.rewrite_full(key);
+                self.lock_file()
+            });
+        let appended = locked
+            && self.file.as_mut().is_some_and(|file| {
+                file.write_all(&record(&identity, kind, key, answer))
+                    .is_ok()
+            });
+        self.unlock();
+        if appended {
             return;
         }
-        if file
-            .write_all(&record(&identity, kind, key, answer))
-            .is_ok()
-        {
-            self.records += 1;
-        } else {
+        if kind == DROPPED_RECORD {
+            self.discard();
+        } else if !self.unwritten {
+            self.unwritten = true;
             log::warn!(
                 target: "reims_vgpu::graphics::answers",
-                "the pipeline answers' file took no more records: this run's answers are kept \
-                 in memory alone"
+                "a kept pipeline answer could not be written to its file: it is kept in memory \
+                 alone"
             );
+        }
+    }
+
+    /// Locks the file at the path against every other store of the identity (another device's,
+    /// or another process's: each QEMU of one build), until [`State::unlock`]. A store writes the
+    /// file again, or removes it, only with the lock of the file it replaces held, so the file
+    /// this store holds is locked where the path still names it, and else the one now there,
+    /// which it holds from then on: no record goes to a file no run reads. False where there is
+    /// none, or it cannot be locked.
+    fn lock_file(&mut self) -> bool {
+        let Some(path) = self.path.as_deref() else {
+            return false;
+        };
+        // Each try but the last finds the file another store put in place meanwhile.
+        for _ in 0..8 {
+            if self.file.is_none() {
+                self.file = OpenOptions::new().read(true).append(true).open(path).ok();
+            }
+            let Some(file) = self.file.as_ref() else {
+                return false;
+            };
+            if file.lock().is_err() {
+                self.file = None;
+                return false;
+            }
+            if same_file(file, path) {
+                return true;
+            }
             self.file = None;
+        }
+        false
+    }
+
+    /// Unlocks the file [`State::lock_file`] locked.
+    fn unlock(&self) {
+        if let Some(file) = &self.file {
+            let _ = file.unlock();
+        }
+    }
+
+    /// The records of the file held, from its length.
+    fn records_in_file(&self) -> usize {
+        self.file
+            .as_ref()
+            .and_then(|file| file.metadata().ok())
+            .map_or(0, |meta| {
+                usize::try_from(meta.len())
+                    .unwrap_or(usize::MAX)
+                    .saturating_sub(HEADER_BYTES)
+                    / RECORD_BYTES
+            })
+    }
+
+    /// Writes the file held, locked and at its capacity, again with the newest answers it holds,
+    /// every store's records and drops counted (none where it does not read), before a record of
+    /// `key`, whose answer memory keeps. A file that cannot be written again is removed
+    /// ([`State::discard`]), as one past its capacity would take every later record of the run
+    /// with a rewrite each.
+    fn rewrite_full(&mut self, key: &AnswerKey) {
+        let held = self
+            .identity
+            .zip(self.file.as_ref())
+            .and_then(|(identity, file)| read_file(file, &identity))
+            .unwrap_or_default();
+        let appending = self.kept.get(key).copied();
+        self.rewrite_with(newest(&kept_by(held), CAPACITY / 4));
+        if let Some(answer) = appending {
+            self.kept.insert(*key, answer);
+        }
+        if self.file.is_none() {
+            self.discard();
+        }
+    }
+
+    /// Writes the file again with `newest`, through a file beside it renamed over it, while the
+    /// lock of the file it replaces is held where there is one, and keeps in memory only the
+    /// answers it holds. The file written is the one held from then on, unlocked; the one it
+    /// replaced, and its lock, go once it is in place.
+    fn rewrite_with(&mut self, newest: Vec<(AnswerKey, RgfxPipelineReflection)>) {
+        let keys: HashSet<AnswerKey> = newest.iter().map(|(key, _)| *key).collect();
+        self.kept.retain(|key, _| keys.contains(key));
+        if let (Some(identity), Some(path)) = (self.identity, self.path.as_deref()) {
+            self.file = rewrite_file(path, &identity, &newest);
+        }
+    }
+
+    /// Removes the file, as a drop that cannot be written to it leaves it, with its lock held where
+    /// it can be: the next run then starts from none, and no answer the device dropped reaches
+    /// it. Once a run, since none of its records is written after.
+    fn discard(&mut self) {
+        self.lock_file();
+        let Some(path) = self.path.take() else {
+            return;
+        };
+        let removed = std::fs::remove_file(&path);
+        self.file = None;
+        match removed {
+            Ok(()) => log::warn!(
+                target: "reims_vgpu::graphics::answers",
+                "a dropped pipeline answer could not be written to its file: {} is removed, \
+                 and the next run starts from none",
+                path.display()
+            ),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+            Err(e) => log::warn!(
+                target: "reims_vgpu::graphics::answers",
+                "a dropped pipeline answer could not be written to its file, which could not \
+                 be removed either ({e}): the next run of {} may take the dropped answer",
+                path.display()
+            ),
         }
     }
 }
@@ -430,6 +592,32 @@ fn read(
         .collect()
 }
 
+/// The records of the open `file`, of `identity`, read from its start ([`read`]).
+fn read_file(
+    mut file: &File,
+    identity: &[u8; 32],
+) -> Option<Vec<(u32, AnswerKey, RgfxPipelineReflection)>> {
+    let mut bytes = Vec::new();
+    file.seek(SeekFrom::Start(0)).ok()?;
+    file.read_to_end(&mut bytes).ok()?;
+    read(&bytes, identity)
+}
+
+/// The answers `records` leave kept, each with its record's place (from 1).
+fn kept_by(
+    records: Vec<(u32, AnswerKey, RgfxPipelineReflection)>,
+) -> HashMap<AnswerKey, (RgfxPipelineReflection, u64)> {
+    let mut kept = HashMap::new();
+    for (place, (kind, key, answer)) in (1..).zip(records) {
+        if kind == KEPT_RECORD {
+            kept.insert(key, (answer, place));
+        } else {
+            kept.remove(&key);
+        }
+    }
+    kept
+}
+
 /// The `most` newest of `kept`, oldest first.
 fn newest(
     kept: &HashMap<AnswerKey, (RgfxPipelineReflection, u64)>,
@@ -442,15 +630,14 @@ fn newest(
     all.into_iter().map(|(_, k, a)| (k, a)).collect()
 }
 
-/// Writes the file at `path` again, in `dir`: its header and a record of each of `answers`, through
-/// a file beside it renamed over it; the file opened to append, or `None` where it could not be.
+/// Writes the file at `path` again: its header and a record of each of `answers`, through a file
+/// beside it renamed over it; the file opened to append, or `None` where it could not be.
 fn rewrite_file(
-    dir: &Path,
     path: &Path,
     identity: &[u8; 32],
     answers: &[(AnswerKey, RgfxPipelineReflection)],
 ) -> Option<File> {
-    std::fs::create_dir_all(dir).ok()?;
+    std::fs::create_dir_all(path.parent()?).ok()?;
     let mut bytes = header(identity).to_vec();
     for (key, answer) in answers {
         bytes.extend_from_slice(&record(identity, KEPT_RECORD, key, answer));
@@ -461,7 +648,7 @@ fn rewrite_file(
         let _ = std::fs::remove_file(&staged);
         return None;
     }
-    OpenOptions::new().append(true).open(path).ok()
+    OpenOptions::new().read(true).append(true).open(path).ok()
 }
 
 /// Removes the files of `dir` but the [`KEEP_FILES`] last written and `keep`.
@@ -556,13 +743,39 @@ mod tests {
         [n; 32]
     }
 
+    /// The `n`th of many keys, none of them a [`key`].
+    fn many_key(n: usize) -> AnswerKey {
+        let mut k = [0xfe; 32];
+        k[..8].copy_from_slice(&(n as u64).to_le_bytes());
+        k
+    }
+
+    /// The threads of each of `replies`, in their order.
+    fn threads(replies: Vec<Vec<u8>>) -> Vec<u64> {
+        replies
+            .iter()
+            .map(|r| {
+                RgfxPipelineReflection::read_from_prefix(r)
+                    .unwrap()
+                    .0
+                    .max_total_threads_per_threadgroup
+            })
+            .collect()
+    }
+
+    /// The records of the file of [`IDENTITY`] in `dir`.
+    fn records(dir: &Scratch) -> usize {
+        let len = std::fs::metadata(dir.file(&IDENTITY)).unwrap().len() as usize;
+        (len - HEADER_BYTES) / RECORD_BYTES
+    }
+
     /// The files lie in `reims-vgpu-pipeline-answers` in the user's cache directory, beside the
     /// Vulkan platform's shader cache: `~/.cache/reims-vgpu-pipeline-answers` on Linux and macOS
     #[test]
     fn the_files_lie_in_the_user_s_cache_directory() {
         let cache = reims_vgpu_vulkan::os::user_cache_directory().expect("a user cache directory");
         assert_eq!(directory(), Some(cache.join("reims-vgpu-pipeline-answers")));
-        let shaders = reims_vgpu_vulkan::platform::cache_directory().expect("a shader cache");
+        let shaders = reims_vgpu_vulkan::os::cache_directory().expect("a shader cache");
         assert_eq!(shaders.parent(), Some(cache.as_path()));
         if cfg!(unix) {
             let home = PathBuf::from(std::env::var_os("HOME").expect("HOME is set"));
@@ -610,21 +823,94 @@ mod tests {
         for n in 1..=5u8 {
             answers.observe(&key(n), Some(&made(1, 1, u64::from(n))));
         }
-        let threads = |replies: Vec<Vec<u8>>| -> Vec<u64> {
-            replies
-                .iter()
-                .map(|r| {
-                    RgfxPipelineReflection::read_from_prefix(r)
-                        .unwrap()
-                        .0
-                        .max_total_threads_per_threadgroup
-                })
-                .collect()
-        };
         assert_eq!(threads(answers.replies(0, 2, 1)), [5, 4]);
         assert_eq!(threads(answers.replies(2, 2, 1)), [3, 2]);
         assert_eq!(threads(answers.replies(4, 2, 1)), [1]);
         assert!(answers.replies(5, 2, 1).is_empty());
+    }
+
+    /// The answers go newest first by the last run that used each: a run's first create of a key
+    /// an earlier run kept makes its answer the newest, in the file too, so the next run reads the
+    /// same order. A later create of the key in the run, or one of a key the run learnt, appends
+    /// nothing and moves nothing.
+    #[test]
+    fn replies_follow_the_last_run_that_used_each_answer() {
+        let dir = Scratch::new("last-use");
+        let answers = PipelineAnswers::open_in(&dir.0, IDENTITY);
+        for n in 1..=5u8 {
+            answers.observe(&key(n), Some(&made(1, 1, u64::from(n))));
+        }
+        assert_eq!(
+            answers.observe(&key(2), Some(&made(2, 2, 2))),
+            Observed::Same
+        );
+        assert_eq!(threads(answers.replies(0, 8, 1)), [5, 4, 3, 2, 1]);
+        drop(answers);
+        assert_eq!(records(&dir), 5);
+        let answers = PipelineAnswers::open_in(&dir.0, IDENTITY);
+        assert_eq!(threads(answers.replies(0, 8, 1)), [5, 4, 3, 2, 1]);
+        for n in [2, 4, 2] {
+            assert_eq!(
+                answers.observe(&key(n), Some(&made(3, 3, u64::from(n)))),
+                Observed::Same
+            );
+        }
+        assert_eq!(threads(answers.replies(0, 8, 1)), [4, 2, 5, 3, 1]);
+        drop(answers);
+        assert_eq!(records(&dir), 5 + 2);
+        let answers = PipelineAnswers::open_in(&dir.0, IDENTITY);
+        assert_eq!(threads(answers.replies(0, 8, 1)), [4, 2, 5, 3, 1]);
+    }
+
+    /// An answer an earlier run kept and each later run uses stays among the newest: the file
+    /// written again past half its capacity, with more newer answers learnt since it was kept
+    /// than the kext's table holds, still keeps it, as a pipeline a guest makes on every boot.
+    #[test]
+    fn an_answer_used_on_every_run_outlives_newer_answers_at_a_rewrite() {
+        let dir = Scratch::new("every-run");
+        let every_run = key(1);
+        let answers = PipelineAnswers::open_in(&dir.0, IDENTITY);
+        assert_eq!(
+            answers.observe(&every_run, Some(&made(1, 1, 1024))),
+            Observed::New
+        );
+        drop(answers);
+        // Five runs, each using it and then learning 1,000 answers: 5,000 newer than its keeping,
+        // 1,000 newer than its last use, and one record of it a run.
+        let mut n = 0;
+        for _ in 0..5 {
+            let answers = PipelineAnswers::open_in(&dir.0, IDENTITY);
+            assert_eq!(
+                answers.observe(&every_run, Some(&made(2, 7, 1024))),
+                Observed::Same
+            );
+            for _ in 0..1000 {
+                n += 1;
+                answers.observe(&many_key(n), Some(&made(1, 1, 64)));
+            }
+            drop(answers);
+        }
+        const { assert!(5000 > CAPACITY / 4) };
+        assert_eq!(records(&dir), 1 + 5 * 1001);
+        assert!(records(&dir) > CAPACITY / 2);
+        // This open writes the file again with its newest quarter of the capacity.
+        let answers = PipelineAnswers::open_in(&dir.0, IDENTITY);
+        assert_eq!(answers.len(), CAPACITY / 4);
+        let keys: Vec<AnswerKey> = answers
+            .replies(0, CAPACITY as u32, 0)
+            .iter()
+            .map(|r| {
+                let (_, key) = RgfxPipelineReflection::read_from_prefix(r).unwrap();
+                key.try_into().unwrap()
+            })
+            .collect();
+        assert_eq!(keys.iter().position(|k| *k == every_run), Some(1000));
+        drop(answers);
+        assert_eq!(records(&dir), CAPACITY / 4);
+        assert_eq!(
+            PipelineAnswers::open_in(&dir.0, IDENTITY).observe(&every_run, Some(&made(3, 9, 1024))),
+            Observed::Same
+        );
     }
 
     /// A refused create is never kept, and drops the kept answer of its key, in the file too.
@@ -783,31 +1069,171 @@ mod tests {
         }
     }
 
-    /// A file holds at most its capacity of records; one past half of it is written again at its
-    /// next open with its newest answers, a quarter of the capacity.
+    /// A file past half its capacity is written again at its next open with its newest answers, a
+    /// quarter of the capacity.
     #[test]
-    fn the_file_is_capped_and_written_again_with_its_newest_answers() {
+    fn the_file_past_half_its_capacity_is_written_again_at_its_next_open() {
         let dir = Scratch::new("cap");
         let answers = PipelineAnswers::open_in(&dir.0, IDENTITY);
-        for n in 0..CAPACITY + 10 {
-            let mut k = [0u8; 32];
-            k[..8].copy_from_slice(&(n as u64).to_le_bytes());
-            answers.observe(&k, Some(&made(1, 1, n as u64)));
+        for n in 0..CAPACITY / 2 + 10 {
+            answers.observe(&many_key(n), Some(&made(1, 1, n as u64)));
         }
         drop(answers);
-        let len = std::fs::metadata(dir.file(&IDENTITY)).unwrap().len() as usize;
-        assert_eq!(len, HEADER_BYTES + CAPACITY * RECORD_BYTES);
+        assert_eq!(records(&dir), CAPACITY / 2 + 10);
         let answers = PipelineAnswers::open_in(&dir.0, IDENTITY);
         assert_eq!(answers.len(), CAPACITY / 4);
-        let newest = answers.replies(0, 1, 0);
-        let (reply, _) = RgfxPipelineReflection::read_from_prefix(&newest[0]).unwrap();
         assert_eq!(
-            reply.max_total_threads_per_threadgroup,
-            (CAPACITY - 1) as u64
+            threads(answers.replies(0, 1, 0)),
+            [(CAPACITY / 2 + 9) as u64]
         );
         drop(answers);
-        let len = std::fs::metadata(dir.file(&IDENTITY)).unwrap().len() as usize;
-        assert_eq!(len, HEADER_BYTES + CAPACITY / 4 * RECORD_BYTES);
+        assert_eq!(records(&dir), CAPACITY / 4);
+    }
+
+    /// A file at its capacity is written again with its newest answers before the run's next
+    /// record, so every record a run appends past it reaches the file, a drop's above all: the
+    /// next run never takes an answer the device dropped.
+    #[test]
+    fn a_drop_at_the_capacity_reaches_the_file() {
+        let dir = Scratch::new("cap-drop");
+        let answers = PipelineAnswers::open_in(&dir.0, IDENTITY);
+        for n in 0..CAPACITY {
+            answers.observe(&many_key(n), Some(&made(1, 1, n as u64)));
+        }
+        assert_eq!(records(&dir), CAPACITY);
+        // The newest answer refused: the file is written again with the newest 2,048 it holds,
+        // the refused one among them, of which memory keeps the 2,047 others, and then takes the
+        // drop.
+        let newest = many_key(CAPACITY - 1);
+        assert_eq!(answers.observe(&newest, None), Observed::Refused);
+        assert_eq!(answers.len(), CAPACITY / 4 - 1);
+        assert_eq!(records(&dir), CAPACITY / 4 + 1);
+        // And what the run learns after.
+        assert_eq!(
+            answers.observe(&key(1), Some(&made(1, 1, 7))),
+            Observed::New
+        );
+        drop(answers);
+        let answers = PipelineAnswers::open_in(&dir.0, IDENTITY);
+        assert_eq!(answers.len(), CAPACITY / 4);
+        assert_eq!(
+            threads(answers.replies(0, 2, 0)),
+            [7, (CAPACITY - 2) as u64]
+        );
+        assert_eq!(
+            answers.observe(&newest, Some(&made(2, 2, (CAPACITY - 1) as u64))),
+            Observed::New
+        );
+    }
+
+    /// A drop that cannot be written to the file removes it, so the next run starts from none and
+    /// takes no answer the device dropped; a kept answer that cannot be written leaves it. Here the
+    /// file put in place meanwhile cannot be opened to write: on Unix, one without write
+    /// permission (to a user other than root).
+    #[cfg(unix)]
+    #[test]
+    fn a_drop_that_cannot_be_written_removes_the_file() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = Scratch::new("lost-drop");
+        let answers = PipelineAnswers::open_in(&dir.0, IDENTITY);
+        answers.observe(&key(1), Some(&made(1, 1, 64)));
+        answers.observe(&key(2), Some(&made(1, 1, 128)));
+        drop(answers);
+        let answers = PipelineAnswers::open_in(&dir.0, IDENTITY);
+        let path = dir.file(&IDENTITY);
+        let copy = dir.0.join("copy");
+        std::fs::copy(&path, &copy).unwrap();
+        std::fs::set_permissions(&copy, std::fs::Permissions::from_mode(0o444)).unwrap();
+        std::fs::rename(&copy, &path).unwrap();
+        assert_eq!(
+            answers.observe(&key(3), Some(&made(1, 1, 256))),
+            Observed::New
+        );
+        assert!(path.exists());
+        assert_eq!(answers.observe(&key(1), None), Observed::Refused);
+        assert!(!path.exists());
+        drop(answers);
+        assert_eq!(PipelineAnswers::open_in(&dir.0, IDENTITY).len(), 0);
+    }
+
+    /// Two stores of one identity, as two QEMUs of one build keep: one writes the file again at
+    /// its open, renamed over the file the other holds, and the other's later records, a drop
+    /// among them, still reach the file the next run reads.
+    #[test]
+    fn a_drop_reaches_the_file_another_store_wrote_again() {
+        let dir = Scratch::new("two-stores");
+        let first = PipelineAnswers::open_in(&dir.0, IDENTITY);
+        for n in 0..CAPACITY / 2 {
+            first.observe(&many_key(n), Some(&made(1, 1, 64)));
+        }
+        assert_eq!(
+            first.observe(&key(1), Some(&made(1, 1, 1024))),
+            Observed::New
+        );
+        // Past half its capacity: the second's open writes it again, the newest kept.
+        let second = PipelineAnswers::open_in(&dir.0, IDENTITY);
+        assert_eq!(second.len(), CAPACITY / 4);
+        assert_eq!(records(&dir), CAPACITY / 4);
+        assert_eq!(first.observe(&key(1), None), Observed::Refused);
+        assert_eq!(
+            first.observe(&key(2), Some(&made(1, 1, 256))),
+            Observed::New
+        );
+        assert_eq!(
+            second.observe(&key(3), Some(&made(1, 1, 512))),
+            Observed::New
+        );
+        assert_eq!(records(&dir), CAPACITY / 4 + 3);
+        drop(first);
+        drop(second);
+        let next = PipelineAnswers::open_in(&dir.0, IDENTITY);
+        assert_eq!(
+            next.observe(&key(1), Some(&made(2, 2, 1024))),
+            Observed::New
+        );
+        assert_eq!(
+            next.observe(&key(2), Some(&made(2, 2, 256))),
+            Observed::Same
+        );
+        assert_eq!(
+            next.observe(&key(3), Some(&made(2, 2, 512))),
+            Observed::Same
+        );
+    }
+
+    /// A file at its capacity counts every store's records, and its rewrite keeps the answers the
+    /// file holds, not those the writing store remembers: an answer another store dropped stays
+    /// dropped.
+    #[test]
+    fn a_rewrite_at_the_capacity_keeps_no_answer_another_store_dropped() {
+        let dir = Scratch::new("two-stores-cap");
+        let first = PipelineAnswers::open_in(&dir.0, IDENTITY);
+        let second = PipelineAnswers::open_in(&dir.0, IDENTITY);
+        for n in 0..CAPACITY - 3 {
+            first.observe(&many_key(n), Some(&made(1, 1, 64)));
+        }
+        first.observe(&key(1), Some(&made(1, 1, 1024)));
+        second.observe(&key(1), Some(&made(2, 2, 1024)));
+        assert_eq!(second.observe(&key(1), None), Observed::Refused);
+        assert_eq!(records(&dir), CAPACITY);
+        // The first's next record finds the file full, and writes it again first.
+        assert_eq!(
+            first.observe(&key(2), Some(&made(1, 1, 256))),
+            Observed::New
+        );
+        assert_eq!(records(&dir), CAPACITY / 4 + 1);
+        drop(first);
+        drop(second);
+        let next = PipelineAnswers::open_in(&dir.0, IDENTITY);
+        assert_eq!(next.len(), CAPACITY / 4 + 1);
+        assert_eq!(
+            next.observe(&key(1), Some(&made(3, 3, 1024))),
+            Observed::New
+        );
+        assert_eq!(
+            next.observe(&key(2), Some(&made(3, 3, 256))),
+            Observed::Same
+        );
     }
 
     /// Answers kept in memory alone, as a test build's device keeps them, write no file.

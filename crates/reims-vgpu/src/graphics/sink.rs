@@ -20,21 +20,19 @@
 //! sample the surface in its own format (WindowServer's display surfaces are 10-bit,
 //! `BGR10A2Unorm`) and write the drawable's. The first surface of each format is logged.
 //!
-//! **The compositor's GPU.** A draw made on a device of the window's own, on the GPU the host's
-//! compositor composites the window on where that is not the runtime's
-//! ([`ScanoutDraw::on_compositor`]; `graphics::vulkan`, "The compositor's GPU"), cannot read the
-//! decoder's textures, which are the runtime's device's. It draws a presented surface from the
-//! window's mirror instead (`mirror`): at each draw the runtime's GPU brings the mirror, in host
-//! memory, up to the presented texture, sending only the tiles that changed, and the draw's
-//! device draws from a linear texture over its import of the mirror's pages, as the surface's
-//! texture is drawn above. The draw waits for the mirror's sync on its own GPU where the sync's
-//! completion comes as a sync file, else the window's thread waits for it (`mirror`,
-//! "Ordering"). The import is made once a mirror, its deallocator holding the
-//! runtime's buffer over the mirror, so the mirror's pages stay mapped while it lives. A
-//! presented surface the mirror cannot carry, or whose mirror, import or texture is refused,
-//! cannot be drawn there: the draw draws nothing, says so ([`ScanoutDraw::foreign_refused`]),
-//! and the window presents from the runtime's GPU from then on. The scanout is imported from the
-//! region's pages as on the runtime's device.
+//! **The display's view.** The passes that sample a presented surface (the present shaders'
+//! and the colour's) read its texture through the display's own view of it
+//! ([`super::ShownView`]): the whole texture in its own pixel format, at one of the platform's
+//! own indices, not the texture's own index, which is the guest's. The guest's indices are its
+//! processes': as one ends (a logout, a window server's restart) its indices go back to the
+//! guest's kext, and the next process's texture made at one takes its element at once, while the
+//! display may still show, and draw again at each refresh, the texture that held it. The view is
+//! made at the texture's first such draw, and kept while the decoder holds the texture and while
+//! the display shows it, so a present of a texture shown before costs nothing more; the copy
+//! reads the texture's image, through no index, and makes none. Where the platform refuses the
+//! view, the draw is `None` ([`ScanoutDraw::encode_shown`]), counted (`display-view-refused`):
+//! the window keeps the frame it shows, and the host's read of the display answers black, as
+//! where the display shows nothing; the next draw asks for the view again.
 //!
 //! **Clears.** A draw clears the drawable to black first only where what it draws does not cover
 //! all of it: a pass whose draw covers the drawable writes each of its pixels, so it loads none
@@ -47,6 +45,24 @@
 //! asleep), a draw clears the drawable to black and draws nothing of the guest's: the presents it
 //! takes are answered as any draw's, so the guest's compositor runs on as with a lit panel, and
 //! its first draw once the panel is on shows what the guest shows then.
+//!
+//! **The guest's cursor.** Where the window draws the guest's cursor itself, the guest moving it
+//! on its own (`reims_vgpu_window::handle`'s module doc), the window's draw puts the guest's glyph
+//! over what the display shows, by its alpha, where the guest put its hot spot, in a render pass
+//! of its own after the frame's, in the frame's command buffer (`cursor`). The host's reads of
+//! the display draw no cursor.
+//!
+//! **The window's overlay.** Where the window shows an overlay (on Linux the question a close
+//! asks), the draw puts its image over all of that, the cursor included, a pixel to a pixel of
+//! the drawable, in a pass of the same kind (`cursor`), while the display's panel is off too.
+//! Where the display has nothing to draw (no scanout and no surface, or its draw refused), the
+//! overlay is drawn over black, so that it always shows. The host's reads draw no overlay.
+//!
+//! **A display the guest does not drive.** The window of a display after display 0
+//! ([`Shown`]'s `black_undriven`) draws black while the guest shows nothing on it, no scanout and
+//! no presented surface: a guest whose driver drives display 0 alone leaves the others so, and a
+//! compositor shows no window that was never drawn into (Wayland maps a surface at its first
+//! buffer), so the window would not show at all. Display 0's draw is `None` then, as before.
 //!
 //! **The display's colour.** While any stage of the display pipe's colour is on (`color`: gamma
 //! tables and a colour matrix a transaction set), the draw puts what the display shows through it:
@@ -114,7 +130,6 @@ use reims_vgpu_vulkan::core::platform::blit::{BlitCmd, BlitEncoder as _};
 use reims_vgpu_vulkan::core::platform::command::{CommandBuffer as _, CommandQueue as _};
 use reims_vgpu_vulkan::core::platform::descriptor::RenderPassDescriptor as _;
 use reims_vgpu_vulkan::core::platform::device::GpuDevice as _;
-use reims_vgpu_vulkan::core::platform::os::clock::Clock as _;
 use reims_vgpu_vulkan::core::platform::os::vm::HostVm as _;
 use reims_vgpu_vulkan::core::platform::render::{RenderCmd, RenderEncoder as _};
 use reims_vgpu_vulkan::core::platform::resource::Texture as _;
@@ -126,14 +141,16 @@ use reims_vgpu_vulkan::core::platform::{Handle, HostRange, Platform};
 use reims_vgpu_vulkan::core::raise::{OnFault, RaiseResult, refusals};
 use reims_vgpu_vulkan::core::sync::Mutex;
 use reims_vgpu_vulkan::os::OsVm;
-use reims_vgpu_window::PixelRect;
+use reims_vgpu_window::{DrawnCursor, DrawnOverlay, PixelRect};
 
 use reims_vgpu_vulkan::core::display::pipeline::{DisplayPipelineCache, PipelineKey};
 use reims_vgpu_vulkan::core::platform::resource::Buffer as _;
-use reims_vgpu_vulkan::core::platform::types::MtlViewport;
+use reims_vgpu_vulkan::core::platform::types::{MtlScissorRect, MtlViewport};
 
+use self::cursor::CursorPass;
 use super::color::DisplayColor;
-use super::mirror::{Completion, Mirror, Synced};
+use super::decode::unkept::Kind;
+use super::fault_walk::{HostObject, name_role};
 use super::{DisplayHold, Drawable, DrawnPresents, Presented, Shown};
 use crate::entry::no_catch;
 use crate::platform::ApiPlatform;
@@ -142,9 +159,19 @@ use reims_vgpu_graphics::wire::{
 };
 use reims_vgpu_vulkan::core::platform::resource::Library as _;
 use reims_vgpu_vulkan::core::platform::values::RenderPipelineDesc;
+use reims_vgpu_vulkan::rt_platform::fault::Role;
+
+mod cursor;
+
+/// The code of a draw of a presented surface that sampled nothing, the platform having refused
+/// the display's view of the surface's texture (the module doc, "The display's view"), counted
+/// per draw.
+pub(crate) const VIEW_REFUSED_CODE: &str = "display-view-refused";
 
 /// `MTLLoadActionDontCare`.
 const LOAD_ACTION_DONT_CARE: u64 = 0;
+/// `MTLLoadActionLoad`.
+const LOAD_ACTION_LOAD: u64 = 1;
 /// `MTLLoadActionClear`.
 const LOAD_ACTION_CLEAR: u64 = 2;
 /// `MTLStoreActionStore`.
@@ -212,81 +239,15 @@ pub(crate) struct ScanoutDraw<P: Platform> {
     ramps: Mutex<Vec<(u64, P::Texture)>>,
     /// The scanout's ramp, made at its first use; `None` inside where the platform refused it.
     scanout_ramp: Kept<ScanoutRead<P>>,
-    /// Where the draw is on a device of the window's own, on the compositor's GPU (the module
-    /// doc, "The compositor's GPU"): the presented surfaces' pages it imported there, and
-    /// whether it met one it could not draw. `None` on the runtime's device, whose textures the
-    /// decoder made.
-    foreign: Option<Foreign<P>>,
+    /// What draws the guest's cursor where the window draws it (`cursor`): its pipelines and its
+    /// glyph's texture, made at their first use.
+    cursor: Mutex<CursorPass<P>>,
+    /// What draws the window's overlay (the module doc): its pipelines and its image's texture,
+    /// made at their first use.
+    overlay: Mutex<CursorPass<P>>,
     /// For the tests: every colour takes the pass, with no table.
     #[cfg(test)]
     tables_off: AtomicBool,
-}
-
-/// `MTLTextureUsageShaderRead`.
-const TEXTURE_USAGE_SHADER_READ: u64 = 1;
-
-/// What a draw on the compositor's GPU keeps of the presented surfaces (the module doc, "The
-/// compositor's GPU").
-pub(crate) struct Foreign<P: Platform> {
-    /// The window's mirror on the runtime's device, made at the first presented surface; `None`
-    /// inside where the runtime refused it.
-    mirror: Kept<Mirror<P>>,
-    /// The mirror's import on the draw's device, and the textures over it.
-    import: Mutex<Option<ForeignImport<P>>>,
-    /// The completion of the mirror's last sync, which the next draw of it waits for on its GPU
-    /// ([`Mirror::sync`]).
-    waiting: Mutex<Option<Completion<P>>>,
-    /// The draw's device could not wait for a sync's completion on its GPU, which was logged.
-    waits_on_host: AtomicBool,
-    /// It met a presented surface it cannot draw.
-    refused: AtomicBool,
-}
-
-impl<P: Platform> Default for Foreign<P> {
-    fn default() -> Self {
-        Foreign {
-            mirror: Kept::new(),
-            import: Mutex::new(None),
-            waiting: Mutex::new(None),
-            waits_on_host: AtomicBool::new(false),
-            refused: AtomicBool::new(false),
-        }
-    }
-}
-
-impl<P: Platform> Foreign<P> {
-    /// A presented surface of pixel format `format` that the draw cannot draw: logged once.
-    fn refuse(&self, format: u64) {
-        if !self.refused.swap(true, Ordering::AcqRel) {
-            log::warn!(
-                target: "reims_vgpu::graphics",
-                "the presented IOSurface (pixel format {format}) cannot be drawn on the \
-                 compositor's GPU: the window's mirror, its import or its texture was refused; \
-                 the window presents from the runtime's GPU"
-            );
-        }
-    }
-}
-
-/// The mirror's import on the compositor's GPU, and the textures made over it.
-struct ForeignImport<P: Platform> {
-    /// The mirror's host address, as the runtime's buffer over it answers it.
-    base: usize,
-    /// The runtime's buffer's length.
-    length: u64,
-    /// The import.
-    buffer: P::Buffer,
-    /// The textures made over it, by their shape.
-    textures: Vec<(TextureKey, P::Texture)>,
-}
-
-/// A texture over the mirror's import: its shape.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-struct TextureKey {
-    bytes_per_row: u64,
-    width: u64,
-    height: u64,
-    pixel_format: u64,
 }
 
 /// An encoder a draw holds open, ended by [`Open::end`]. One a death in the draw unwinds past
@@ -393,11 +354,6 @@ impl<T> Kept<T> {
     fn get_or_make(&self, make: impl FnOnce() -> Option<T>) -> Option<Arc<T>> {
         let mut kept = self.0.lock();
         kept.get_or_insert_with(|| make().map(Arc::new)).clone()
-    }
-
-    /// The object, where it was made.
-    fn made(&self) -> Option<Arc<T>> {
-        self.0.lock().clone().flatten()
     }
 
     /// Lets go of the object, or of the refusal: the next [`Kept::get_or_make`] makes it again.
@@ -569,23 +525,6 @@ impl<P: ApiPlatform> ScanoutDraw<P> {
         })
     }
 
-    /// A draw as [`Self::new`]'s on `device`, a device of the window's own on the compositor's
-    /// GPU, apart from the runtime's (the module doc, "The compositor's GPU"): it draws the
-    /// presented surfaces from the window's mirror, imported there; `None` where it refuses a
-    /// queue.
-    pub(crate) fn on_compositor(
-        platform: Arc<P>,
-        device: P::Device,
-        region: &Arc<Region>,
-        shown: &Arc<Shown>,
-        presented: &Arc<Presented<P>>,
-    ) -> Option<ScanoutDraw<P>> {
-        let queue = device.new_command_queue_unshared()?;
-        let mut draw = Self::made(platform, device, queue, region, shown, presented);
-        draw.foreign = Some(Foreign::default());
-        Some(draw)
-    }
-
     /// [`Self::new`], on the queue `queue` makes on the device.
     fn on_queue(
         platform: Arc<P>,
@@ -629,19 +568,11 @@ impl<P: ApiPlatform> ScanoutDraw<P> {
             color_table: Mutex::new(None),
             ramps: Mutex::default(),
             scanout_ramp: Kept::new(),
-            foreign: None,
+            cursor: Mutex::new(CursorPass::cursor()),
+            overlay: Mutex::new(CursorPass::overlay()),
             #[cfg(test)]
             tables_off: AtomicBool::new(false),
         }
-    }
-
-    /// Whether the draw, on the compositor's GPU, met a presented surface it cannot draw there:
-    /// one the window's mirror cannot carry, or whose mirror, import or texture was refused. The
-    /// window then presents from the runtime's GPU (`graphics::vulkan`).
-    pub(crate) fn foreign_refused(&self) -> bool {
-        self.foreign
-            .as_ref()
-            .is_some_and(|f| f.refused.load(Ordering::Acquire))
     }
 
     /// For the tests: every colour takes the pass from now on, with no table.
@@ -651,10 +582,12 @@ impl<P: ApiPlatform> ScanoutDraw<P> {
     }
 
     /// Lets go of the objects the draws made and keep (the converter, the colour's functions,
-    /// pipelines, buffers and table, and the ramps) where the device recovered since they were
-    /// made ([`GpuDevice::recoveries`], the module doc, "A recovered device"): the next draw
-    /// that needs one makes it again on the device's new GPU device. The scanout's import is a
-    /// no-copy buffer over the region's pages, which a recovery carries.
+    /// pipelines, buffers and table, the ramps, and the cursor's and the overlay's pipelines and
+    /// textures)
+    /// where the device recovered since they were made ([`GpuDevice::recoveries`], the module
+    /// doc, "A recovered device"): the next draw that needs one makes it again on the device's
+    /// new GPU device. The scanout's import is a no-copy buffer over the region's pages, which a
+    /// recovery carries.
     ///
     /// [`GpuDevice::recoveries`]: reims_vgpu_vulkan::core::platform::device::GpuDevice::recoveries
     fn forget_if_recovered(&self) {
@@ -664,8 +597,8 @@ impl<P: ApiPlatform> ScanoutDraw<P> {
         }
         log::info!(
             target: "reims_vgpu::graphics",
-            "the device recovered: the display's draws make their pipelines, buffers, tables and \
-             ramps again"
+            "the device recovered: the display's draws make their pipelines, buffers, tables, \
+             ramps, cursor and overlay again"
         );
         self.converter.forget();
         self.color_functions.forget();
@@ -674,6 +607,8 @@ impl<P: ApiPlatform> ScanoutDraw<P> {
         *self.color_table.lock() = None;
         self.ramps.lock().clear();
         self.scanout_ramp.forget();
+        *self.cursor.lock() = CursorPass::cursor();
+        *self.overlay.lock() = CursorPass::overlay();
     }
 
     /// Runs `draw`, a draw of the display, in a refusal scope (the module doc, "A refused draw"):
@@ -739,18 +674,22 @@ impl<P: ApiPlatform> ScanoutDraw<P> {
                 length,
             )
         };
-        let buffer = no_catch(self.device.new_buffer_over_host_memory(
-            OnFault::Die,
-            bytes,
-            0,
-            Some(Box::new(move || drop(keep))),
-        ));
-        if buffer.is_none() {
-            log::warn!(
+        let buffer = Kind::Scanout.making(|| {
+            no_catch(self.device.new_buffer_over_host_memory(
+                OnFault::Die,
+                bytes,
+                0,
+                Some(Box::new(move || drop(keep))),
+            ))
+        });
+        match &buffer {
+            // A lost device's lines name it so (`fault_walk::name_role`).
+            Some(buffer) => name_role::<P>(Role::ScanoutImport, HostObject::Buffer(buffer)),
+            None => log::warn!(
                 target: "reims_vgpu::graphics",
                 "the platform refused the scanout's pages (0x{length:x} bytes at 0x{start:x} in \
                  the region): the window shows nothing of this scanout"
-            );
+            ),
         }
         buffer
     }
@@ -773,30 +712,176 @@ impl<P: ApiPlatform> ScanoutDraw<P> {
     /// cannot draw, or nothing, they are answered at the next refresh, so the guest's compositor
     /// does not wait on a window that cannot show them.
     ///
+    /// Where the window draws the guest's cursor itself (`cursor`, the guest moving it on its
+    /// own), `cursor` is drawn over what the display shows, in a pass of its own after it
+    /// ([`Self::encode_cursor`]); never while the display's panel is off. Where the window shows
+    /// an overlay, `overlay` is drawn over all of it, the panel off too, and over black where the
+    /// display has nothing to draw ([`Self::encode_overlay`], the module doc).
+    ///
     /// It runs in the draw's refusal scope ([`Self::scoped`]): `None` too where a death in it
     /// refused it, nothing committed, and its presents are answered at the next refresh.
     pub(crate) fn encode(
         &self,
         texture: &P::Texture,
         region: PixelRect,
+        cursor: Option<&DrawnCursor>,
+        overlay: Option<&DrawnOverlay>,
     ) -> Option<(P::CommandBuffer, DrawnPresents<P>)> {
         self.scoped(|| {
             let mut presents = self.presented.drawn();
-            let (command_buffer, hold) = self.encode_shown(texture, region)?;
+            let shown = match self.encode_shown(texture, region) {
+                Some(shown) => shown,
+                None if overlay.is_some() => {
+                    // Nothing of the display's: the overlay over black (the module doc).
+                    let command_buffer = no_catch(self.queue.command_buffer(OnFault::Die))?;
+                    self.clear(&command_buffer, texture);
+                    (command_buffer, None)
+                }
+                None => return None,
+            };
+            let (command_buffer, hold) = shown;
             if let Some(hold) = hold {
                 // The surface's block stays until the draw has read it.
                 presents.reading(hold);
             }
+            if let Some(cursor) = cursor
+                && !self.shown.asleep()
+            {
+                self.encode_cursor(&command_buffer, texture, region, cursor);
+            }
+            if let Some(overlay) = overlay {
+                self.encode_overlay(&command_buffer, texture, overlay);
+            }
             Some((command_buffer, presents))
         })
+    }
+
+    /// The guest's `cursor` drawn into `texture` over the frame `command_buffer` drew there at
+    /// `region`, in a render pass of its own that loads it, with the converter's strip and the
+    /// cursor's pipeline and glyph texture (`cursor`'s module doc); nothing where the cursor would
+    /// not show, or where the platform refuses the converter, the pipeline or the texture.
+    fn encode_cursor(
+        &self,
+        command_buffer: &P::CommandBuffer,
+        texture: &P::Texture,
+        region: PixelRect,
+        cursor: &DrawnCursor,
+    ) {
+        let size = (texture.width(), texture.height());
+        let Some(placed) = cursor::placement(region, size, cursor) else {
+            return;
+        };
+        self.encode_glyph(command_buffer, texture, &self.cursor, placed, &cursor.glyph);
+    }
+
+    /// The window's `overlay` drawn into `texture` over what `command_buffer` drew there, a pixel
+    /// to a pixel at its place, in a render pass of its own as the cursor's
+    /// ([`Self::encode_cursor`]); nothing where it would not show, or where the platform refuses
+    /// the converter, the pipeline or the texture.
+    fn encode_overlay(
+        &self,
+        command_buffer: &P::CommandBuffer,
+        texture: &P::Texture,
+        overlay: &DrawnOverlay,
+    ) {
+        let size = (texture.width(), texture.height());
+        let Some(placed) = cursor::overlay_placement(size, overlay) else {
+            return;
+        };
+        self.encode_glyph(
+            command_buffer,
+            texture,
+            &self.overlay,
+            placed,
+            &overlay.image,
+        );
+    }
+
+    /// `glyph` drawn into `texture` at `placed` (its viewport and scissor) with what `kept` keeps
+    /// from frame to frame, in a render pass of its own that loads it, with the converter's strip
+    /// and the kept pipeline and glyph's texture (`cursor`'s module doc); nothing where the
+    /// platform refuses the converter, the pipeline or the texture.
+    fn encode_glyph(
+        &self,
+        command_buffer: &P::CommandBuffer,
+        texture: &P::Texture,
+        kept: &Mutex<CursorPass<P>>,
+        placed: (MtlViewport, MtlScissorRect),
+        glyph: &Arc<reims_vgpu_window::Glyph>,
+    ) {
+        let Some(converter) = self.converter() else {
+            return;
+        };
+        let prepared = kept.lock().prepare(
+            &self.platform,
+            &self.device,
+            &converter,
+            texture,
+            placed,
+            glyph,
+        );
+        let Some(prepared) = prepared else {
+            return;
+        };
+        let pass = self.platform.render_pass_descriptor();
+        no_catch(pass.set_color_attachment(
+            OnFault::Die,
+            0,
+            &ColorAttachmentSet {
+                texture: Some(Some(texture)),
+                load_action: Some(LOAD_ACTION_LOAD),
+                store_action: Some(STORE_ACTION_STORE),
+                ..ColorAttachmentSet::default()
+            },
+        ));
+        let Some(encoder) = no_catch(command_buffer.render_encoder(OnFault::Die, &pass)) else {
+            return;
+        };
+        let encoder = Open::new(encoder, end_render::<P>);
+        for cmd in [
+            RenderCmd::SetRenderPipelineState {
+                pipeline_state: Some(&prepared.pipeline),
+            },
+            RenderCmd::SetViewport {
+                viewport: prepared.viewport,
+            },
+            RenderCmd::SetScissorRect {
+                rect: prepared.scissor,
+            },
+            RenderCmd::SetVertexBuffer {
+                buffer: Some(&converter.positions),
+                offset: 0,
+                index: 0,
+            },
+            RenderCmd::SetVertexBuffer {
+                buffer: Some(&converter.coordinates),
+                offset: 0,
+                index: 1,
+            },
+            RenderCmd::SetFragmentTexture {
+                texture: Some(&prepared.texture),
+                index: 0,
+            },
+            RenderCmd::DrawPrimitives {
+                primitive_type: TRIANGLE_STRIP,
+                vertex_start: 0,
+                vertex_count: 4,
+            },
+        ] {
+            no_catch(encoder.get().encode(OnFault::Die, cmd));
+        }
+        encoder.end();
     }
 
     /// A command buffer of the sink's queue with what the display shows drawn into `texture` at
     /// `region`, as [`Self::encode`] draws it, not committed, and the hold of the block of the
     /// presented surface it reads, where it draws one: the caller keeps it until the buffer has
     /// finished; all of `texture` cleared to black while the display's panel is off (the module
-    /// doc, "The panel"). `None`, with nothing encoded, where the guest has no scanout or the queue
-    /// gives no command buffer. It answers no present, so the host's reads of the display
+    /// doc, "The panel"), and on a display after display 0 the guest shows nothing on ("A display
+    /// the guest does not drive"). `None`, with nothing encoded, where the guest has no scanout on
+    /// display 0 or the queue gives no command buffer, and where the platform refuses the
+    /// display's view of the presented surface a pass would sample (the module doc, "The
+    /// display's view"). It answers no present, so the host's reads of the display
     /// (`graphics::read`) draw with it.
     pub(crate) fn encode_shown(
         &self,
@@ -812,39 +897,42 @@ impl<P: ApiPlatform> ScanoutDraw<P> {
         }
         let (changes, color) = self.presented.color();
         let color = (!color.is_identity()).then_some((changes, color));
-        let shown = match &self.foreign {
-            None => self.presented.shown(),
-            Some(foreign) => match self.presented.shown() {
-                None => None,
-                Some((surface, hold)) => {
-                    let here = self.mirrored(foreign, &surface);
-                    let Some(here) = here else {
-                        // Nothing drawn: the window presents from the runtime's GPU from now.
-                        foreign.refuse(surface.pixel_format());
-                        return None;
-                    };
-                    Some((here, hold))
-                }
-            },
-        };
-        if let Some((surface, hold)) = shown {
+        if let Some((surface, view, hold)) = self.presented.shown() {
             let (from, to) = (surface.pixel_format(), texture.pixel_format());
             self.presented.seen_format(from, to);
-            let drawn = if let Some((changes, color)) = &color {
-                self.encode_colored(*changes, color, &surface, texture, region)
-            } else if BGRA8_FORMATS.contains(&from) && BGRA8_FORMATS.contains(&to) {
+            let copied = BGRA8_FORMATS.contains(&from) && BGRA8_FORMATS.contains(&to);
+            let drawn = if color.is_none() && copied {
                 self.encode_surface(&surface, texture, region)
             } else {
-                self.encode_converted(&surface, texture, region)
+                // A pass samples the surface through the display's view of it (the module doc,
+                // "The display's view").
+                let Some(read) = view.of(&surface) else {
+                    reims_vgpu_vulkan::answer::count_kind(VIEW_REFUSED_CODE);
+                    log::warn!(
+                        target: "reims_vgpu::graphics", kind:% = VIEW_REFUSED_CODE;
+                        "the platform refused the display's view of the presented IOSurface's \
+                         texture (pixel format {from}): the window keeps the frame it shows \
+                         ({VIEW_REFUSED_CODE})"
+                    );
+                    return None;
+                };
+                match &color {
+                    Some((changes, color)) => {
+                        self.encode_colored(*changes, color, read, texture, region)
+                    }
+                    None => self.encode_converted(read, texture, region),
+                }
             };
             if let Some(drawn) = drawn {
-                if let Some(mirror) = (self.foreign.as_ref()).and_then(|f| f.mirror.made()) {
-                    // The next sync writes the mirror once this draw has read it.
-                    mirror.read_by(&drawn);
-                }
                 return Some((drawn, Some(hold)));
             }
             self.presented.refuse_format(from, to);
+        }
+        if self.shown.black_undriven && self.shown.scanout.lock().is_none() {
+            // A display the guest does not drive: black (the module doc).
+            let command_buffer = no_catch(self.queue.command_buffer(OnFault::Die))?;
+            self.clear(&command_buffer, texture);
+            return Some((command_buffer, None));
         }
         let command_buffer = match &color {
             Some((changes, color)) => self.encode_scanout_colored(*changes, color, texture, region),
@@ -853,121 +941,9 @@ impl<P: ApiPlatform> ScanoutDraw<P> {
         Some((command_buffer, None))
     }
 
-    /// The presented surface `surface` (the runtime's texture) as a texture of this draw's
-    /// device, the compositor's GPU's: the window's mirror, brought up to it ([`Mirror::sync`]),
-    /// imported there as a no-copy buffer whose deallocator holds the runtime's buffer over the
-    /// mirror, so its pages stay mapped while the import lives, and a linear texture over the
-    /// import. The import is made again where the mirror is. `None` where the mirror cannot carry
-    /// the surface, or the runtime or the device refuses the mirror, its sync, the import or the
-    /// texture.
-    fn mirrored(&self, foreign: &Foreign<P>, surface: &P::Texture) -> Option<P::Texture> {
-        if foreign.mirror.made().is_some_and(|m| m.recovered()) {
-            // The runtime's device recovered: its objects carry nothing on (the module doc, "A
-            // recovered device").
-            foreign.mirror.forget();
-            *foreign.import.lock() = None;
-        }
-        let mirror = foreign
-            .mirror
-            .get_or_make(|| Mirror::new(self.platform.metal_device(None)?))?;
-        let align = self.device.caps().limits.linear_texture_alignment_bytes;
-        let mut synced = mirror.sync(surface, align, &|| self.platform.clock().now_mono())?;
-        let completion = synced.completion.take();
-        let texture = self.foreign_texture(foreign, surface.pixel_format(), &synced)?;
-        // The draw of the texture waits for the sync ([`Self::surface_command_buffer`]).
-        *foreign.waiting.lock() = completion;
-        Some(texture)
-    }
-
-    /// A command buffer of the sink's queue for a draw of a presented surface. On the
-    /// compositor's GPU it waits first, on that GPU, for the window's mirror's sync the draw
-    /// reads, where the sync's completion came as a sync file ([`Mirror::sync`]); where this
-    /// device cannot wait for the file, the window's thread waits for the sync here, logged once.
-    #[cfg_attr(
-        windows,
-        expect(
-            unreachable_code,
-            reason = "a Windows sync file has no values (`SyncFile`): no code past one runs"
-        )
-    )]
+    /// A command buffer of the sink's queue for a draw of a presented surface.
     fn surface_command_buffer(&self) -> Option<P::CommandBuffer> {
-        let command_buffer = no_catch(self.queue.command_buffer(OnFault::Die))?;
-        let waiting = (self.foreign.as_ref()).and_then(|f| f.waiting.lock().take());
-        if let Some(Completion { file, sync }) = waiting
-            && !command_buffer.encode_wait_for_sync_file(file)
-        {
-            if let Some(foreign) = &self.foreign
-                && !foreign.waits_on_host.swap(true, Ordering::AcqRel)
-            {
-                log::info!(
-                    target: "reims_vgpu::graphics",
-                    "the compositor's GPU cannot wait for the runtime's sync file of the window's \
-                     mirror: the window's thread waits for each sync"
-                );
-            }
-            no_catch(sync.wait_until_completed(OnFault::Die));
-        }
-        Some(command_buffer)
-    }
-
-    /// The mirror `synced` as a texture of `format` on this draw's device ([`Self::mirrored`]).
-    fn foreign_texture(
-        &self,
-        foreign: &Foreign<P>,
-        format: u64,
-        synced: &Synced<P>,
-    ) -> Option<P::Texture> {
-        let base = synced.buffer.contents();
-        let length = synced.buffer.length();
-        let key = TextureKey {
-            bytes_per_row: synced.bytes_per_row,
-            width: synced.width,
-            height: synced.height,
-            pixel_format: format,
-        };
-        let mut import = foreign.import.lock();
-        if !import
-            .as_ref()
-            .is_some_and(|i| (i.base, i.length) == (base.addr(), length))
-        {
-            *import = None;
-            let keep = synced.buffer.clone_ref();
-            // SAFETY: the runtime's buffer over the mirror holds the mirror's pages while it
-            // lives (`mirror`), a whole number of pages from a page, and the deallocator holds
-            // that buffer until the platform runs it, once the import has gone.
-            let bytes = unsafe { HostRange::new(base, length) };
-            let buffer = no_catch(self.device.new_buffer_over_host_memory(
-                OnFault::Die,
-                bytes,
-                0,
-                Some(Box::new(move || drop(keep))),
-            ))?;
-            *import = Some(ForeignImport {
-                base: base.addr(),
-                length,
-                buffer,
-                textures: Vec::new(),
-            });
-        }
-        let import = import.as_mut()?;
-        if let Some((_, texture)) = import.textures.iter().find(|(k, _)| *k == key) {
-            return Some(texture.clone_ref());
-        }
-        let descriptor = self.platform.texture_descriptor(&TextureDesc {
-            pixel_format: key.pixel_format,
-            width: key.width,
-            height: key.height,
-            usage: TEXTURE_USAGE_SHADER_READ,
-            ..TextureDesc::default()
-        });
-        let texture = no_catch(import.buffer.new_linear_texture(
-            &descriptor,
-            0,
-            key.bytes_per_row,
-            0,
-        ))?;
-        import.textures.push((key, texture.clone_ref()));
-        Some(texture)
+        no_catch(self.queue.command_buffer(OnFault::Die))
     }
 
     /// A command buffer of the sink's queue with the scanout drawn into `texture` at `region`
@@ -1223,6 +1199,7 @@ impl<P: ApiPlatform> ScanoutDraw<P> {
             }
             _ => {
                 let texture = self.new_texture(format, values, TABLE_USAGE, Some(PRIVATE))?;
+                name_role::<P>(Role::ColorTable, HostObject::Texture(&texture));
                 let drawn = Arc::new(AtomicBool::new(false));
                 *kept = Some(ColorTable {
                     made_for,
@@ -1306,6 +1283,7 @@ impl<P: ApiPlatform> ScanoutDraw<P> {
         }
         let (values, pixel) = table_values(format)?;
         let ramp = self.new_texture(format, values, RAMP_USAGE, None)?;
+        name_role::<P>(Role::ColorRamp, HostObject::Texture(&ramp));
         let bytes: Vec<u8> = (0..u32::try_from(values).ok()?).flat_map(pixel).collect();
         let length = u64::try_from(bytes.len()).ok()?;
         // SAFETY: the bytes live across the call, which copies them out and keeps no pointer.
@@ -1332,8 +1310,10 @@ impl<P: ApiPlatform> ScanoutDraw<P> {
     fn scanout_ramp(&self) -> Option<Arc<ScanoutRead<P>>> {
         self.scanout_ramp.get_or_make(|| {
             let bytes: Vec<u8> = (0..=u8::MAX).flat_map(|k| [k; 4]).collect();
+            let buffer = self.buffer_of(&bytes)?;
+            name_role::<P>(Role::ColorRamp, HostObject::Buffer(&buffer));
             Some(ScanoutRead {
-                buffer: self.buffer_of(&bytes)?,
+                buffer,
                 origin: (0, 0),
                 stride_words: u32::try_from(SCANOUT_VALUES).ok()?,
                 first_word: 0,
@@ -1714,7 +1694,7 @@ mod tests {
     use reims_vgpu_vulkan::core::testkit::{Arg, FakePlatform};
 
     use super::super::color::Table;
-    use super::super::{DisplayHold, ShownTexture};
+    use super::super::{DisplayHold, ShownTexture, ShownView};
     use super::*;
 
     const FRAGMENT_BUFFER: &str = "setFragmentBuffer:offset:atIndex:";
@@ -1724,6 +1704,7 @@ mod tests {
                            destinationOrigin:";
     const NEW_BUFFER: &str = "newBufferWithLength:options:";
     const NEW_TEXTURE: &str = "newTextureWithDescriptor:";
+    const NEW_VIEW: &str = "newTextureViewWithPixelFormat:";
     const NEW_PIPELINE: &str = "newRenderPipelineStateWithDescriptor:error:";
     const NAMED: &str = "newFunctionWithName:";
     const FRAGMENT_TEXTURE: &str = "setFragmentTexture:atIndex:";
@@ -1755,40 +1736,6 @@ mod tests {
         (platform, draw, presented, drawable)
     }
 
-    /// A draw as `rig`'s on a device of the window's own on the compositor's GPU (the fake
-    /// platform's one device stands for it and for the runtime's), presenting a 64 × 32 surface
-    /// of `format`.
-    fn rig_on_compositor(
-        format: u64,
-    ) -> (
-        Arc<FakePlatform>,
-        ScanoutDraw<FakePlatform>,
-        <FakePlatform as Platform>::Texture,
-        <FakePlatform as Platform>::Texture,
-    ) {
-        let platform = Arc::new(FakePlatform::new());
-        // The mirror's syncs wait for their command buffers, which complete as they commit.
-        platform.world().set_auto_complete(Some(CompleteOn::Thread));
-        let region = Arc::new(Region::new(reims_vgpu_graphics::REGION_SIZE as usize).unwrap());
-        let shown = Arc::new(Shown::default());
-        *shown.scanout.lock() = Some(SCANOUT);
-        let presented = Arc::new(Presented::<FakePlatform>::default());
-        let device = platform.metal_device(None).unwrap();
-        let draw =
-            ScanoutDraw::on_compositor(Arc::clone(&platform), device, &region, &shown, &presented)
-                .unwrap();
-        let drawable = texture(&draw, 80);
-        let surface = texture(&draw, format);
-        *presented.texture.lock() = Some(ShownTexture {
-            texture: surface.clone_ref(),
-            hold: Arc::new(DisplayHold {
-                span: None,
-                answers: Mutex::default(),
-            }),
-        });
-        (platform, draw, drawable, surface)
-    }
-
     /// The whole 64 × 32 drawable.
     const WHOLE: PixelRect = PixelRect {
         x: 0,
@@ -1797,98 +1744,138 @@ mod tests {
         height: 32,
     };
 
-    /// On the compositor's GPU a presented surface is drawn from the window's mirror: the
-    /// runtime's GPU copies the surface's texture into a buffer of its own and runs the tile
-    /// kernel over the frame's one tile, which writes the mirror in host memory; the mirror is
-    /// imported on the draw's device and a linear texture over the import, at the mirror's
-    /// pitch, is copied into the drawable, never the runtime's texture. The next draw syncs the
-    /// mirror again, and takes the same import and texture
-    #[test]
-    fn on_the_compositors_gpu_a_surface_is_drawn_from_the_windows_mirror() {
-        let (platform, draw, drawable, surface) = rig_on_compositor(80);
-        let log = platform.call_log();
-        let mark = log.mark();
-        let _ = draw.encode(&drawable, WHOLE).unwrap();
-        let calls = log.since(mark);
-        let count =
-            |calls: &[Call], sel: &str| calls.iter().filter(|c| c.sel.starts_with(sel)).count();
-        // The sync: the surface copied into the runtime's buffer, the kernel over one tile.
-        let to_buffer: Vec<_> = (calls.iter())
-            .filter(|c| c.sel.starts_with("copyFromTexture") && c.sel.contains("toBuffer"))
-            .collect();
-        assert_eq!(to_buffer.len(), 1);
-        assert_eq!(to_buffer[0].args[0].as_obj(), Some(surface.id()));
-        assert_eq!(
-            count(&calls, "dispatchThreadgroups:threadsPerThreadgroup:"),
-            1
-        );
-        // The mirror over host pages, and its import: two no-copy buffers.
-        assert_eq!(count(&calls, "newBufferWithBytesNoCopy"), 2);
-        let linear: Vec<_> = (calls.iter())
-            .filter(|c| c.sel == "newLinearTextureWithDescriptor:offset:bytesPerRow:bytesPerImage:")
-            .collect();
-        assert_eq!(linear.len(), 1);
-        assert_eq!(linear[0].args[1], Arg::U64(0));
-        assert_eq!(linear[0].args[2], Arg::U64(256));
-        let drawn: Vec<_> = (calls.iter())
-            .filter(|c| c.sel.starts_with("copyFromTexture") && c.sel.contains("toTexture"))
-            .map(|c| c.args[0].as_obj())
-            .collect();
-        assert_eq!(drawn.len(), 1);
-        assert_ne!(drawn[0], Some(surface.id()));
-        assert!(!draw.foreign_refused());
-        let mark = log.mark();
-        let _ = draw.encode(&drawable, WHOLE).unwrap();
-        let again = log.since(mark);
-        assert_eq!(
-            count(&again, "dispatchThreadgroups:threadsPerThreadgroup:"),
-            1
-        );
-        assert_eq!(count(&again, "newBufferWithBytesNoCopy"), 0);
-        assert_eq!(count(&again, "newLinearTexture"), 0);
-        assert_eq!(
-            (again.iter())
-                .filter(|c| c.sel.starts_with("copyFromTexture") && c.sel.contains("toTexture"))
-                .map(|c| c.args[0].as_obj())
-                .collect::<Vec<_>>(),
-            drawn
-        );
+    /// `presented` shows `surface`, under a hold of its own, whose writes are all the platform's
+    /// work where `queued` ([`DisplayHold`]): the hold, weakly, whose strong count is 1 while the
+    /// display alone holds it.
+    fn show_held(
+        presented: &Presented<FakePlatform>,
+        surface: &<FakePlatform as Platform>::Texture,
+        queued: bool,
+    ) -> std::sync::Weak<DisplayHold> {
+        let hold = Arc::new(DisplayHold {
+            span: None,
+            answers: Mutex::default(),
+            queued,
+        });
+        let weak = Arc::downgrade(&hold);
+        *presented.texture.lock() = Some(ShownTexture {
+            texture: surface.clone_ref(),
+            view: Arc::default(),
+            hold,
+        });
+        weak
     }
 
-    /// On the compositor's GPU a presented surface of a pixel format the window's mirror does not
-    /// carry draws nothing, and the draw says so, so the window presents from the runtime's GPU
-    /// (`graphics::vulkan`)
+    /// The committed command buffers not yet completed, once there are `count` of them.
+    #[allow(clippy::disallowed_methods)] // test scaffolding: real time bounds the wait for the thread
+    fn committed(platform: &FakePlatform, count: usize) -> Vec<ObjId> {
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+        loop {
+            let committed = platform.world().committed();
+            if committed.len() >= count {
+                assert_eq!(committed.len(), count, "more command buffers than expected");
+                return committed;
+            }
+            assert!(
+                std::time::Instant::now() < deadline,
+                "{committed:?} of {count}"
+            );
+            std::thread::sleep(std::time::Duration::from_millis(1));
+        }
+    }
+
+    /// On the runtime's own device the draw reads the presented surface itself: the surface's
+    /// block goes once the draw has finished, not before, past its scheduling (the testkit's
+    /// commit), whether every write of the surface is the platform's work, where the answers the
+    /// draw holds go at its scheduling, or not (`DrawnPresents::after`)
     #[test]
-    fn on_the_compositors_gpu_a_surface_the_mirror_cannot_carry_ends_its_draws() {
-        // A8Unorm: one byte a pixel.
-        let (platform, draw, drawable, _) = rig_on_compositor(1);
+    fn on_the_runtimes_device_the_surface_s_block_goes_with_the_draw() {
+        for queued in [true, false] {
+            let (platform, draw, presented, drawable) = rig();
+            let surface = texture(&draw, 80);
+            let hold = show_held(&presented, &surface, queued);
+            let (command_buffer, presents) = draw.encode(&drawable, WHOLE, None, None).unwrap();
+            assert_eq!(hold.strong_count(), 2, "the draw holds the surface");
+            presents.after(&command_buffer);
+            no_catch(command_buffer.commit(OnFault::Die));
+            assert_eq!(committed(&platform, 1), [command_buffer.id()]);
+            assert_eq!(
+                hold.strong_count(),
+                2,
+                "queued {queued}: while the draw runs"
+            );
+            assert!(platform.world().complete(
+                command_buffer.id(),
+                CommandBufferStatus::COMPLETED,
+                None,
+                CompleteOn::Thread
+            ));
+            assert_eq!(
+                hold.strong_count(),
+                1,
+                "queued {queued}: until it has finished"
+            );
+        }
+    }
+
+    /// With no scanout and no presented surface, display 0's window draws nothing, and the window
+    /// of a display after it clears its drawable to black: one render pass, which copies and
+    /// draws nothing of the guest's; once the guest sets a scanout there, it blits the scanout
+    #[test]
+    fn a_display_after_display_0_draws_black_while_the_guest_shows_nothing_there() {
+        let platform = Arc::new(FakePlatform::new());
+        let region = Arc::new(Region::new(reims_vgpu_graphics::REGION_SIZE as usize).unwrap());
+        let presented = Arc::new(Presented::<FakePlatform>::default());
+        let count =
+            |calls: &[Call], sel: &str| calls.iter().filter(|c| c.sel.starts_with(sel)).count();
+        let display_0 = Arc::new(Shown::default());
+        let draw =
+            ScanoutDraw::new(Arc::clone(&platform), &region, &display_0, &presented).unwrap();
+        let drawable = texture(&draw, 80);
+        assert!(draw.encode_shown(&drawable, WHOLE).is_none());
+
+        let display_1 = Arc::new(Shown {
+            black_undriven: true,
+            ..Shown::default()
+        });
+        let draw =
+            ScanoutDraw::new(Arc::clone(&platform), &region, &display_1, &presented).unwrap();
         let log = platform.call_log();
         let mark = log.mark();
-        assert!(draw.encode(&drawable, WHOLE).is_none());
-        assert!(draw.foreign_refused());
-        assert!(
-            !log.since(mark)
-                .iter()
-                .any(|c| c.sel.starts_with("copyFrom"))
-        );
+        let (_black, hold) = draw.encode_shown(&drawable, WHOLE).expect("a black draw");
+        assert!(hold.is_none());
+        let calls = log.since(mark);
+        assert_eq!(count(&calls, "renderCommandEncoderWithDescriptor:"), 1);
+        assert_eq!(count(&calls, "copyFrom"), 0);
+        assert_eq!(count(&calls, "drawPrimitives"), 0);
+
+        *display_1.scanout.lock() = Some(SCANOUT);
+        let mark = log.mark();
+        let _scanout = draw
+            .encode_shown(&drawable, WHOLE)
+            .expect("the scanout's draw");
+        let calls = log.since(mark);
+        assert_eq!(count(&calls, "copyFrom"), 1, "{calls:?}");
     }
 
     /// On the runtime's own device a presented surface is drawn from the runtime's texture, with
-    /// no mirror, and the draw never says it cannot draw it
+    /// no import of its pages and no compare kernel
     #[test]
     fn on_the_runtimes_device_a_surface_is_drawn_from_its_texture() {
         let (platform, draw, presented, drawable) = rig();
         let surface = texture(&draw, 80);
         *presented.texture.lock() = Some(ShownTexture {
             texture: surface.clone_ref(),
+            view: Arc::default(),
             hold: Arc::new(DisplayHold {
                 span: None,
                 answers: Mutex::default(),
+                queued: false,
             }),
         });
         let log = platform.call_log();
         let mark = log.mark();
-        let _ = draw.encode(&drawable, WHOLE).unwrap();
+        let _ = draw.encode(&drawable, WHOLE, None, None).unwrap();
         let calls = log.since(mark);
         assert!(
             !calls
@@ -1901,7 +1888,380 @@ mod tests {
             .map(|c| c.args[0].as_obj())
             .collect();
         assert_eq!(copies, [Some(surface.id())]);
-        assert!(!draw.foreign_refused());
+    }
+
+    /// A cursor of a 4 × 4 glyph, its hot spot at (1, 1), at (10, 20) in a 64 × 32 mode.
+    fn drawn_cursor() -> DrawnCursor {
+        DrawnCursor {
+            glyph: Arc::new(reims_vgpu_window::Glyph {
+                width: 4,
+                height: 4,
+                hot_spot: (1, 1),
+                rgba: vec![0x80; 64],
+            }),
+            mode: (64, 32),
+            at: (10, 20),
+        }
+    }
+
+    /// Where the window draws the guest's cursor, the draw puts its glyph over the frame, after
+    /// the frame's blit, in a render pass of its own: a pipeline of the present shaders that
+    /// blends, made once for the drawable's format; the glyph's texture, made and filled once
+    /// for each glyph; the glyph's rectangle as the viewport, its hot spot at the cursor, and the
+    /// scissor; and one draw of the strip. The next frame with the same glyph makes nothing; a
+    /// new glyph makes its texture alone. With no cursor, and while the display's panel is off,
+    /// the draw has no pass of the cursor's
+    #[test]
+    fn the_guest_s_cursor_is_drawn_over_the_frame_in_a_pass_of_its_own() {
+        const BEGIN: &str = "renderCommandEncoderWithDescriptor:";
+        let (platform, draw, _, drawable) = rig();
+        let log = platform.call_log();
+        let cursor = drawn_cursor();
+
+        let mark = log.mark();
+        let _ = draw.encode(&drawable, WHOLE, Some(&cursor), None).unwrap();
+        let calls = log.since(mark);
+        let sels: Vec<_> = calls.iter().map(|c| c.sel).collect();
+        let blit = sels.iter().position(|s| *s == COPY_IN).expect("the blit");
+        let begin = sels.iter().position(|s| *s == BEGIN).expect("the pass");
+        assert!(blit < begin, "{sels:?}");
+        assert_eq!(sels.iter().filter(|s| **s == BEGIN).count(), 1);
+        let pipelines: Vec<_> = (calls.iter())
+            .filter(|c| c.sel == NEW_PIPELINE)
+            .map(|c| format!("{:?}", c.args[0]))
+            .collect();
+        assert_eq!(pipelines.len(), 1, "{pipelines:?}");
+        assert!(pipelines[0].contains("reims-vgpu.display-cursor"));
+        assert!(pipelines[0].contains("blending_enabled: true"));
+        let filled: Vec<_> = (calls.iter())
+            .filter(|c| c.sel == REPLACE)
+            .map(|c| c.obj)
+            .collect();
+        assert_eq!(filled.len(), 1);
+        assert_eq!(count_since(&platform, mark, NEW_TEXTURE), 1);
+        assert_eq!(fragment_textures(&platform, mark), [(filled[0], 0)]);
+        let arg = |sel: &str| {
+            (calls.iter())
+                .filter(|c| c.sel == sel)
+                .map(|c| c.args[0].clone())
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(
+            arg("setViewport:"),
+            [Arg::val(&MtlViewport {
+                origin_x: 9.0,
+                origin_y: 19.0,
+                width: 4.0,
+                height: 4.0,
+                znear: 0.0,
+                zfar: 1.0,
+            })]
+        );
+        assert_eq!(
+            arg("setScissorRect:"),
+            [Arg::val(&MtlScissorRect {
+                x: 9,
+                y: 19,
+                width: 4,
+                height: 4,
+            })]
+        );
+        let draws: Vec<_> = (calls.iter()).filter(|c| c.sel == DRAW).collect();
+        assert_eq!(draws.len(), 1);
+        assert_eq!(
+            draws[0].args,
+            [Arg::U64(TRIANGLE_STRIP), Arg::U64(0), Arg::U64(4)]
+        );
+
+        // The same glyph again: nothing made.
+        let mark = log.mark();
+        let _ = draw.encode(&drawable, WHOLE, Some(&cursor), None).unwrap();
+        for made in [NEW_PIPELINE, NEW_TEXTURE, REPLACE] {
+            assert_eq!(count_since(&platform, mark, made), 0, "{made}");
+        }
+        assert_eq!(fragment_textures(&platform, mark), [(filled[0], 0)]);
+        assert_eq!(count_since(&platform, mark, DRAW), 1);
+
+        // A new glyph: its texture alone.
+        let moved = DrawnCursor {
+            at: (11, 20),
+            ..drawn_cursor()
+        };
+        let mark = log.mark();
+        let _ = draw.encode(&drawable, WHOLE, Some(&moved), None).unwrap();
+        assert_eq!(count_since(&platform, mark, NEW_PIPELINE), 0);
+        assert_eq!(count_since(&platform, mark, NEW_TEXTURE), 1);
+        assert_eq!(count_since(&platform, mark, REPLACE), 1);
+        assert_ne!(fragment_textures(&platform, mark), [(filled[0], 0)]);
+
+        // No cursor, and the panel off.
+        let mark = log.mark();
+        let _ = draw.encode(&drawable, WHOLE, None, None).unwrap();
+        assert_eq!(count_since(&platform, mark, BEGIN), 0);
+        draw.shown
+            .asleep
+            .store(true, std::sync::atomic::Ordering::Release);
+        let mark = log.mark();
+        let _ = draw.encode(&drawable, WHOLE, Some(&moved), None).unwrap();
+        assert_eq!(count_since(&platform, mark, DRAW), 0);
+    }
+
+    /// The window's overlay is drawn over the frame and the cursor, in a pass of its own after
+    /// both: a blending pipeline of its own, made once; its image's texture, made and filled once
+    /// for each image; its rectangle at its place, a pixel to a pixel, as the viewport, and the
+    /// scissor. It is drawn while the panel is off too, where the cursor is not, and where the
+    /// display has nothing to draw, over a clear of the drawable
+    #[test]
+    fn the_window_s_overlay_is_drawn_over_everything_in_a_pass_of_its_own() {
+        const BEGIN: &str = "renderCommandEncoderWithDescriptor:";
+        let (platform, draw, _, drawable) = rig();
+        let log = platform.call_log();
+        let cursor = drawn_cursor();
+        let overlay = DrawnOverlay {
+            image: Arc::new(reims_vgpu_window::Glyph {
+                width: 8,
+                height: 4,
+                hot_spot: (0, 0),
+                rgba: vec![0xff; 128],
+            }),
+            at: (2, 3),
+        };
+
+        let mark = log.mark();
+        let _ = draw
+            .encode(&drawable, WHOLE, Some(&cursor), Some(&overlay))
+            .unwrap();
+        let calls = log.since(mark);
+        let sels: Vec<_> = calls.iter().map(|c| c.sel).collect();
+        let passes: Vec<_> = (sels.iter().enumerate())
+            .filter(|(_, s)| **s == BEGIN)
+            .map(|(at, _)| at)
+            .collect();
+        let blit = sels.iter().position(|s| *s == COPY_IN).expect("the blit");
+        assert_eq!(
+            passes.len(),
+            2,
+            "the cursor's, then the overlay's: {sels:?}"
+        );
+        assert!(blit < passes[0]);
+        let pipelines: Vec<_> = (calls.iter())
+            .filter(|c| c.sel == NEW_PIPELINE)
+            .map(|c| format!("{:?}", c.args[0]))
+            .collect();
+        assert_eq!(pipelines.len(), 2, "{pipelines:?}");
+        assert!(pipelines[0].contains("reims-vgpu.display-cursor"));
+        assert!(pipelines[1].contains("reims-vgpu.display-overlay"));
+        assert!(pipelines[1].contains("blending_enabled: true"));
+        assert_eq!(count_since(&platform, mark, NEW_TEXTURE), 2);
+        assert_eq!(count_since(&platform, mark, REPLACE), 2);
+        let arg = |sel: &str| {
+            (calls.iter())
+                .filter(|c| c.sel == sel)
+                .map(|c| c.args[0].clone())
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(
+            arg("setViewport:")[1],
+            Arg::val(&MtlViewport {
+                origin_x: 2.0,
+                origin_y: 3.0,
+                width: 8.0,
+                height: 4.0,
+                znear: 0.0,
+                zfar: 1.0,
+            })
+        );
+        assert_eq!(
+            arg("setScissorRect:")[1],
+            Arg::val(&MtlScissorRect {
+                x: 2,
+                y: 3,
+                width: 8,
+                height: 4,
+            })
+        );
+        assert_eq!(count_since(&platform, mark, DRAW), 2);
+
+        // The same image again: nothing made.
+        let mark = log.mark();
+        let _ = draw.encode(&drawable, WHOLE, None, Some(&overlay)).unwrap();
+        for made in [NEW_PIPELINE, NEW_TEXTURE, REPLACE] {
+            assert_eq!(count_since(&platform, mark, made), 0, "{made}");
+        }
+        assert_eq!(count_since(&platform, mark, DRAW), 1);
+
+        // The panel off: the overlay over black, with no cursor.
+        draw.shown
+            .asleep
+            .store(true, std::sync::atomic::Ordering::Release);
+        let mark = log.mark();
+        let _ = draw
+            .encode(&drawable, WHOLE, Some(&cursor), Some(&overlay))
+            .unwrap();
+        assert_eq!(count_since(&platform, mark, DRAW), 1);
+
+        // Nothing of the display's to draw: a clear, then the overlay; with no overlay, nothing.
+        let region = Arc::new(Region::new(reims_vgpu_graphics::REGION_SIZE as usize).unwrap());
+        let presented = Arc::new(Presented::<FakePlatform>::default());
+        let empty = Arc::new(Shown::default());
+        let draw = ScanoutDraw::new(Arc::clone(&platform), &region, &empty, &presented).unwrap();
+        assert!(draw.encode(&drawable, WHOLE, None, None).is_none());
+        let mark = log.mark();
+        let _ = draw
+            .encode(&drawable, WHOLE, None, Some(&overlay))
+            .expect("a draw");
+        let sels = log.sels_since(mark);
+        assert_eq!(sels.iter().filter(|s| **s == BEGIN).count(), 2, "{sels:?}");
+        assert_eq!(count_since(&platform, mark, DRAW), 1);
+    }
+
+    /// A death in the cursor's pass refuses that draw alone: the pass's encoder is ended after
+    /// it, nothing is committed, and the next draw draws the frame and the cursor and commits
+    #[test]
+    fn a_death_in_the_cursor_s_pass_refuses_that_draw_alone() {
+        use reims_vgpu_vulkan::core::testkit::Step;
+        let (platform, draw, _, drawable) = rig();
+        let log = platform.call_log();
+        let cursor = drawn_cursor();
+        platform.script().push(DRAW, Step::crash());
+        let mark = log.mark();
+        assert!(draw.encode(&drawable, WHOLE, Some(&cursor), None).is_none());
+        let sels = log.sels_since(mark);
+        let died = sels.iter().position(|s| *s == DRAW).expect("the draw");
+        assert_eq!(&sels[died + 1..], ["endEncoding"], "{sels:?}");
+        assert!(!sels.contains(&"commit"));
+
+        let mark = log.mark();
+        let (command_buffer, presents) =
+            (draw.encode(&drawable, WHOLE, Some(&cursor), None)).expect("a draw");
+        presents.after(&command_buffer);
+        command_buffer.commit(OnFault::Die).unwrap();
+        let sels = log.sels_since(mark);
+        assert_eq!(
+            sels.iter().filter(|s| **s == COPY_IN).count(),
+            1,
+            "{sels:?}"
+        );
+        assert_eq!(sels.iter().filter(|s| **s == DRAW).count(), 1, "{sels:?}");
+        assert!(sels.contains(&"commit"));
+    }
+
+    /// On the host's GPU, the cursor's pass puts the guest's glyph over the frame by its alpha where the
+    /// guest put its hot spot, at a pixel of the drawable to a pixel of the glyph, and keeps
+    /// every other pixel of the frame: an opaque pixel of the glyph replaces the frame's, a half
+    /// transparent one is blended over it, a transparent one leaves it
+    #[test]
+    fn on_vulkan_the_cursor_s_pass_blends_the_glyph_over_the_frame() {
+        let platform = crate::rt_test_end::platform();
+        crate::entry::run(|_| cursor_blends_over_the_frame(&platform));
+    }
+
+    /// [`on_vulkan_the_cursor_s_pass_blends_the_glyph_over_the_frame`]'s body, inside the
+    /// library's entry.
+    fn cursor_blends_over_the_frame<P: ApiPlatform>(platform: &Arc<P>) {
+        use reims_vgpu_graphics::wire::RGFX_ALLOCATIONS_OFFSET;
+
+        let (width, height) = (64_u32, 32_u32);
+        let region = Arc::new(crate::platform::test_region(
+            &**platform,
+            reims_vgpu_graphics::REGION_SIZE as usize,
+        ));
+        // The scanout, BGRA: each pixel its own blue and green, red 0x40.
+        let frame = |x: u32, y: u32| [(x * 4) as u8, (y * 8) as u8, 0x40, 0xff];
+        let scanout: Vec<u8> = (0..height)
+            .flat_map(|y| (0..width).flat_map(move |x| frame(x, y)))
+            .collect();
+        // SAFETY: the scanout lies inside the region, mapped while it lives.
+        unsafe {
+            let base = region.base().add(RGFX_ALLOCATIONS_OFFSET as usize);
+            std::ptr::copy_nonoverlapping(scanout.as_ptr(), base, scanout.len());
+        }
+        let shown = Arc::new(Shown::default());
+        *shown.scanout.lock() = Some(Scanout {
+            width,
+            height,
+            stride: width * 4,
+            offset: RGFX_ALLOCATIONS_OFFSET,
+        });
+        let presented = Arc::new(Presented::<P>::default());
+        let draw = ScanoutDraw::new(Arc::clone(platform), &region, &shown, &presented).unwrap();
+        // A 4 × 2 glyph, RGBA: opaque white, opaque red, half transparent white, transparent;
+        // then opaque blue, half transparent black, transparent, opaque green.
+        let glyph: Vec<u8> = [
+            [0xff, 0xff, 0xff, 0xff],
+            [0xff, 0x00, 0x00, 0xff],
+            [0xff, 0xff, 0xff, 0x80],
+            [0x12, 0x34, 0x56, 0x00],
+            [0x00, 0x00, 0xff, 0xff],
+            [0x00, 0x00, 0x00, 0x80],
+            [0xff, 0xff, 0xff, 0x00],
+            [0x00, 0xff, 0x00, 0xff],
+        ]
+        .concat();
+        let cursor = DrawnCursor {
+            glyph: Arc::new(reims_vgpu_window::Glyph {
+                width: 4,
+                height: 2,
+                hot_spot: (1, 1),
+                rgba: glyph.clone(),
+            }),
+            mode: (64, 32),
+            at: (21, 11),
+        };
+        let descriptor = platform.texture_descriptor(&TextureDesc {
+            pixel_format: 80,
+            width: u64::from(width),
+            height: u64::from(height),
+            usage: 0x1 | 0x4,
+            resource_options: Some(0),
+            ..TextureDesc::default()
+        });
+        let target = (platform.metal_device(None).unwrap())
+            .new_texture(OnFault::Die, &descriptor)
+            .unwrap()
+            .unwrap();
+        let image = PixelRect {
+            x: 0,
+            y: 0,
+            width: u64::from(width),
+            height: u64::from(height),
+        };
+        let (command_buffer, presents) = draw.encode(&target, image, Some(&cursor), None).unwrap();
+        command_buffer.commit(OnFault::Die).unwrap();
+        command_buffer.wait_until_completed(OnFault::Die).unwrap();
+        drop(presents);
+        let mut bytes = vec![0; (width * height * 4) as usize];
+        platform.read_pixels(&target, &mut bytes, (width * 4) as usize);
+        // The glyph's top left is at (20, 10).
+        for y in 0..height {
+            for x in 0..width {
+                let at = ((y * width + x) * 4) as usize;
+                let got = &bytes[at..at + 4];
+                let under = frame(x, y);
+                let expected = if (20..24).contains(&x) && (10..12).contains(&y) {
+                    let g = (((y - 10) * 4 + (x - 20)) * 4) as usize;
+                    let [r, gr, b, a] = [glyph[g], glyph[g + 1], glyph[g + 2], glyph[g + 3]];
+                    let a = f32::from(a) / 255.0;
+                    let over = |c: u8, d: u8| f32::from(c) * a + f32::from(d) * (1.0 - a);
+                    // The drawable is BGRA.
+                    [
+                        over(b, under[0]),
+                        over(gr, under[1]),
+                        over(r, under[2]),
+                        255.0,
+                    ]
+                } else {
+                    under.map(f32::from)
+                };
+                let off = (got.iter().zip(expected))
+                    .map(|(g, e)| (f32::from(*g) - e).abs())
+                    .fold(0.0, f32::max);
+                assert!(
+                    off <= 2.0,
+                    "pixel ({x}, {y}): {got:?}, expected {expected:?}"
+                );
+            }
+        }
     }
 
     /// A 64 × 32 texture of `format` on the sink's device.
@@ -2004,7 +2364,7 @@ mod tests {
             }
             platform.script().push(at, Step::crash());
             let mark = log.mark();
-            assert!(draw.encode(&drawable, region).is_none());
+            assert!(draw.encode(&drawable, region, None, None).is_none());
             let sels = log.sels_since(mark);
             let died = sels
                 .iter()
@@ -2014,7 +2374,8 @@ mod tests {
             assert!(!sels.contains(&"commit"));
 
             let mark = log.mark();
-            let (command_buffer, presents) = draw.encode(&drawable, region).expect("a draw");
+            let (command_buffer, presents) =
+                draw.encode(&drawable, region, None, None).expect("a draw");
             presents.after(&command_buffer);
             command_buffer.commit(OnFault::Die).unwrap();
             let sels = log.sels_since(mark);
@@ -2043,9 +2404,11 @@ mod tests {
         let surface = texture(&draw, 94);
         *presented.texture.lock() = Some(ShownTexture {
             texture: surface.clone_ref(),
+            view: Arc::default(),
             hold: Arc::new(DisplayHold {
                 span: None,
                 answers: Mutex::default(),
+                queued: false,
             }),
         });
         let post: Table = Arc::from(vec![[0.0, 0.0, 0.0, 0.0], [0.5, 0.25, 1.0, 0.0]]);
@@ -2061,7 +2424,10 @@ mod tests {
             }
             platform.script().push(at, Step::crash());
             let mark = log.mark();
-            assert!(draw.encode(&drawable, region).is_none(), "{at} {before}");
+            assert!(
+                draw.encode(&drawable, region, None, None).is_none(),
+                "{at} {before}"
+            );
             let sels = log.sels_since(mark);
             let died = sels
                 .iter()
@@ -2082,7 +2448,8 @@ mod tests {
             assert!(!sels.contains(&"commit"), "{sels:?}");
 
             let mark = log.mark();
-            let (command_buffer, presents) = draw.encode(&drawable, region).expect("a draw");
+            let (command_buffer, presents) =
+                draw.encode(&drawable, region, None, None).expect("a draw");
             presents.after(&command_buffer);
             command_buffer.commit(OnFault::Die).unwrap();
             let sels = log.sels_since(mark);
@@ -2112,7 +2479,7 @@ mod tests {
         };
 
         let mark = log.mark();
-        let _ = draw.encode(&drawable, region).unwrap();
+        let _ = draw.encode(&drawable, region, None, None).unwrap();
         let blits: Vec<_> = log
             .since(mark)
             .into_iter()
@@ -2130,7 +2497,7 @@ mod tests {
         set_color(&presented, 1, [None, None, None, Some(Arc::clone(&post))]);
         let made = keep_new_buffers(&platform, 16);
         let mark = log.mark();
-        let _ = draw.encode(&drawable, region).unwrap();
+        let _ = draw.encode(&drawable, region, None, None).unwrap();
         let calls = log.since(mark);
         let named: Vec<_> = calls
             .iter()
@@ -2170,7 +2537,7 @@ mod tests {
 
         // The same colour again: only the scanout's place is made.
         let mark = log.mark();
-        let _ = draw.encode(&drawable, region).unwrap();
+        let _ = draw.encode(&drawable, region, None, None).unwrap();
         assert_eq!(
             log.sels_since(mark)
                 .iter()
@@ -2212,7 +2579,7 @@ mod tests {
             height: 32,
         };
         let mark = log.mark();
-        let _ = draw.encode(&drawable, corner).unwrap();
+        let _ = draw.encode(&drawable, corner, None, None).unwrap();
         assert_eq!(
             log.sels_since(mark)
                 .iter()
@@ -2234,7 +2601,7 @@ mod tests {
         // Every stage off again: the blit, as before.
         set_color(&presented, 3, Default::default());
         let mark = log.mark();
-        let _ = draw.encode(&drawable, region).unwrap();
+        let _ = draw.encode(&drawable, region, None, None).unwrap();
         assert_eq!(
             log.sels_since(mark).iter().filter(|s| **s == DRAW).count(),
             0
@@ -2247,19 +2614,23 @@ mod tests {
     }
 
     /// A presented surface is drawn through the colour (a stage on) by the surface's colour
-    /// function, in place of the copy a BGRA8 surface takes, sampled straight from the surface.
-    /// The colour's pass, with no table (`a_surface_takes_the_table_at_its_own_size_in_unorm`)
+    /// function, in place of the copy a BGRA8 surface takes, sampled through the display's view
+    /// of the surface (the module doc, "The display's view"). The colour's pass, with no table
+    /// (`a_surface_takes_the_table_at_its_own_size_in_unorm`)
     #[test]
     fn a_color_draws_a_presented_surface_through_its_tables() {
         let (platform, draw, presented, drawable) = rig();
         draw.without_tables();
         let log = platform.call_log();
         let surface = texture(&draw, 80);
+        let view = Arc::<ShownView<FakePlatform>>::default();
         *presented.texture.lock() = Some(ShownTexture {
             texture: surface.clone_ref(),
+            view: Arc::clone(&view),
             hold: Arc::new(DisplayHold {
                 span: None,
                 answers: Mutex::default(),
+                queued: false,
             }),
         });
         let region = PixelRect {
@@ -2271,7 +2642,7 @@ mod tests {
         let pre: Table = Arc::from(vec![[0.25, 0.25, 0.25, 0.0]]);
         set_color(&presented, 1, [None, Some(pre), None, None]);
         let mark = log.mark();
-        let _ = draw.encode(&drawable, region).unwrap();
+        let _ = draw.encode(&drawable, region, None, None).unwrap();
         let calls = log.since(mark);
         assert_eq!(calls.iter().filter(|c| c.sel == DRAW).count(), 1);
         assert!(
@@ -2284,7 +2655,9 @@ mod tests {
             .filter(|c| c.sel == "setFragmentTexture:atIndex:")
             .map(|c| c.args[0].as_obj())
             .collect();
-        assert_eq!(sampled, [Some(surface.id())]);
+        let made = view.made().expect("the display's view");
+        assert_eq!(sampled, [Some(made.id())]);
+        assert_ne!(made.id(), surface.id());
         let bound = fragment_buffers(&platform, mark);
         assert_eq!(
             bound.iter().map(|(i, _)| *i).collect::<Vec<_>>(),
@@ -2334,7 +2707,7 @@ mod tests {
         let made = keep_new_buffers(&platform, 32);
 
         let mark = log.mark();
-        let (first, _) = draw.encode(&drawable, region).unwrap();
+        let (first, _) = draw.encode(&drawable, region, None, None).unwrap();
         assert_eq!(
             count_since(&platform, mark, DRAW),
             2,
@@ -2366,7 +2739,7 @@ mod tests {
 
         // Not completed yet: the next draw draws the table again, into the same texture.
         let mark = log.mark();
-        let _ = draw.encode(&drawable, region).unwrap();
+        let _ = draw.encode(&drawable, region, None, None).unwrap();
         assert_eq!(count_since(&platform, mark, DRAW), 2);
         assert_eq!(count_since(&platform, mark, NEW_TEXTURE), 0);
 
@@ -2374,7 +2747,7 @@ mod tests {
         platform.world().set_auto_complete(Some(CompleteOn::Caller));
         first.commit(OnFault::Die).unwrap();
         let mark = log.mark();
-        let _ = draw.encode(&drawable, region).unwrap();
+        let _ = draw.encode(&drawable, region, None, None).unwrap();
         assert_eq!(count_since(&platform, mark, DRAW), 1);
         assert_eq!(
             count_since(&platform, mark, NEW_BUFFER),
@@ -2396,7 +2769,7 @@ mod tests {
         let plane: Table = Arc::from(vec![[1.0, 1.0, 1.0, 0.0], [0.0, 0.0, 0.0, 0.0]]);
         set_color(&presented, 2, [Some(plane), None, None, None]);
         let mark = log.mark();
-        let _ = draw.encode(&drawable, region).unwrap();
+        let _ = draw.encode(&drawable, region, None, None).unwrap();
         assert_eq!(count_since(&platform, mark, DRAW), 2);
         assert_eq!(count_since(&platform, mark, NEW_TEXTURE), 1);
 
@@ -2408,7 +2781,7 @@ mod tests {
         ]);
         set_color(&presented, 3, [None, None, Some(rows), Some(post)]);
         let mark = log.mark();
-        let _ = draw.encode(&drawable, region).unwrap();
+        let _ = draw.encode(&drawable, region, None, None).unwrap();
         assert_eq!(count_since(&platform, mark, DRAW), 1);
         assert_eq!(count_since(&platform, mark, NEW_TEXTURE), 0);
         assert_eq!(
@@ -2425,7 +2798,8 @@ mod tests {
     /// and it is drawn at its own size: the table, of 256 or 1024 entries, is drawn from a ramp
     /// of the surface's format (made once for each format, its width the table's, pixel k value
     /// k in every channel) by the surface's colour function, then the surface through the table
-    /// at texture 1. A surface drawn at another size, or of an sRGB format, takes the pass
+    /// at texture 1, sampled through the display's view of it, made at the first draw alone. A
+    /// surface drawn at another size, or of an sRGB format, takes the pass
     #[test]
     fn a_surface_takes_the_table_at_its_own_size_in_unorm() {
         let (platform, draw, presented, drawable) = rig();
@@ -2439,20 +2813,27 @@ mod tests {
         let post: Table = Arc::from(vec![[0.0, 0.0, 0.0, 0.0], [0.5, 0.25, 1.0, 0.0]]);
         set_color(&presented, 1, [None, None, None, Some(post)]);
         let show = |surface: &<FakePlatform as Platform>::Texture| {
+            let view = Arc::<ShownView<FakePlatform>>::default();
             *presented.texture.lock() = Some(ShownTexture {
                 texture: surface.clone_ref(),
+                view: Arc::clone(&view),
                 hold: Arc::new(DisplayHold {
                     span: None,
                     answers: Mutex::default(),
+                    queued: false,
                 }),
             });
+            view
         };
         for (format, values) in [(80, 256), (70, 256), (94, 1024), (90, 1024)] {
             let surface = texture(&draw, format);
-            show(&surface);
+            let view = show(&surface);
             let mark = log.mark();
-            let _ = draw.encode(&drawable, region).unwrap();
+            let _ = draw.encode(&drawable, region, None, None).unwrap();
             assert_eq!(count_since(&platform, mark, DRAW), 2, "{format}");
+            assert_eq!(count_since(&platform, mark, NEW_VIEW), 1, "{format}");
+            let viewed = view.made().expect("the display's view").clone_ref();
+            assert_eq!(viewed.pixel_format(), format);
             assert_eq!(
                 count_since(&platform, mark, NEW_TEXTURE),
                 2,
@@ -2476,13 +2857,19 @@ mod tests {
             );
             assert_eq!(
                 fragment_textures(&platform, mark),
-                [(ramp.id(), 0), (table.id(), 1), (surface.id(), 0)],
+                [(ramp.id(), 0), (table.id(), 1), (viewed.id(), 0)],
                 "{format}"
             );
-            // Again: the ramp is kept.
+            // Again: the ramp and the view are kept.
             let mark = log.mark();
-            let _ = draw.encode(&drawable, region).unwrap();
+            let _ = draw.encode(&drawable, region, None, None).unwrap();
             assert_eq!(count_since(&platform, mark, NEW_TEXTURE), 0, "{format}");
+            assert_eq!(count_since(&platform, mark, NEW_VIEW), 0, "{format}");
+            assert_eq!(
+                fragment_textures(&platform, mark),
+                [(ramp.id(), 0), (table.id(), 1), (viewed.id(), 0)],
+                "{format}"
+            );
         }
         let (_, pixel) = table_values(94).unwrap();
         assert_eq!(
@@ -2503,12 +2890,226 @@ mod tests {
         };
         let srgb = texture(&draw, 81);
         for (shown, at) in [(&surface, quarter), (&srgb, region)] {
-            show(shown);
+            let view = show(shown);
             let mark = log.mark();
-            let _ = draw.encode(&drawable, at).unwrap();
+            let _ = draw.encode(&drawable, at, None, None).unwrap();
             assert_eq!(count_since(&platform, mark, DRAW), 1);
-            assert_eq!(fragment_textures(&platform, mark), [(shown.id(), 0)]);
+            let viewed = view.made().expect("the display's view");
+            assert_eq!(fragment_textures(&platform, mark), [(viewed.id(), 0)]);
         }
+    }
+
+    /// A presented surface a pass draws, one the guest placed at its index 7, is sampled through
+    /// the display's view of it, a texture at an index of the platform's own, made at the pass's
+    /// first draw and kept: once the guest has let go of the surface and placed a new texture at
+    /// 7, the next draw makes no view and binds the same one, neither texture at 7
+    #[test]
+    fn a_pass_samples_a_presented_surface_through_a_view_at_an_index_of_its_own() {
+        let (platform, draw, presented, drawable) = rig();
+        let log = platform.call_log();
+        let placed = || {
+            let descriptor = draw.platform.texture_descriptor(&TextureDesc {
+                pixel_format: 70,
+                width: 64,
+                height: 32,
+                resource_index: Some((7, true)),
+                ..TextureDesc::default()
+            });
+            (draw.device.new_texture(OnFault::Die, &descriptor))
+                .unwrap()
+                .unwrap()
+        };
+        let surface = placed();
+        assert_eq!(surface.resource_index(), 7);
+        let view = Arc::<ShownView<FakePlatform>>::default();
+        *presented.texture.lock() = Some(ShownTexture {
+            texture: surface.clone_ref(),
+            view: Arc::clone(&view),
+            hold: Arc::new(DisplayHold {
+                span: None,
+                answers: Mutex::default(),
+                queued: false,
+            }),
+        });
+        let mark = log.mark();
+        let _ = draw.encode(&drawable, WHOLE, None, None).expect("a draw");
+        assert_eq!(count_since(&platform, mark, NEW_VIEW), 1);
+        let viewed = view.made().expect("the display's view").clone_ref();
+        assert_ne!(viewed.resource_index(), 7);
+        assert_eq!(viewed.pixel_format(), 70);
+        assert_eq!(fragment_textures(&platform, mark), [(viewed.id(), 0)]);
+
+        // The guest lets go of the surface, which the display still shows, and places a new
+        // texture at its index.
+        drop(surface);
+        let next = placed();
+        assert_eq!(next.resource_index(), 7);
+        let mark = log.mark();
+        let _ = draw.encode(&drawable, WHOLE, None, None).expect("a draw");
+        assert_eq!(count_since(&platform, mark, NEW_VIEW), 0);
+        assert_eq!(fragment_textures(&platform, mark), [(viewed.id(), 0)]);
+    }
+
+    /// Where the platform refuses the display's view of a presented surface a pass would sample,
+    /// the draw answers nothing, the refusal counted: nothing is encoded or committed, and the
+    /// scanout is not drawn in its place. The next draw makes the view and draws through it
+    #[test]
+    fn a_refused_view_of_a_presented_surface_draws_nothing_and_is_counted() {
+        use reims_vgpu_vulkan::core::testkit::Step;
+        let (platform, draw, presented, drawable) = rig();
+        let log = platform.call_log();
+        let surface = texture(&draw, 70);
+        let view = Arc::<ShownView<FakePlatform>>::default();
+        *presented.texture.lock() = Some(ShownTexture {
+            texture: surface.clone_ref(),
+            view: Arc::clone(&view),
+            hold: Arc::new(DisplayHold {
+                span: None,
+                answers: Mutex::default(),
+                queued: false,
+            }),
+        });
+        let refused = || {
+            (reims_vgpu_vulkan::answer::degradation_counts().into_iter())
+                .find(|(code, _)| code == VIEW_REFUSED_CODE)
+                .map_or(0, |(_, n)| n)
+        };
+        let before = refused();
+        platform.script().push(NEW_VIEW, Step::Nil);
+        let mark = log.mark();
+        assert!(draw.encode(&drawable, WHOLE, None, None).is_none());
+        assert_eq!(refused(), before + 1);
+        assert!(view.made().is_none());
+        let sels = log.sels_since(mark);
+        assert_eq!(sels, [NEW_VIEW], "{sels:?}");
+
+        let mark = log.mark();
+        let (command_buffer, presents) = draw.encode(&drawable, WHOLE, None, None).expect("a draw");
+        presents.after(&command_buffer);
+        command_buffer.commit(OnFault::Die).unwrap();
+        assert_eq!(refused(), before + 1);
+        let viewed = view.made().expect("the display's view");
+        assert_eq!(fragment_textures(&platform, mark), [(viewed.id(), 0)]);
+        assert!(log.sels_since(mark).contains(&"commit"));
+    }
+
+    /// While the display shows a presented surface the guest placed at its index, the guest lets
+    /// go of it and places a new texture of other pixels at that index: the display's next read
+    /// still reads the shown surface's pixels, through the display's view of it, and the new
+    /// texture's once the display shows it
+    #[test]
+    fn on_vulkan_a_shown_surface_reads_its_own_pixels_after_its_index_is_placed_again() {
+        let platform = crate::rt_test_end::platform();
+        crate::entry::run(|_| shown_surface_reads_its_own_pixels(&platform));
+    }
+
+    /// [`on_vulkan_a_shown_surface_reads_its_own_pixels_after_its_index_is_placed_again`]'s body,
+    /// inside the library's entry.
+    fn shown_surface_reads_its_own_pixels<P: ApiPlatform>(platform: &Arc<P>) {
+        const W: u32 = 64;
+        const H: u32 = 32;
+        /// The guest's index the surfaces are placed at.
+        const PLACED: u64 = 4321;
+        let device = platform.metal_device(None).unwrap();
+        device.reserve_resource_indices(0, &[PLACED]).unwrap();
+        let region = Arc::new(crate::platform::test_region(
+            &**platform,
+            reims_vgpu_graphics::REGION_SIZE as usize,
+        ));
+        let shown = Arc::new(Shown::default());
+        let presented = Arc::new(Presented::<P>::default());
+        let draw = ScanoutDraw::new(Arc::clone(platform), &region, &shown, &presented).unwrap();
+        let whole = PixelRect {
+            x: 0,
+            y: 0,
+            width: u64::from(W),
+            height: u64::from(H),
+        };
+        // An RGBA8 texture of one colour at the placed index: the display converts it.
+        let placed = |rgba: [u8; 4]| {
+            let descriptor = platform.texture_descriptor(&TextureDesc {
+                pixel_format: 70,
+                width: u64::from(W),
+                height: u64::from(H),
+                usage: 0x1,
+                resource_options: Some(0),
+                resource_index: Some((PLACED, true)),
+                ..TextureDesc::default()
+            });
+            let texture = (device.new_texture(OnFault::Die, &descriptor))
+                .unwrap()
+                .unwrap();
+            assert_eq!(texture.resource_index(), PLACED);
+            let bytes: Vec<u8> = rgba.repeat((W * H) as usize);
+            let length = bytes.len() as u64;
+            // SAFETY: the bytes live across the call, which copies them out.
+            let range =
+                unsafe { HostRange::new(HostPtr::from_ptr(bytes.as_ptr().cast_mut()), length) };
+            texture
+                .replace_region(
+                    MtlRegion {
+                        origin: MtlOrigin::new(0, 0, 0),
+                        size: MtlSize::new(u64::from(W), u64::from(H), 1),
+                    },
+                    0,
+                    0,
+                    range,
+                    u64::from(W) * 4,
+                    length,
+                )
+                .unwrap();
+            texture
+        };
+        let show = |texture: &P::Texture| {
+            *presented.texture.lock() = Some(ShownTexture {
+                texture: texture.clone_ref(),
+                view: Arc::default(),
+                hold: Arc::new(DisplayHold {
+                    span: None,
+                    answers: Mutex::default(),
+                    queued: false,
+                }),
+            });
+        };
+        // The display's read, into a BGRA8 texture.
+        let read = || -> Vec<u8> {
+            let descriptor = platform.texture_descriptor(&TextureDesc {
+                pixel_format: 80,
+                width: u64::from(W),
+                height: u64::from(H),
+                usage: 0x1 | 0x4,
+                resource_options: Some(0),
+                ..TextureDesc::default()
+            });
+            let target = (device.new_texture(OnFault::Die, &descriptor))
+                .unwrap()
+                .unwrap();
+            let (command_buffer, hold) = draw.encode_shown(&target, whole).expect("a draw");
+            command_buffer.commit(OnFault::Die).unwrap();
+            command_buffer.wait_until_completed(OnFault::Die).unwrap();
+            drop(hold);
+            let mut bytes = vec![0; (W * H * 4) as usize];
+            platform.read_pixels(&target, &mut bytes, (W * 4) as usize);
+            bytes
+        };
+        let first = [0x10, 0x80, 0xf0, 0xff];
+        let second = [0xe0, 0x30, 0x50, 0xff];
+        let bgra = |[r, g, b, a]: [u8; 4]| [b, g, r, a].repeat((W * H) as usize);
+
+        let surface = placed(first);
+        show(&surface);
+        assert_eq!(read(), bgra(first), "the shown surface");
+        // The guest lets go of the surface, which the display still shows, and places a new
+        // texture at its index.
+        drop(surface);
+        let next = placed(second);
+        assert_eq!(
+            read(),
+            bgra(first),
+            "the shown surface, its index placed again"
+        );
+        show(&next);
+        assert_eq!(read(), bgra(second), "the new texture, shown");
     }
 
     /// The colour's table draws the drawable's bytes the colour's pass draws: the scanout, and a
@@ -2517,7 +3118,7 @@ mod tests {
     /// none the identity
     #[test]
     fn on_vulkan_the_table_draws_what_the_pass_draws() {
-        the_table_draws_what_the_pass_draws(Arc::new(reims_vgpu_vulkan::VulkanPlatform::new()));
+        the_table_draws_what_the_pass_draws(crate::rt_test_end::platform());
     }
 
     /// `on_vulkan_the_table_draws_what_the_pass_draws`, on `platform`.
@@ -2678,9 +3279,11 @@ mod tests {
                     .unwrap();
                 ShownTexture {
                     texture,
+                    view: Arc::default(),
                     hold: Arc::new(DisplayHold {
                         span: None,
                         answers: Mutex::default(),
+                        queued: false,
                     }),
                 }
             });
@@ -2721,114 +3324,6 @@ mod tests {
         }
     }
 
-    /// After the device's recovery (its `VkDevice` lost and made again), a draw of the scanout
-    /// through a colour draws what it drew before the recovery, through the colour's table and
-    /// through its pass: the draws make again what they kept (the module doc, "A recovered
-    /// device"), where the kept pipelines, buffers, ramp and table would be refused on the new
-    /// `VkDevice`, or read zero
-    #[test]
-    fn on_vulkan_a_recovered_device_draws_through_the_colour_as_before() {
-        let platform = Arc::new(reims_vgpu_vulkan::VulkanPlatform::new());
-        crate::entry::run(|_| recovered_device_draws_as_before(&platform));
-    }
-
-    /// [`on_vulkan_a_recovered_device_draws_through_the_colour_as_before`]'s body, inside the
-    /// library's entry.
-    fn recovered_device_draws_as_before(platform: &Arc<reims_vgpu_vulkan::VulkanPlatform>) {
-        use reims_vgpu_graphics::wire::RGFX_ALLOCATIONS_OFFSET;
-        type P = reims_vgpu_vulkan::VulkanPlatform;
-
-        const W: u32 = 512;
-        const H: u32 = 4;
-        let region = Arc::new(crate::platform::test_region(
-            &**platform,
-            reims_vgpu_graphics::REGION_SIZE as usize,
-        ));
-        // BGRA bytes, every value in each channel along a row.
-        let scanout: Vec<u8> = (0..H)
-            .flat_map(|y| (0..W).map(move |x| (x, y)))
-            .flat_map(|(x, y)| {
-                [x % 256, (x * 3 + y * 7) % 256, 255 - (x + y) % 256, 255]
-                    .map(|v| u8::try_from(v).unwrap())
-            })
-            .collect();
-        // SAFETY: the scanout lies inside the region, mapped while it lives.
-        unsafe {
-            let at = region.base().add(RGFX_ALLOCATIONS_OFFSET as usize);
-            std::ptr::copy_nonoverlapping(scanout.as_ptr(), at, scanout.len());
-        }
-        let shown = Arc::new(Shown::default());
-        *shown.scanout.lock() = Some(Scanout {
-            width: W,
-            height: H,
-            stride: W * 4,
-            offset: RGFX_ALLOCATIONS_OFFSET,
-        });
-        let presented = Arc::new(Presented::<P>::default());
-        let tabled = ScanoutDraw::new(Arc::clone(platform), &region, &shown, &presented).unwrap();
-        let passed = ScanoutDraw::new(Arc::clone(platform), &region, &shown, &presented).unwrap();
-        passed.without_tables();
-        let entries: Table = Arc::from(
-            (0..256)
-                .map(|k| {
-                    #[expect(clippy::as_conversions, reason = "a small count")]
-                    let x = k as f32 / 255.0;
-                    [x.powf(1.0 / 2.2), x.powf(1.8), 1.0 - x, 0.0]
-                })
-                .collect::<Vec<_>>(),
-        );
-        *presented.color.lock() = (
-            1,
-            Arc::new(DisplayColor {
-                stages: [Some(entries), None, None, None],
-            }),
-        );
-        let whole = PixelRect {
-            x: 0,
-            y: 0,
-            width: u64::from(W),
-            height: u64::from(H),
-        };
-        let device = platform.metal_device(None).unwrap();
-        let read = |draw: &ScanoutDraw<P>| -> Vec<u8> {
-            let descriptor = platform.texture_descriptor(&TextureDesc {
-                pixel_format: 80,
-                width: u64::from(W),
-                height: u64::from(H),
-                usage: 0x1 | 0x4,
-                resource_options: Some(0),
-                ..TextureDesc::default()
-            });
-            let target = (device.new_texture(OnFault::Die, &descriptor))
-                .unwrap()
-                .unwrap();
-            let (command_buffer, hold) = draw.encode_shown(&target, whole).unwrap();
-            command_buffer.commit(OnFault::Die).unwrap();
-            command_buffer.wait_until_completed(OnFault::Die).unwrap();
-            assert_eq!(command_buffer.status(), CommandBufferStatus::COMPLETED);
-            drop(hold);
-            let mut bytes = vec![0; (W * H * 4) as usize];
-            platform.read_pixels(&target, &mut bytes, (W * 4) as usize);
-            bytes
-        };
-        // Twice before: the first draws the table, the second draws through it.
-        let before = [read(&tabled), read(&tabled), read(&passed)];
-        assert!(tabled.color_table.lock().is_some(), "no table drawn");
-        assert_eq!(before[0], before[2], "the table draws what the pass draws");
-        assert_eq!(before[1], before[2]);
-        assert_ne!(before[2], scanout, "the colour changed the bytes");
-
-        let recoveries = device.recoveries();
-        device.raw.recover_for_test().expect("the recovery");
-        assert!(device.recoveries() > recoveries, "the recovery was counted");
-
-        for (i, draw) in [&tabled, &tabled, &passed].into_iter().enumerate() {
-            let after = read(draw);
-            let differ = (after.iter().zip(&before[i])).position(|(a, b)| a != b);
-            assert_eq!(differ, None, "draw {i} after the recovery: byte {differ:?}");
-        }
-    }
-
     /// A pass whose draw covers the drawable loads none of its old pixels, and one whose draw
     /// covers part of it, a guest mode smaller than the drawable, clears the rest to black first
     /// ([`pass_load`]): drawn over a drawable that held one value in every pixel and over one that
@@ -2838,7 +3333,7 @@ mod tests {
     /// offers in each (its width down to a multiple of 16, its height to even)
     #[test]
     fn on_vulkan_a_pass_that_skips_its_clear_writes_every_pixel_of_the_drawable() {
-        let platform = Arc::new(reims_vgpu_vulkan::VulkanPlatform::new());
+        let platform = crate::rt_test_end::platform();
         crate::entry::run(|_| a_pass_writes_every_pixel(&platform));
     }
 
@@ -2977,9 +3472,11 @@ mod tests {
                 ] {
                     *presented.texture.lock() = (source == "the surface").then(|| ShownTexture {
                         texture: Handle::clone_ref(&surface),
+                        view: Arc::default(),
                         hold: Arc::new(DisplayHold {
                             span: None,
                             answers: Mutex::default(),
+                            queued: false,
                         }),
                     });
                     changes += 1;
@@ -3010,203 +3507,5 @@ mod tests {
                 }
             }
         }
-    }
-
-    /// On Vulkan, a draw on a device of the window's own (here on the runtime's GPU too) from the
-    /// window's mirror draws the pixels a draw from the presented texture draws: at the mirror's
-    /// first sync, which sends every tile, after a change to two tiles of the frame (one at its
-    /// edges), which sends those alone, with nothing changed, which sends none, and at a frame of
-    /// another size and format, for which the mirror is made again. Each sync asks for its
-    /// completion as a sync file where the runtime exports one (Linux's drivers), which the draw
-    /// waits for on its GPU unless the sync finished before the export looked; else the window's
-    /// thread waits for it (MoltenVK). Where the runtime exports one, at least one of the test's
-    /// eight syncs goes to the draw as a sync file
-    #[test]
-    fn on_vulkan_a_draw_from_the_mirror_draws_what_a_draw_from_the_texture_draws() {
-        mirror_draws_what_the_texture_draws(false);
-    }
-
-    /// On Vulkan, with the mirror's copies on a queue of their own (`mirror`, "On a copy
-    /// engine"), a draw from the mirror draws the pixels a draw from the presented texture
-    /// draws, at the same syncs as above: the compare's kernel lists the tiles that changed on
-    /// the GPU, and only those are copied into the mirror. The queue is one of the runtime's
-    /// own, the Vulkan platform giving no queue on a copy engine: what the copies write is the
-    /// same on either. A sync that lists no tile copies nothing and asks for no sync file
-    #[test]
-    fn on_vulkan_with_a_queue_for_copies_a_draw_from_the_mirror_draws_what_a_draw_from_the_texture_draws()
-     {
-        mirror_draws_what_the_texture_draws(true);
-    }
-
-    /// The tests above, the mirror's copies on a queue of their own where `copies`.
-    fn mirror_draws_what_the_texture_draws(copies: bool) {
-        use reims_vgpu_vulkan::VulkanPlatform;
-        let platform = Arc::new(VulkanPlatform::new());
-        crate::entry::run(|_| {
-            let Some(window) = VulkanPlatform::default_device_registry_id()
-                .and_then(VulkanPlatform::window_device)
-            else {
-                panic!("no window device on the runtime's GPU");
-            };
-            let region = Arc::new(crate::platform::test_region(
-                &*platform,
-                reims_vgpu_graphics::REGION_SIZE as usize,
-            ));
-            let shown = Arc::new(Shown::default());
-            *shown.scanout.lock() = Some(SCANOUT);
-            let presented = Arc::new(Presented::<VulkanPlatform>::default());
-            let own = ScanoutDraw::new(Arc::clone(&platform), &region, &shown, &presented).unwrap();
-            let theirs = ScanoutDraw::on_compositor(
-                Arc::clone(&platform),
-                window,
-                &region,
-                &shown,
-                &presented,
-            )
-            .unwrap();
-            let texture_on = |device: &<VulkanPlatform as Platform>::Device,
-                              format: u64,
-                              usage: u64,
-                              (width, height): (u64, u64)| {
-                let descriptor = platform.texture_descriptor(&TextureDesc {
-                    pixel_format: format,
-                    width,
-                    height,
-                    usage,
-                    resource_options: Some(0),
-                    ..TextureDesc::default()
-                });
-                no_catch(device.new_texture(OnFault::Die, &descriptor)).unwrap()
-            };
-            let fill = |texture: &<VulkanPlatform as Platform>::Texture,
-                        bytes: &[u8],
-                        at: (u64, u64),
-                        (width, height): (u64, u64),
-                        pixel: u64| {
-                let length = bytes.len() as u64;
-                // SAFETY: the bytes live across the call, which copies them out.
-                let range =
-                    unsafe { HostRange::new(HostPtr::from_ptr(bytes.as_ptr().cast_mut()), length) };
-                texture
-                    .replace_region(
-                        MtlRegion {
-                            origin: MtlOrigin::new(at.0, at.1, 0),
-                            size: MtlSize::new(width, height, 1),
-                        },
-                        0,
-                        0,
-                        range,
-                        width * pixel,
-                        length,
-                    )
-                    .unwrap();
-            };
-            let pattern = |(width, height): (u64, u64), pixel: u64, seed: u64| -> Vec<u8> {
-                (0..width * height * pixel)
-                    .map(|i| ((i * 2654435761 + seed * 40503) >> 7) as u8)
-                    .collect()
-            };
-            // What `draw` draws of the presented surface into a drawable of its device.
-            let read = |draw: &ScanoutDraw<VulkanPlatform>, size: (u64, u64)| -> Vec<u8> {
-                let target = texture_on(&draw.device, 80, 0x1 | 0x4, size);
-                let whole = PixelRect {
-                    x: 0,
-                    y: 0,
-                    width: size.0,
-                    height: size.1,
-                };
-                let (command_buffer, hold) = draw.encode_shown(&target, whole).unwrap();
-                command_buffer.commit(OnFault::Die).unwrap();
-                command_buffer.wait_until_completed(OnFault::Die).unwrap();
-                drop(hold);
-                let mut bytes = vec![0; (size.0 * size.1 * 4) as usize];
-                platform.read_pixels(&target, &mut bytes, (size.0 * 4) as usize);
-                bytes
-            };
-            let runtime = platform.metal_device(None).unwrap();
-            if copies {
-                let foreign = theirs.foreign.as_ref().unwrap();
-                let queue = runtime.new_command_queue();
-                let mirror = foreign
-                    .mirror
-                    .get_or_make(|| Mirror::with_copies(runtime.clone_ref(), queue))
-                    .unwrap();
-                assert!(
-                    mirror.copies_on_their_queue(),
-                    "the list's kernel's pipeline"
-                );
-            }
-            // Whether the runtime exports a command buffer's completion as a sync file here.
-            let exports = {
-                let queue = runtime.new_command_queue().unwrap();
-                let probe = no_catch(queue.command_buffer(OnFault::Die)).unwrap();
-                let asked = probe.add_completion_sync_file();
-                probe.commit(OnFault::Die).unwrap();
-                if asked {
-                    assert!(probe.export_completion_sync_file().is_some());
-                }
-                probe.wait_until_completed(OnFault::Die).unwrap();
-                asked
-            };
-            // The syncs whose completion went to the draw as a sync file.
-            let mut on_gpu = 0;
-            // 200 x 130: four tiles by three, those at the right and the bottom partial.
-            for (format, pixel, size) in [(94, 4, (200, 130)), (80, 4, (67, 70))] {
-                let surface = texture_on(&runtime, format, 0x1, size);
-                fill(&surface, &pattern(size, pixel, 1), (0, 0), size, pixel);
-                *presented.texture.lock() = Some(ShownTexture {
-                    texture: Handle::clone_ref(&surface),
-                    hold: Arc::new(DisplayHold {
-                        span: None,
-                        answers: Mutex::default(),
-                    }),
-                });
-                let mut check = |case: &str, tiles: u64| {
-                    let (a, b) = (read(&own, size), read(&theirs, size));
-                    let mirror = (theirs.foreign.as_ref())
-                        .and_then(|f| f.mirror.made())
-                        .unwrap();
-                    assert_eq!(
-                        mirror.last_asked(),
-                        exports && (tiles > 0 || !copies),
-                        "format {format} {size:?}, {case}: the sync asked for its completion as \
-                         a sync file"
-                    );
-                    assert!(
-                        exports || !mirror.last_on_gpu(),
-                        "format {format} {size:?}, {case}: a sync file no sync asked for"
-                    );
-                    on_gpu += u64::from(mirror.last_on_gpu());
-                    assert_eq!(
-                        mirror.last_sent(),
-                        tiles,
-                        "format {format} {size:?}, {case}"
-                    );
-                    let differ = (a.chunks(4).zip(b.chunks(4))).position(|(x, y)| x != y);
-                    assert_eq!(
-                        differ,
-                        None,
-                        "format {format} {size:?}, {case}: pixel {:?} differs",
-                        differ.map(|d| (d as u64 % size.0, d as u64 / size.0))
-                    );
-                    assert!(!theirs.foreign_refused(), "{case}");
-                };
-                let all = size.0.div_ceil(64) * size.1.div_ceil(64);
-                check("the first sync", all);
-                // A pixel of the second tile of the second row, and a block across the last
-                // tile's edge.
-                let inner = (70.min(size.0 - 1), 70.min(size.1 - 1));
-                fill(&surface, &pattern((1, 1), pixel, 2), inner, (1, 1), pixel);
-                let edge = (size.0 - 3, size.1 - 2);
-                fill(&surface, &pattern((3, 2), pixel, 3), edge, (3, 2), pixel);
-                // 200 x 130: tiles (1, 1) and (3, 2); 67 x 70: both in tile (1, 1).
-                check("two tiles changed", if all == 12 { 2 } else { 1 });
-                check("nothing changed", 0);
-            }
-            assert!(
-                !exports || on_gpu > 0,
-                "no sync's completion went to the draw as a sync file"
-            );
-        });
     }
 }

@@ -95,6 +95,22 @@ pub fn memory_mib() -> Option<u64> {
         .map(|kib| kib / 1024)
 }
 
+/// The memory a new process can take now, in MiB, where the host says: `MemAvailable` in Linux's
+/// `/proc/meminfo`. A Mac says nothing.
+pub fn memory_room_mib() -> Option<u64> {
+    mem_available_mib(Path::new("/proc/meminfo"))
+}
+
+/// `MemAvailable` in `file`, as `/proc/meminfo` gives it, in MiB; None where it isn't there.
+fn mem_available_mib(file: &Path) -> Option<u64> {
+    std::fs::read_to_string(file)
+        .ok()?
+        .lines()
+        .find_map(|l| l.strip_prefix("MemAvailable:"))
+        .and_then(|v| v.split_whitespace().next()?.parse::<u64>().ok())
+        .map(|kib| kib / 1024)
+}
+
 /// The user's id.
 pub fn uid() -> u32 {
     // SAFETY: getuid has no preconditions.
@@ -105,6 +121,15 @@ pub fn uid() -> u32 {
 pub fn gid(m: &std::fs::Metadata) -> Option<u32> {
     use std::os::unix::fs::MetadataExt;
     Some(m.gid())
+}
+
+/// When the inode of the file `m` describes last changed (its ctime): any write to the file, or
+/// change of its times, sets it to the present, and no program can set it otherwise.
+pub fn changed(m: &std::fs::Metadata) -> Option<std::time::SystemTime> {
+    use std::os::unix::fs::MetadataExt;
+    let secs = u64::try_from(m.ctime()).ok()?;
+    let nanos = u32::try_from(m.ctime_nsec()).ok()?;
+    Some(std::time::UNIX_EPOCH + std::time::Duration::new(secs, nanos))
 }
 
 /// Makes `d`, a directory for QMP sockets outside the VMs' own, the user's alone (0700) where it
@@ -224,11 +249,15 @@ pub fn may_be_qemu(_pid: i32) -> bool {
     true
 }
 
-/// Runs `cmd` detached, and returns once it runs: in a session of its own, so closing the
-/// terminal does not end it, and reparented away from this process by a double fork, so a
-/// process that stays open never holds it as a zombie once it exits.
-pub fn spawn_detached(mut cmd: Command) -> io::Result<()> {
+/// Runs `cmd` detached, its standard input empty and its output and errors into `log`, and
+/// returns once it runs: in a session of its own, so closing the terminal does not end it, and
+/// reparented away from this process by a double fork, so a process that stays open never holds
+/// it as a zombie once it exits.
+pub fn spawn_detached(mut cmd: Command, log: std::fs::File) -> io::Result<()> {
     use std::os::unix::process::CommandExt;
+    cmd.stdin(std::process::Stdio::null())
+        .stdout(log.try_clone()?)
+        .stderr(log);
     // SAFETY: only async-signal-safe calls between fork and exec: setsid, fork, _exit.
     unsafe {
         cmd.pre_exec(|| {
@@ -246,6 +275,20 @@ pub fn spawn_detached(mut cmd: Command) -> io::Result<()> {
     let _ = child.wait();
     Ok(())
 }
+
+/// How long a stop waits for QEMU to end after QMP's `quit` before it ends it (`ENDS`): the 10 s
+/// floor, which covers twice [`QEMU_EXIT_MEASURED`] ([`super::follows_the_measured_exit`]).
+pub const QUIT_WAIT: std::time::Duration = std::time::Duration::from_secs(10);
+
+/// The longest QEMU took to end on Linux, from the guest's shutdown to the process's end.
+/// **Measured** on a Radeon 780M, 2026-11-20: 0.44 s, a macOS 26.7.2 guest stopped after Safari
+/// ran a WebGL page. Not measured on macOS hosts.
+pub const QEMU_EXIT_MEASURED: std::time::Duration = std::time::Duration::from_millis(440);
+
+const _: () = assert!(super::follows_the_measured_exit(
+    QUIT_WAIT,
+    QEMU_EXIT_MEASURED
+));
 
 /// The ways a stop ends a QEMU that QMP's `quit` did not, in order, each with what the stop says
 /// once QEMU is gone: SIGTERM, then SIGKILL.
@@ -269,6 +312,44 @@ pub fn exec(mut cmd: Command) -> io::Error {
     use std::os::unix::process::CommandExt;
     cmd.exec()
 }
+
+/// The command that runs the install script `script`, scripts/install-ctl.sh: `bash`, from PATH,
+/// as its `#!/usr/bin/env bash` would. The install records no shell here.
+pub fn install_script(_shell: &Path, script: &Path) -> Result<Command> {
+    let mut c = Command::new("bash");
+    c.arg(script);
+    Ok(c)
+}
+
+/// Both: the backend [`crate::qemu::sound_routing`] routes by the host's devices, DirectSound, is
+/// Windows's.
+pub fn sound_devices() -> super::SoundDevices {
+    super::SoundDevices {
+        output: true,
+        input: true,
+    }
+}
+
+/// Nothing: on Windows this keeps an MSYS2 program from expanding wildcards in the arguments
+/// reims-ctl gives it, which a Unix program never does itself.
+pub fn no_glob(_c: &mut Command) {}
+
+/// Nothing: macOS and Linux replace a running program's file like any other, and the installer
+/// sets no program aside here (`update::remove_set_aside`).
+pub fn remove_set_aside_programs() {}
+
+/// Nothing: on Windows this gives the console back the modes [`keep_console_modes`] found, which
+/// a program run on it can leave changed. A terminal here has no console modes.
+pub struct ConsoleModes;
+
+/// [`ConsoleModes`]: nothing to keep.
+pub fn keep_console_modes() -> ConsoleModes {
+    ConsoleModes
+}
+
+/// Nothing: on Windows this turns on the console's processing of line ends and escape sequences,
+/// which a program run on it before may have left off. A terminal here has no console modes.
+pub fn console_for_drawing() {}
 
 /// Runs `cmd` in the terminal to its end, as system(3) runs a command: Ctrl+C and Ctrl+\ reach
 /// the terminal's whole foreground process group, so this process ignores them until `cmd`
@@ -333,4 +414,70 @@ pub fn read_terminal(buf: &mut [u8], timeout: std::time::Duration) -> io::Result
     // SAFETY: buf holds its length in bytes.
     let r = unsafe { libc::read(0, buf.as_mut_ptr().cast(), buf.len()) };
     Ok(r.max(0) as usize)
+}
+
+/// The space the file `m` describes takes on its file system: its 512-byte blocks, fewer than
+/// its length where it is sparse.
+pub fn allocated(m: &std::fs::Metadata) -> u64 {
+    use std::os::unix::fs::MetadataExt as _;
+    m.blocks() * 512
+}
+
+/// Whether `a` and `b`, which exist, are on one file system: the same device.
+pub fn same_file_system(a: &Path, b: &Path) -> bool {
+    use std::os::unix::fs::MetadataExt as _;
+    match (std::fs::metadata(a), std::fs::metadata(b)) {
+        (Ok(a), Ok(b)) => a.dev() == b.dev(),
+        _ => false,
+    }
+}
+
+/// Whether another process holds the file `p` open so that it can be neither deleted nor
+/// replaced: never here, where a file's name is removed or replaced while processes hold it
+/// open, and they keep the file they opened.
+pub fn held_against_delete(_p: &Path) -> bool {
+    false
+}
+
+/// The flag [`set_at_interrupt`] gave, for its signal handler.
+static INTERRUPT_FLAG: std::sync::atomic::AtomicPtr<std::sync::atomic::AtomicBool> =
+    std::sync::atomic::AtomicPtr::new(std::ptr::null_mut());
+
+/// From now, Ctrl-C (SIGINT) and SIGTERM set `flag`, and end the process no more.
+pub fn set_at_interrupt(flag: &'static std::sync::atomic::AtomicBool) {
+    use std::sync::atomic::Ordering;
+    extern "C" fn stop(_: libc::c_int) {
+        // An atomic load and store are all a signal handler may do here.
+        let flag = INTERRUPT_FLAG.load(Ordering::SeqCst);
+        // SAFETY: a null pointer, or the &'static flag set_at_interrupt stored.
+        if let Some(flag) = unsafe { flag.as_ref() } {
+            flag.store(true, Ordering::SeqCst);
+        }
+    }
+    INTERRUPT_FLAG.store(std::ptr::from_ref(flag).cast_mut(), Ordering::SeqCst);
+    let handler = stop as extern "C" fn(libc::c_int) as libc::sighandler_t;
+    // SAFETY: the handler only loads and stores atomics.
+    unsafe {
+        libc::signal(libc::SIGINT, handler);
+        libc::signal(libc::SIGTERM, handler);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// The memory a Linux host has available is read from `MemAvailable` as the kernel writes it.
+    #[test]
+    fn available_memory_is_read_from_meminfo() {
+        let env = crate::testenv::Env::new("meminfo");
+        let file = env.root.join("meminfo");
+        assert_eq!(mem_available_mib(&file), None);
+        std::fs::write(
+            &file,
+            "MemTotal:       32000000 kB\nMemFree:         1000000 kB\nMemAvailable:    3145728 kB\n",
+        )
+        .unwrap();
+        assert_eq!(mem_available_mib(&file), Some(3072));
+    }
 }

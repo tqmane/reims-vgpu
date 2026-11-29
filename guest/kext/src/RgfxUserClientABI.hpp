@@ -55,8 +55,12 @@ enum {
 	// before this one answers kIOReturnUnsupported here, and the bundle then has no device.
 	kRgfxAccelMethodFeatures = 3,
 	// A pages block over the process's own memory (kRgfxKextFeaturePagesBlock;
-	// RgfxPagesBlock.hpp): in the memory's address in the process, its bytes, and 1 for memory the
-	// process may write; out the block's region offset and its size. The kext wires the pages that
+	// RgfxPagesBlock.hpp): in the memory's address in the process, its bytes, and how the process
+	// maps it (kRgfxPagesWritable and, below, kRgfxPagesUnchanging, kRgfxPagesCopyOnWrite and
+	// kRgfxPagesSoleHolder; 0 for memory it may not write); out the block's region offset and its
+	// size, and where asked for
+	// (kRgfxKextFeatureImportAddresses), a third: the GPU address the device gave the block's
+	// view, 0 where it gave none. The kext wires the pages that
 	// hold the range, rounded out to whole pages, in the process for as long as the block lives,
 	// lists their guest RAM runs in the block, and hands them to the device (SURFACE_PAGES, marked
 	// RGFX_SURFACE_PAGES_PRIVATE) before its grant (BLOCK_GRANT): the device's view of them starts
@@ -67,10 +71,25 @@ enum {
 	// close, and stay wired for good where neither is answered. Memory the process may not write
 	// (0) is wired for reading alone and its SURFACE_PAGES marked RGFX_SURFACE_PAGES_READ_ONLY,
 	// where the device took RGFX_FEATURE_READ_ONLY_PAGES: the host lets only objects whose GPU
-	// writes it drops lie over it. kIOReturnUnsupported where the device lacks
-	// RGFX_FEATURE_PAGES_BUFFERS or refused the pages, and for memory the process may not write
+	// writes it drops lie over it. Memory named unchanging (kRgfxPagesUnchanging,
+	// kRgfxKextFeatureUnchangingPages) is read-only memory the process can never write and no one
+	// else writes, a file's pages on a read-only volume, anonymous memory with a copy pending, or
+	// anonymous memory the process's mapping alone holds (kRgfxPagesSoleHolder,
+	// kRgfxKextFeatureSoleHolderPages), whose pages the kext checks no writable block of its own
+	// covers (the bundle's RgfxFilePages.hpp), wired for reading as read-only memory is, and its
+	// SURFACE_PAGES marked RGFX_SURFACE_PAGES_UNCHANGING too, and
+	// RGFX_SURFACE_PAGES_COPY_ON_WRITE where it is also named so, where the device took
+	// RGFX_FEATURE_UNCHANGING_PAGES (RgfxPagesBlock.hpp); read-only memory not named so may carry
+	// why not (kRgfxPagesWhyShift), which its SURFACE_PAGES carries on where the device took
+	// RGFX_FEATURE_UNCHANGING_PAGES. kIOReturnUnsupported where the device lacks
+	// RGFX_FEATURE_PAGES_BUFFERS or refused the pages, for memory the process may not write
 	// where it lacks RGFX_FEATURE_READ_ONLY_PAGES: the GPU's writes would land in pages the
-	// process cannot write. kIOReturnBadArgument where the range is not mapped in the process;
+	// process cannot write, and for memory named unchanging where it lacks
+	// RGFX_FEATURE_UNCHANGING_PAGES. kIOReturnBadArgument where the range is not mapped in the
+	// process, for memory named writable and unchanging, or copy-on-write and not unchanging, and
+	// for a why with writable or unchanging memory, and for memory named a sole holder's that is
+	// not named unchanging alone; kIOReturnNotPermitted for memory named a sole holder's whose pages
+	// a writable block of the kext's covers, or while a block of writable memory is being made;
 	// kIOReturnNoSpace or kIOReturnNoResources where the region or the kext's table has no room
 	// for the block.
 	kRgfxAccelMethodPagesBlock = 4,
@@ -97,7 +116,8 @@ enum {
 	// 6 is kept for WakeCompletions (kRgfxKextFeatureWakeCompletions).
 	// The answers to the client's deferred pipeline creates (Submit's kRgfxSubmitDeferred) the
 	// device has given (kRgfxKextFeatureDeferredAnswers): in the seqno of one to wait for first
-	// (0: none), up to a minute; struct out, the answers taken, each a whole
+	// (0: none), until it is answered, the device stops or the thread is aborted; struct out, the
+	// answers taken, each a whole
 	// RGFX_EVT_PIPELINE_REFLECTION, in their seqnos' order, as many as fit; out their count.
 	// Returns success whether or not the one waited for came: the answers that did are out all
 	// the same.
@@ -112,12 +132,13 @@ enum {
 	// A pages block over memory of the kext's own (kRgfxKextFeaturePagesChunked;
 	// RgfxPagesBlock.hpp): in the memory's length, a multiple of kRgfxPagesChunk (below); out its address
 	// in the process, the block's region offset and its size. The kext takes the length in
-	// physically contiguous chunks of kRgfxPagesChunk bytes each, zero-filled, maps them into the
-	// process in order, read and write, and makes the block of their runs as PagesBlock makes one
-	// of the process's pages: so a 2 MiB slab is a few runs of the guest's RAM where the
-	// process's own pages are hundreds. The memory is the block's: the process never unmaps it,
-	// and kRgfxAccelMethodFree of the block takes it with the block, unmapped from the process and
-	// freed once the device has answered the block's release, or the client's close.
+	// physically contiguous chunks of kRgfxPagesChunk bytes each, each at a multiple of its bytes
+	// in guest RAM, zero-filled, maps them into the process in order, read and write, and makes the
+	// block of their runs as PagesBlock makes one of the process's pages: so a 2 MiB slab is a few
+	// runs of the guest's RAM where the process's own pages are hundreds. The memory is the
+	// block's: the process never unmaps it, and kRgfxAccelMethodFree of the block takes it with the
+	// block, unmapped from the process and freed once the device has answered the block's release,
+	// or the client's close.
 	// kIOReturnUnsupported as for PagesBlock; kIOReturnBadArgument for a length of no chunks, not a
 	// multiple of one, or past kRgfxPagesChunkedMaxBytes; kIOReturnNoMemory where the kernel has
 	// not that many chunks to give, which the process then takes plain pages for.
@@ -128,9 +149,60 @@ enum {
 	// GPU write (IOSurface::getUnlockSeed, which the Mac's GPU families read: the kext's
 	// RgfxIOSurfaceKPI.hpp), so the two differ while a CPU holds the surface locked for writing.
 	// The bundle reads them for a copy of the surface synced while such a lock was held, which it
-	// syncs again once the unlock seed moves. kIOReturnNotFound where the process holds no such
+	// syncs again once the unlock seed moves, and, where the host took RGFX_FEATURE_SURFACE_REFILL,
+	// for a cached surface a commit named at a new CPU generation, whose device cache it has the
+	// host fill again once the unlock seed moves. kIOReturnNotFound where the process holds no such
 	// surface; kIOReturnUnsupported where IOSurface has no unlock seed to read.
 	kRgfxAccelMethodSurfaceSeeds = 13,
+	// Every CPU's page attribute table, IA32_PAT, which the x86-64 kext reads on each online CPU
+	// itself (kRgfxKextFeatureCpuPats; the kext's RgfxPat.hpp): no input; struct out, inline, a
+	// 64-bit word per CPU number from 0, as many as fit, RGFX_PAT_NONE for a CPU that did not
+	// answer (one offline); out the CPUs that answered, the kernel's CPU count, and the CPUs that
+	// answered with a number past that count, which the struct does not hold. For an
+	// administrator's process alone, as the read stops every CPU for a moment:
+	// kIOReturnNotPrivileged for any other. kIOReturnUnsupported on arm64, which has no PAT.
+	kRgfxAccelMethodCpuPats = 15,
+	// A block of the device's Shared pool for the client's context (kRgfxKextFeaturePool; the
+	// device's RGFX_FEATURE_POOL, design.md, "The Shared pool"): in the bytes asked for; out the
+	// block's address in the process, its offset in the pool and its length, the bytes asked for
+	// rounded up to RGFX_POOL_BLOCK_ALIGN, and, where four outputs are asked for
+	// (kRgfxKextFeaturePoolAddresses), the GPU address the host gave the block, 0 where the
+	// feature word lacks RGFX_FEATURE_POOL_ADDRESSES. The kext posts the context's POOL_TAKE and
+	// waits for its answer however long the host takes, then maps the block into the process,
+	// read and write and write-back, as its own range: every byte of it reads zero, the host's
+	// zeroing at the take. The process names the block by its pool offset (HEAP_OVER_POOL) and
+	// gives it back through PoolGive; the context's close gives back every block it still holds.
+	// kIOReturnUnsupported where the device has no pool; kIOReturnBadArgument for 0 bytes or
+	// past RGFX_POOL_TAKE_MAX, or where the context is not open; kIOReturnNoMemory where the
+	// pool has no room for the block (RGFX_STATUS_REFUSED) or the process got no mapping of it,
+	// the block then given back; kIOReturnNoResources where the kext could not list it.
+	kRgfxAccelMethodPoolTake = 16,
+	// Gives back the client's Shared pool block at the pool offset scalarInput[0], and returns
+	// at once: the block's mapping goes from the process first, and its POOL_GIVE is posted
+	// after every message the process posted before the call. The host takes the block back once
+	// the context's command buffers committed before have finished, and refuses it while an
+	// object it holds (a heap) lies in it: the process destroys its objects over the block first.
+	// kIOReturnNotFound where the client holds no block at that offset.
+	kRgfxAccelMethodPoolGive = 17,
+	// A Private block for the client's context (kRgfxKextFeaturePrivateBlocks; the device's
+	// RGFX_FEATURE_PRIVATE_BLOCKS, design.md, "Private blocks"): in the bytes asked for; out the
+	// block's GPU address and its length, at least the bytes asked for rounded up to
+	// RGFX_PRIVATE_BLOCK_ALIGN. A block is a range of GPU addresses with no memory the process
+	// maps: the process places its Private buffers, its heaps that are not Shared and its Managed
+	// buffers' GPU copies in it, and gives it back through PrivateGive; the context's close gives
+	// back every block it still holds. The kext posts the context's PRIVATE_TAKE and waits for its
+	// answer however long the host takes, and lists no block: the host knows each context's.
+	// kIOReturnUnsupported where the device offers no Private blocks; kIOReturnBadArgument for 0
+	// bytes or past RGFX_PRIVATE_TAKE_MAX, or where the context is not open; kIOReturnNoMemory
+	// where the host had no block for it (RGFX_STATUS_REFUSED).
+	kRgfxAccelMethodPrivateTake = 18,
+	// Gives back the client's Private block at the GPU address scalarInput[0], of the length
+	// scalarInput[1] PrivateTake answered, and returns at once: its PRIVATE_GIVE is posted after
+	// every message the process posted before the call. The host takes the block back once the
+	// context's command buffers committed before have finished, and refuses it while an object it
+	// holds lies in it, and a block the context does not hold: the process destroys its objects in
+	// the block first. kIOReturnUnsupported where the device offers no Private blocks.
+	kRgfxAccelMethodPrivateGive = 22,
 	// A new selector takes the next number design.md's registry gives out.
 };
 
@@ -202,8 +274,9 @@ enum {
 	// Waits for the client's command buffers to complete: in the last count this returned (0
 	// at first); out: the count now. Returns once the count is not the one given, which it
 	// becomes when a completion ring of one of the client's queues holds records the client
-	// has not taken (the device's interrupt, RgfxAccelerator::queueInterrupt). kIOReturnAborted
-	// when the thread is interrupted, kIOReturnNotOpen once the client's context is released.
+	// has not taken (the device's interrupt: RgfxAccelerator::queueFilter, as it arrives, and
+	// queueInterrupt). kIOReturnAborted when the thread is interrupted, kIOReturnNotOpen once the
+	// client's context is released.
 	kRgfxAccelMethodWaitCompletions = 0x107,
 	// The scanout an IOAccel surface of the client's process is drawn into, for a texture over
 	// it: in the surface's id and its buffer (0, the one buffer); out its region offset, its
@@ -263,6 +336,11 @@ static inline int rgfxAccelContextSelector(unsigned selector)
 	case kRgfxAccelMethodPagesBlock:
 	case kRgfxAccelMethodPagesChunked:
 	case kRgfxAccelMethodSurfaceSeeds:
+	case kRgfxAccelMethodCpuPats:
+	case kRgfxAccelMethodPoolTake:
+	case kRgfxAccelMethodPoolGive:
+	case kRgfxAccelMethodPrivateTake:
+	case kRgfxAccelMethodPrivateGive:
 	case kRgfxAccelMethodSubmitBatch:
 	case kRgfxAccelMethodTakeAnswers:
 	case kRgfxAccelMethodSurfaceBlockRelease:
@@ -305,12 +383,37 @@ enum {
 	kRgfxSharedEventMethodImport = 11,
 };
 
-// PagesChunked's (12) chunk, 64 KiB, and the most bytes one call takes, 1 GiB. A 64 KiB run of
-// RAM is one the kernel finds at once, however long the guest has run: measured on an x86-64
-// macOS 26.7.2 guest of 8 GiB on the Radeon 780M host, 4,096 such chunks in a row each took
-// 0.033 ms, and 0.036 ms once 978 MiB of 4 KiB pages had been taken, none longer than 0.74 ms,
-// none refused. Of 128 runs of 2 MiB asked, it gave 28 on the quiet guest and 16 once memory had
-// been taken, the slowest in 264 ms.
+// How the process maps the memory of a PagesBlock (4), its third scalar in: writable; unchanging,
+// read-only memory the process can never write and no one else writes, mapped with no write in
+// the mapping's maximum protection, a file's pages on a read-only volume, anonymous memory with a
+// copy pending, or anonymous memory the process's mapping alone holds
+// (kRgfxKextFeatureUnchangingPages; never with kRgfxPagesWritable);
+// copy-on-write, which only unchanging memory is named, where the process maps the file's pages
+// private or the anonymous memory with a copy pending; a sole holder's, which only unchanging
+// memory not named copy-on-write is named (kRgfxKextFeatureSoleHolderPages), where the process's
+// mapping alone holds the anonymous memory, the kext then making the block only where no writable
+// block of its own covers a page of it (RgfxPagesBlock.hpp); and for read-only memory not named
+// unchanging, in the bits from
+// kRgfxPagesWhyShift (kRgfxPagesWhyMask), why not: one of the wire's RGFX_PAGES_WHY_* values, a
+// diagnostic the block's SURFACE_PAGES carries to the host (RGFX_SURFACE_PAGES_WHY_SHIFT).
+enum {
+	kRgfxPagesWritable = 1 << 0,
+	kRgfxPagesUnchanging = 1 << 1,
+	kRgfxPagesCopyOnWrite = 1 << 2,
+	kRgfxPagesSoleHolder = 1 << 3,
+	kRgfxPagesHowBits =
+	    kRgfxPagesWritable | kRgfxPagesUnchanging | kRgfxPagesCopyOnWrite | kRgfxPagesSoleHolder,
+	kRgfxPagesWhyShift = 8,
+	kRgfxPagesWhyMask = 0xf << kRgfxPagesWhyShift,
+};
+
+// PagesChunked's (12) chunk, 64 KiB, each at a multiple of 64 KiB of guest RAM
+// (RgfxPagesBlock.hpp, kRgfxPagesChunkMask), and the most bytes one call takes, 1 GiB. A 64 KiB
+// run of RAM is one the kernel finds at once, however long the guest has run: measured on an
+// x86-64 macOS 26.7.2 guest of 8 GiB on the Radeon 780M host, with chunks at any multiple of
+// 4 KiB, 4,096 such chunks in a row each took 0.033 ms, and 0.036 ms once 978 MiB of 4 KiB pages
+// had been taken, none longer than 0.74 ms, none refused. Of 128 runs of 2 MiB asked, it gave 28
+// on the quiet guest and 16 once memory had been taken, the slowest in 264 ms.
 enum {
 	kRgfxPagesChunk = 0x10000,
 	kRgfxPagesChunkedMaxBytes = 0x40000000,
@@ -366,6 +469,32 @@ enum {
 	kRgfxKextFeatureQueuePublish = 1 << 11,
 	// OpenContext's (0x100) seventh output, the context's doorbell page in the process.
 	kRgfxKextFeatureDoorbellPage = 1 << 12,
+	// CpuPats, 15.
+	kRgfxKextFeatureCpuPats = 1 << 13,
+	// Every block Alloc (0x101) gives, and every new block SurfaceBlock (0x109) makes, reads zero
+	// over every byte the process's window maps of it, whatever its last holder, of any context,
+	// left there (the kext's RgfxBlockZero.hpp).
+	kRgfxKextFeatureZeroedBlocks = 1 << 14,
+	// PoolTake, 16, and PoolGive, 17, which the bundle uses where the feature word holds
+	// RGFX_FEATURE_POOL too; the x86-64 and arm64e kexts.
+	kRgfxKextFeaturePool = 1 << 15,
+	// PoolTake's (16) fourth output, the block's GPU address, which the bundle asks for where the
+	// feature word holds RGFX_FEATURE_POOL_ADDRESSES too; the x86-64 and arm64e kexts.
+	kRgfxKextFeaturePoolAddresses = 1 << 16,
+	// PrivateTake, 18, and PrivateGive, 22, which the bundle uses where the feature word holds
+	// RGFX_FEATURE_PRIVATE_BLOCKS too; the x86-64 and arm64e kexts.
+	kRgfxKextFeaturePrivateBlocks = 1 << 17,
+	// PagesBlock's (4) third output, the GPU address the device gave the block's view, which the
+	// bundle asks for where the feature word holds RGFX_FEATURE_IMPORT_ADDRESSES too; the x86-64
+	// and arm64e kexts.
+	kRgfxKextFeatureImportAddresses = 1 << 18,
+	// PagesBlock's (4) memory named unchanging (kRgfxPagesUnchanging, kRgfxPagesCopyOnWrite),
+	// which the bundle names where the feature word holds RGFX_FEATURE_UNCHANGING_PAGES too; the
+	// x86-64 and arm64e kexts.
+	kRgfxKextFeatureUnchangingPages = 1 << 19,
+	// PagesBlock's (4) memory named a sole holder's (kRgfxPagesSoleHolder), which the bundle names
+	// where it names memory unchanging; the x86-64 and arm64e kexts.
+	kRgfxKextFeatureSoleHolderPages = 1 << 20,
 };
 
 // Where a cached block's header holds its surface's CPU generation, a 64-bit count the kext

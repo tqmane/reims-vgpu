@@ -2,29 +2,34 @@
 //!
 //! The process-wide state (the serial number set, the latest IOSurface host device) lives in one
 //! platform instance (D17), so every public constructor goes through the process's: [`platform`],
-//! one `VulkanPlatform` per process, made on first use. Making it installs the aborting panic hook
-//! first (6.5), then the stderr logger if `REIMS_VGPU_LOG` asks for it
+//! one `RtPlatform` per process, made on first use. Making it installs the aborting panic hook
+//! first (6.5), and on Windows the handler whose lines name a fault's module and offset
+//! (`faults.rs`), then the stderr logger if `REIMS_VGPU_LOG` asks for it
 //! (`reims_vgpu_vulkan::core::logging::init`). Every function of the C API installs the hook too, before
 //! its body runs, since some make no platform.
 
 use std::sync::{Arc, Once, OnceLock};
 
-use reims_vgpu_vulkan::VulkanPlatform;
+use reims_vgpu_vulkan::RtPlatform;
 use reims_vgpu_vulkan::core::rt::is_our_thread;
 
-static PLATFORM: OnceLock<Arc<VulkanPlatform>> = OnceLock::new();
+static PLATFORM: OnceLock<Arc<RtPlatform>> = OnceLock::new();
 static HOOK: Once = Once::new();
 
 /// The process's platform (D17), made on first use: the panic hook first, the logger, then one
-/// `VulkanPlatform`.
-pub fn platform() -> Arc<VulkanPlatform> {
-    PLATFORM
+/// `RtPlatform`.
+pub fn platform() -> Arc<RtPlatform> {
+    let platform = PLATFORM
         .get_or_init(|| {
             install_panic_hook();
             reims_vgpu_vulkan::core::logging::init();
-            Arc::new(VulkanPlatform::new())
+            Arc::new(RtPlatform::new())
         })
-        .clone()
+        .clone();
+    // A unit test's process lets go of the device as the test's thread ends (`rt_test_end`).
+    #[cfg(all(test, unix))]
+    crate::rt_test_end::process_platform(&platform);
+    platform
 }
 
 /// The line the hook writes before it aborts.
@@ -40,8 +45,13 @@ pub(crate) fn hook_message(info: &dyn std::fmt::Display) -> String {
 /// graphics lane's ops) it is refused as a death there is: the line is written, and the panic
 /// unwinds to the scope, which refuses the op (`reims_vgpu_vulkan::core::raise::refusals`, "Panics"). A
 /// panic anywhere else is the host's own, and goes to the previous hook.
+///
+/// On Windows it adds, with the hook, the exception handler whose lines name a fault's module
+/// and offset (`faults.rs`): a fault anywhere in the process, the host's or a driver's too.
 pub fn install_panic_hook() {
     HOOK.call_once(|| {
+        #[cfg(all(windows, target_arch = "x86_64"))]
+        crate::faults::install();
         let previous = std::panic::take_hook();
         std::panic::set_hook(Box::new(move |info| {
             if is_our_thread() {
@@ -63,13 +73,13 @@ mod tests {
 
     use std::process::Command;
 
-    use reims_vgpu_vulkan::core::testkit::death::exit_signal;
+    use reims_vgpu_vulkan::core::testkit::death::{exit_signal, no_core_at_spawn};
 
     use super::*;
 
-    /// Re-runs this test binary on one test with `var` set.
+    /// Re-runs this test binary on one test with `var` set, leaving no core should it die.
     fn child(test: &str, var: &str) -> std::process::Output {
-        Command::new(std::env::current_exe().unwrap())
+        no_core_at_spawn(&mut Command::new(std::env::current_exe().unwrap()))
             .args(["--exact", test, "--nocapture", "--test-threads=1"])
             .env(var, "1")
             .output()

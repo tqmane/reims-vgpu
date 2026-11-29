@@ -121,9 +121,22 @@ NS_ASSUME_NONNULL_BEGIN
 /// one: such a buffer then completes with an out-of-memory error.
 @property(nonatomic, nullable) RgfxRegion *region;
 
-/// The device's slabs (borrowed) the queue's upload chunks are Shared buffers of (RgfxUploads.h).
+/// The device's slabs (borrowed) the queue's upload chunks are buffers of (RgfxUploads.h).
 /// Null in a unit test without them: the chunks are then blocks of the region.
 @property(nonatomic, nullable) RgfxSlabs *slabs;
+
+/// Whether the queue's upload chunks are Managed buffers, whose bytes each commit tells the host
+/// (RgfxUploads.h): where the device keeps a GPU copy of a Managed buffer, which it answers
+/// hasUnifiedMemory NO for. Set before the queue's first command buffer; NO by default, Shared
+/// chunks.
+@property(nonatomic) BOOL uploadsManaged;
+
+/// Whether its command buffers name the bytes their encoders wrote in its Managed upload chunks
+/// in their own streams (RGFX_OP_UPLOADS_WRITTEN), which the host carries out as it begins each,
+/// where the device's word holds RGFX_FEATURE_UPLOADS_WRITTEN; else each commit tells them with a
+/// didModifyRange: of each chunk, a range message on the control ring (RgfxUploads.h). Meaningful
+/// only with uploadsManaged; NO by default.
+@property(nonatomic) BOOL uploadsWritten;
 
 /// Whether a command buffer of it that commitAndWaitUntilSubmitted commits, or that it commits
 /// once one of its buffers has presented a drawable, asks the host for its submission
@@ -235,6 +248,20 @@ NS_ASSUME_NONNULL_BEGIN
                           luma:(id<MTLTexture>)luma
                         chroma:(id<MTLTexture>)chroma
                     outputRows:(uint32_t)outputRows;
+
+/// Encodes the buffer's one encoder, a video encoder on the encode session `session`, of `codec`
+/// (RGFX_VIDEO_CODEC_*), holding one encode (RGFX_OP_VIDEO_ENCODE_H264 or _H265, `body`, its
+/// texture and buffer ids filled here): of the source surface `luma` and `chroma` lie over, which
+/// the buffer reads, into `output`, which it writes, the access unit at `body`'s bitstream_offset
+/// and the result at its result_offset; after the settings at `settings` where they changed (null
+/// for none). The video driver's (RgfxVideoChannel.hpp).
+- (void)rgfxEncodeVideoSession:(uint64_t)session
+                         codec:(uint32_t)codec
+                        encode:(RgfxVideoOpEncode)body
+                      settings:(nullable const RgfxVideoEncodeSettings *)settings
+                          luma:(id<MTLTexture>)luma
+                        chroma:(id<MTLTexture>)chroma
+                        output:(id<MTLBuffer>)output;
 
 @end
 

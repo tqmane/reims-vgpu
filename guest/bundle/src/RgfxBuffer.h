@@ -133,10 +133,17 @@ static inline BOOL RgfxMakesNoResourceOf(MTLResourceOptions options)
 /// vm_allocate'd, read-only, or a shared or private file mapping, and two buffers over the same
 /// or overlapping bytes. Nil for a length of 0 and for a range not wholly mapped; Private
 /// storage fails an assertion, where this answers nil. Nil also where no slab has room.
+///
+/// Nil for a length past `maxLength` (the device's maxBufferLength; 0 holds none back), sending
+/// nothing, as the Intel 630 under macOS 26.7.1 answers: made at its maxBufferLength, nil one byte
+/// and one page past it, its process going on (oracle_errors bounds, nocopy.L+1 and nocopy.L+P;
+/// the AMD 5300M makes both). The host refuses such a buffer (BUFFER_OVER_PAGES), so the app
+/// would hold one whose command buffers' uses the host drops.
 + (nullable instancetype)bufferWithBytesNoCopy:(nullable void *)pointer
                                         length:(NSUInteger)length
                                        options:(MTLResourceOptions)options
                                    deallocator:(nullable void (^)(void *_Nullable, NSUInteger))deallocator
+                                     maxLength:(NSUInteger)maxLength
                                         region:(nullable RgfxRegion *)region
                                          slabs:(nullable RgfxSlabs *)slabs
                                         device:(nullable id<MTLDevice>)device
@@ -150,6 +157,12 @@ static inline BOOL RgfxMakesNoResourceOf(MTLResourceOptions options)
 /// Whether the buffer lies over the caller's bytes (bufferWithBytesNoCopy), whose memory past
 /// the length is the caller's own.
 - (BOOL)rgfxOverCallerBytes;
+
+/// The id a didModifyRange: of the buffer names to the host where it names one with nothing to
+/// do first: a Managed buffer whose CPU copy is the device's memory, neither pages of its own
+/// (the host holds none of it) nor app memory a shadow copies in. 0 for any other, whose
+/// didModifyRange: tells the host what it must, or nothing.
+- (uint64_t)rgfxRangeObjId;
 
 /// Designated initialiser: wraps an already-created host buffer. `objId` and
 /// `gpuAddress` are the guest-picked values the create returned; `length` and

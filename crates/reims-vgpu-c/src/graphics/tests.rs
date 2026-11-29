@@ -22,6 +22,11 @@ fn callbacks() -> RvgGraphicsCallbacks {
         cursor_move: None,
         route_doorbell: None,
         route_doorbell_page: None,
+        cursor_glyph_at: None,
+        cursor_show_at: None,
+        cursor_move_at: None,
+        pool_add: None,
+        pool_remove: None,
     }
 }
 
@@ -34,6 +39,10 @@ fn config(callbacks: &RvgGraphicsCallbacks) -> RvgGraphicsDeviceConfig {
         memory_files: std::ptr::null(),
         guest_arch: RVG_GUEST_ARCH_X86_64,
         doorbell_pages: 0,
+        display_count: 0,
+        display_windows: std::ptr::null(),
+        pool_physical_address: 0,
+        pool_physical_length: 0,
     }
 }
 
@@ -137,14 +146,14 @@ fn refused_graphics_configs() {
             rvg_graphics_device_create(&c, &mut device),
             RVG_ERR_INVALID_ARGUMENT
         );
-        let mut big = [0u8; 64];
+        let mut big = [0u8; 96];
         std::ptr::copy_nonoverlapping(
             std::ptr::from_ref(&config(&cb)).cast::<u8>(),
             big.as_mut_ptr(),
             size_of::<RvgGraphicsDeviceConfig>(),
         );
-        big[0] = 64;
-        big[60] = 1;
+        big[0] = 96;
+        big[88] = 1;
         assert_eq!(
             rvg_graphics_device_create(big.as_ptr().cast(), &mut device),
             RVG_ERR_UNSUPPORTED
@@ -285,6 +294,114 @@ fn the_doorbell_pages_the_host_maps_decide_the_feature() {
         unsafe { rvg_graphics_device_create(&c, &mut device) },
         RVG_ERR_INVALID_ARGUMENT
     );
+}
+
+/// `MULTI_DISPLAY`, `FEATURES_HI` bit 16, read from a device made from `c`, with what reading
+/// each display and one past them answers.
+fn displays_of(c: &RvgGraphicsDeviceConfig) -> (bool, Vec<(RvgStatus, u32, u32)>, RvgDisplayCoord) {
+    const MULTI_DISPLAY: u32 = 1 << 16;
+    let mut device = std::ptr::null_mut();
+    // SAFETY: a live config and out-pointer; then a live device, its reads given NULL buffers
+    // and writable sizes, released.
+    unsafe {
+        assert_eq!(rvg_graphics_device_create(c, &mut device), RVG_OK);
+        let hi = rvg_graphics_device_mmio_read(device, 0x00c);
+        let reads = (0..=RVG_GRAPHICS_DISPLAYS_MAX)
+            .map(|display| {
+                let (mut width, mut height) = (7, 7);
+                let status = rvg_graphics_device_read_display_at(
+                    device,
+                    display,
+                    std::ptr::null_mut(),
+                    0,
+                    &mut width,
+                    &mut height,
+                );
+                (status, width, height)
+            })
+            .collect();
+        let past = rvg_graphics_device_cursor_position_at(device, RVG_GRAPHICS_DISPLAYS_MAX);
+        rvg_graphics_device_release(device);
+        (hi & MULTI_DISPLAY != 0, reads, past)
+    }
+}
+
+/// A config's `display_count` makes that many displays, 0 and 1 one, as a config whose
+/// `struct_size` ends before the field: two or more offer `MULTI_DISPLAY`, and each display reads
+/// back at its mode, 1920 x 1080 with no window, where a display past them is refused with a
+/// size of 0 x 0 and its cursor at (0, 0); a callback table whose `struct_size` ends before
+/// `cursor_glyph_at` is taken
+#[test]
+fn the_display_count_makes_the_displays() {
+    let cb = RvgGraphicsCallbacks {
+        struct_size: std::mem::offset_of!(RvgGraphicsCallbacks, cursor_glyph_at) as u32,
+        destroy: None,
+        ..callbacks()
+    };
+    let shown = (RVG_ERR_INVALID_ARGUMENT, 1920, 1080);
+    let past = (RVG_ERR_INVALID_ARGUMENT, 0, 0);
+    let mut c = config(&cb);
+    for count in 0..=RVG_GRAPHICS_DISPLAYS_MAX {
+        c.display_count = count;
+        let (multi, reads, cursor) = displays_of(&c);
+        let made = count.max(1) as usize;
+        assert_eq!(multi, made > 1, "{count} displays");
+        assert!(
+            reads[..made].iter().all(|r| *r == shown),
+            "{count}: {reads:?}"
+        );
+        assert!(
+            reads[made..].iter().all(|r| *r == past),
+            "{count}: {reads:?}"
+        );
+        assert_eq!(cursor, RvgDisplayCoord { x: 0, y: 0 });
+    }
+    // A host built before the field reads one display whatever lies past its size.
+    c.display_count = 3;
+    c.struct_size = std::mem::offset_of!(RvgGraphicsDeviceConfig, display_count) as u32;
+    let (multi, reads, _) = displays_of(&c);
+    assert!(!multi);
+    assert_eq!(reads[1], past);
+}
+
+/// A display count past `RVG_GRAPHICS_DISPLAYS_MAX`, and display windows not given exactly where
+/// display 0's window is, are refused once the tables are the library's, running their destroys
+#[test]
+fn refused_display_configs() {
+    let cb = callbacks();
+    let window = RvgWindowConfig {
+        struct_size: size_of::<RvgWindowConfig>() as u32,
+        callbacks: std::ptr::null(),
+        mode_width: 0,
+        mode_height: 0,
+    };
+    let one: [*const RvgWindowConfig; 1] = [&window];
+    let none: [*const RvgWindowConfig; 1] = [std::ptr::null()];
+    let refused = |c: &RvgGraphicsDeviceConfig| {
+        let mut device = std::ptr::null_mut();
+        let before = DESTROYS.load(Ordering::SeqCst);
+        // SAFETY: a live config and out-pointer.
+        let status = unsafe { rvg_graphics_device_create(c, &mut device) };
+        assert!(device.is_null());
+        (status, DESTROYS.load(Ordering::SeqCst) - before)
+    };
+    let mut c = config(&cb);
+    c.display_count = RVG_GRAPHICS_DISPLAYS_MAX + 1;
+    assert_eq!(refused(&c), (RVG_ERR_INVALID_ARGUMENT, 1));
+    // Windows of displays 1 and up with no window of display 0's.
+    c.display_count = 2;
+    c.display_windows = one.as_ptr();
+    assert_eq!(refused(&c), (RVG_ERR_INVALID_ARGUMENT, 1));
+    // Display 0's window with none of display 1's, or a NULL one.
+    c.window = &window;
+    c.display_windows = std::ptr::null();
+    assert_eq!(refused(&c), (RVG_ERR_INVALID_ARGUMENT, 1));
+    c.display_windows = none.as_ptr();
+    assert_eq!(refused(&c), (RVG_ERR_INVALID_ARGUMENT, 1));
+    // Windows given for a device of one display.
+    c.display_count = 1;
+    c.display_windows = one.as_ptr();
+    assert_eq!(refused(&c), (RVG_ERR_INVALID_ARGUMENT, 1));
 }
 
 static MOVES: AtomicUsize = AtomicUsize::new(0);
@@ -428,4 +545,183 @@ fn command_buffer_copy_cost() {
             100.0 * (two - one) / two
         );
     }
+}
+
+/// What the pool's host callbacks were asked, for [`a_pool_s_pieces_reach_the_host_and_back`].
+static POOL_ASKS: parking_lot::Mutex<Vec<(bool, u64, u64)>> = parking_lot::Mutex::new(Vec::new());
+
+unsafe extern "C-unwind" fn pool_add(
+    _ctx: *mut c_void,
+    physical_address: u64,
+    host_address: *mut c_void,
+    length: u64,
+) {
+    assert!(!host_address.is_null());
+    POOL_ASKS.lock().push((true, physical_address, length));
+}
+
+unsafe extern "C-unwind" fn pool_remove(_ctx: *mut c_void, physical_address: u64, length: u64) {
+    POOL_ASKS.lock().push((false, physical_address, length));
+}
+
+/// A pool needs both of its callbacks and a range of whole 2 MiB; a device without one refuses
+/// the pool's calls and answers no range; a device with one takes as much of the range as the
+/// GPU's memory heaps hold, in whole 2 MiB, at most all of it, grows on the host's ask, on its
+/// pool thread, takes the host's word that it added the piece once, and its removal; a config of
+/// the fourth version, whose `struct_size` ends before the pool's fields, has no pool whatever
+/// lies past its size
+#[test]
+fn a_pool_s_pieces_reach_the_host_and_back() {
+    const BASE: u64 = 52 << 30;
+    let plain = RvgGraphicsCallbacks {
+        destroy: None,
+        ..callbacks()
+    };
+    let with_pool = RvgGraphicsCallbacks {
+        pool_add: Some(pool_add),
+        pool_remove: Some(pool_remove),
+        ..plain
+    };
+    let mut device = std::ptr::null_mut();
+    // SAFETY: live configs and out-pointers; then live devices, released.
+    unsafe {
+        for (cb, address, length) in [
+            (&plain, BASE, 64 << 30),
+            (&with_pool, BASE + 4096, 64 << 30),
+            (&with_pool, BASE, (64 << 30) + 4096),
+            (&with_pool, BASE, 0),
+        ] {
+            let c = RvgGraphicsDeviceConfig {
+                pool_physical_address: address,
+                pool_physical_length: length,
+                ..config(cb)
+            };
+            assert_eq!(
+                rvg_graphics_device_create(&c, &mut device),
+                RVG_ERR_INVALID_ARGUMENT,
+                "{address:#x} {length:#x}"
+            );
+        }
+        // The fourth version: no pool, whatever its fields hold.
+        let c = RvgGraphicsDeviceConfig {
+            struct_size: std::mem::offset_of!(RvgGraphicsDeviceConfig, pool_physical_address)
+                as u32,
+            pool_physical_address: BASE,
+            pool_physical_length: 64 << 30,
+            ..config(&plain)
+        };
+        assert_eq!(rvg_graphics_device_create(&c, &mut device), RVG_OK);
+        assert_eq!(
+            rvg_graphics_device_pool_grow(device, 1),
+            RVG_ERR_INVALID_ARGUMENT
+        );
+        assert_eq!(
+            rvg_graphics_device_pool_added(device, BASE),
+            RVG_ERR_INVALID_ARGUMENT
+        );
+        let mut length = 1;
+        assert_eq!(rvg_graphics_device_pool_range(device, &mut length), 0);
+        assert_eq!(length, 0);
+        rvg_graphics_device_release(device);
+
+        // 2 MiB, less than any GPU's memory heaps: all of it.
+        let c = RvgGraphicsDeviceConfig {
+            pool_physical_address: BASE,
+            pool_physical_length: 2 << 20,
+            ..config(&with_pool)
+        };
+        assert_eq!(rvg_graphics_device_create(&c, &mut device), RVG_OK);
+        assert_eq!(rvg_graphics_device_pool_range(device, &mut length), BASE);
+        assert_eq!(length, 2 << 20);
+        rvg_graphics_device_release(device);
+
+        // 1 TiB, more than any GPU's memory heaps: the heaps', in whole 2 MiB.
+        const ROOM: u64 = 1 << 40;
+        let c = RvgGraphicsDeviceConfig {
+            pool_physical_address: BASE,
+            pool_physical_length: ROOM,
+            ..config(&with_pool)
+        };
+        assert_eq!(rvg_graphics_device_create(&c, &mut device), RVG_OK);
+        assert_eq!(
+            rvg_graphics_device_pool_range(device, std::ptr::null_mut()),
+            BASE
+        );
+        assert_eq!(rvg_graphics_device_pool_range(device, &mut length), BASE);
+        assert!(length > 0 && length < ROOM, "{length:#x}");
+        assert_eq!(length % (2 << 20), 0, "{length:#x}");
+        assert_eq!(
+            rvg_graphics_device_pool_grow(device, 0),
+            RVG_ERR_INVALID_ARGUMENT
+        );
+        assert_eq!(rvg_graphics_device_pool_grow(device, 1), RVG_OK);
+        for _ in 0..10_000 {
+            if !POOL_ASKS.lock().is_empty() {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(1));
+        }
+        assert_eq!(*POOL_ASKS.lock(), [(true, BASE, reims_vgpu::BLOCK_LEN)]);
+        assert_eq!(rvg_graphics_device_pool_added(device, BASE), RVG_OK);
+        assert_eq!(
+            rvg_graphics_device_pool_added(device, BASE),
+            RVG_ERR_INVALID_ARGUMENT
+        );
+        assert_eq!(
+            rvg_graphics_device_pool_removed(device, BASE + reims_vgpu::BLOCK_LEN),
+            RVG_ERR_INVALID_ARGUMENT
+        );
+        // The host removes its pieces before the release, and the release asks it nothing.
+        assert_eq!(rvg_graphics_device_pool_removed(device, BASE), RVG_OK);
+        rvg_graphics_device_release(device);
+    }
+    assert_eq!(POOL_ASKS.lock().len(), 1);
+}
+
+/// The quiesce ahead of the exit takes no handle: on a platform with nothing on a GPU it answers
+/// true, whatever its bound, and again at a second call
+#[test]
+fn a_quiesce_ahead_of_the_exit_with_nothing_to_stop_answers_true() {
+    assert!(rvg_quiesce_for_exit(0));
+    assert!(rvg_quiesce_for_exit(5_000));
+}
+
+/// The write of the counts takes no handle and writes the process's degradation counts on stderr
+/// before it returns, again only where they changed since: in a child, since the counts are the
+/// process's
+#[test]
+fn a_write_of_the_counts_writes_their_line_before_it_returns() {
+    const CODE: &str = "test-c-api-write-counts";
+    const CHILD: &str = "RVG_WRITE_COUNTS_CHILD";
+    if std::env::var_os(CHILD).is_some() {
+        reims_vgpu_vulkan::answer::count_kind(CODE);
+        rvg_write_counts();
+        eprintln!("first write returned");
+        rvg_write_counts();
+        eprintln!("second write returned");
+        reims_vgpu_vulkan::answer::count_kind(CODE);
+        rvg_write_counts();
+        eprintln!("third write returned");
+        return;
+    }
+    let test = "graphics::tests::a_write_of_the_counts_writes_their_line_before_it_returns";
+    let out = std::process::Command::new(std::env::current_exe().unwrap())
+        .args(["--exact", test, "--nocapture", "--test-threads=1"])
+        .env(CHILD, "1")
+        .output()
+        .unwrap();
+    assert!(out.status.success(), "{out:?}");
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    let seen: Vec<&str> = (stderr.lines())
+        .filter(|l| l.starts_with("reims-vgpu: degradation counts:") || l.ends_with("returned"))
+        .collect();
+    let counted = |l: &str, n: u64| l.contains(&format!("{CODE} {n}"));
+    assert!(
+        matches!(
+            seen[..],
+            [one, "first write returned", "second write returned", two, "third write returned"]
+                if counted(one, 1) && counted(two, 2)
+        ),
+        "{stderr}"
+    );
 }

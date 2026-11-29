@@ -17,6 +17,15 @@
 //! submit a picture after its first: then it is destroyed, its close
 //! followed on the VCN by that picture. radeonsi's VCN hangs otherwise
 //! ([`super`]'s docs).
+//!
+//! A picture's input ([`Input`]) is a surface of the session's pool, which
+//! an upload wrote or another device wrote through its export, or a surface
+//! imported over the caller's memory ([`super::super::target::Target`]),
+//! which another device wrote: the picture is coded from it as from one of
+//! the pool's, though the context was not made with it. A stalled picture's
+//! imported input is kept with its session, as the GPU may read it still.
+
+use std::sync::Arc;
 
 use crate::core::runtime::MonoTime;
 use crate::core::sync::Mutex;
@@ -24,7 +33,9 @@ use crate::core::sync::Mutex;
 use super::super::buffer::{Buffer, render_picture};
 use super::super::caps::{Config, Context, Entrypoint, Profile};
 use super::super::display::{Display, Error, check};
+use super::super::export::{SurfaceExport, export_for_write};
 use super::super::ffi::{self, encode as enc};
+use super::super::target::Target;
 use super::super::wait::{self, Work};
 use super::params;
 use super::surfaces::{Lent, Pool, UploadMethod, Uploader};
@@ -67,6 +78,11 @@ struct Session {
     /// The references held, by number.
     references: Vec<(u64, Lent)>,
     uploader: Uploader,
+    /// The input surfaces' sizes, the coded size.
+    coded_size: (u32, u32),
+    /// The input surfaces exported for another device to write a frame into, each once, at its
+    /// first lend so ([`VaAccelerator::lend_input`]).
+    exports: Vec<(ffi::VASurfaceID, Arc<SurfaceExport>)>,
     /// From [`StreamParams`].
     b_frames: u32,
     intra_period: u32,
@@ -82,6 +98,31 @@ struct Session {
 impl Session {
     fn context_id(&self) -> ffi::VAContextID {
         self.context.as_ref().map_or(ffi::VA_INVALID_ID, |c| c.id)
+    }
+}
+
+/// The surface a picture is coded from (module docs).
+pub(crate) enum Input {
+    /// A surface of the session's pool, uploaded into or lent ([`VaAccelerator::lend_input`]).
+    Lent(Lent),
+    /// A surface imported over the caller's memory, written by another device.
+    Imported(Target),
+}
+
+impl Input {
+    fn id(&self) -> ffi::VASurfaceID {
+        match self {
+            Input::Lent(lent) => lent.id(),
+            Input::Imported(target) => target.id(),
+        }
+    }
+
+    /// The imported surface, which a stalled picture's session keeps.
+    fn imported(&self) -> Option<Target> {
+        match self {
+            Input::Lent(_) => None,
+            Input::Imported(target) => Some(target.clone()),
+        }
     }
 }
 
@@ -126,10 +167,10 @@ impl VaAccelerator {
     }
 
     /// Stalls the encoder, the GPU not having finished `what` by its
-    /// deadline, and keeps the session, with the picture's reconstruction,
-    /// until the GPU is done with the picture's coded buffer and the
-    /// display's call thread with what it has.
-    fn stall(&mut self, what: &str, reconstructed: Option<Lent>) {
+    /// deadline, and keeps the session, with the picture's reconstruction and
+    /// its imported input, until the GPU is done with the picture's coded
+    /// buffer and the display's call thread with what it has.
+    fn stall(&mut self, what: &str, reconstructed: Option<Lent>, imported: Option<Target>) {
         self.stalled = Some(what.to_owned());
         if let Some(session) = self.session.take() {
             let works = vec![Work::Buffer(session.coded_buffer), Work::Calls];
@@ -137,9 +178,13 @@ impl VaAccelerator {
                 &self.display,
                 "a stalled encoder's session",
                 works,
-                (reconstructed, session),
+                (reconstructed, imported, session),
             );
         }
+    }
+
+    pub(crate) fn display(&self) -> &Display {
+        &self.display
     }
 
     pub(crate) fn profile(&self) -> Profile {
@@ -156,6 +201,23 @@ impl VaAccelerator {
 
     pub(crate) fn upload_method(&self) -> Option<UploadMethod> {
         self.session.as_ref().and_then(|s| s.uploader.method())
+    }
+
+    /// A free input surface of the coded size, for another device to write a frame into, with its
+    /// memory as dma-bufs, which it keeps while its pool lives: each surface is exported once.
+    pub(crate) fn lend_input(&mut self) -> Result<(Lent, Arc<SurfaceExport>), Error> {
+        self.unstalled()?;
+        let session = self.session.as_mut().ok_or_else(|| {
+            Error::Unsupported("a surface lent before the stream is configured".into())
+        })?;
+        let surface = session.inputs.get()?;
+        let id = surface.id();
+        if let Some((_, export)) = session.exports.iter().find(|(s, _)| *s == id) {
+            return Ok((surface, Arc::clone(export)));
+        }
+        let export = Arc::new(export_for_write(&self.display, id, session.coded_size)?);
+        session.exports.push((id, Arc::clone(&export)));
+        Ok((surface, export))
     }
 
     pub(crate) fn force_upload_method(&mut self, method: UploadMethod) {
@@ -202,7 +264,7 @@ impl Drop for VaAccelerator {
 }
 
 impl Accelerator for VaAccelerator {
-    type Input = Lent;
+    type Input = Input;
     type Error = Error;
 
     fn configure(&mut self, stream: &StreamParams<'_>) -> Result<(), Error> {
@@ -279,6 +341,8 @@ impl Accelerator for VaAccelerator {
             reconstructed,
             references: Vec::new(),
             uploader,
+            coded_size: (width, height),
+            exports: Vec::new(),
             b_frames: stream.b_frames,
             intra_period: stream.intra_period,
             picture_qp: stream.picture_qp,
@@ -288,24 +352,24 @@ impl Accelerator for VaAccelerator {
         Ok(())
     }
 
-    fn upload(&mut self, frame: &InputFrame<'_>) -> Result<Lent, Error> {
+    fn upload(&mut self, frame: &InputFrame<'_>) -> Result<Input, Error> {
         self.unstalled()?;
         let session = self.session.as_mut().ok_or_else(|| {
             Error::Unsupported("uploading before the stream is configured".into())
         })?;
         let surface = session.inputs.get()?;
         match session.uploader.upload(frame, &surface) {
-            Ok(()) => Ok(surface),
+            Ok(()) => Ok(Input::Lent(surface)),
             Err(Error::Stalled(what)) => {
                 drop(surface);
-                self.stall(&what, None);
+                self.stall(&what, None, None);
                 Err(Error::Stalled(what))
             }
             Err(error) => Err(error),
         }
     }
 
-    fn encode(&mut self, input: &Lent, p: &PictureParams<'_>) -> Result<Vec<u8>, Error> {
+    fn encode(&mut self, input: &Input, p: &PictureParams<'_>) -> Result<Vec<u8>, Error> {
         self.unstalled()?;
         let session = self
             .session
@@ -337,7 +401,7 @@ impl Accelerator for VaAccelerator {
                 Ok(coded)
             }
             Err(Error::Stalled(what)) => {
-                self.stall(&what, Some(reconstructed));
+                self.stall(&what, Some(reconstructed), input.imported());
                 Err(Error::Stalled(what))
             }
             Err(error) => Err(error),
@@ -365,7 +429,7 @@ fn code_picture(
     display: &Display,
     session: &Session,
     packed_headers: u32,
-    input: &Lent,
+    input: &Input,
     p: &PictureParams<'_>,
     reconstructed: &Lent,
 ) -> Result<Vec<u8>, Error> {

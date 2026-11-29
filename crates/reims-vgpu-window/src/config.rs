@@ -66,7 +66,8 @@ pub enum MomentumPhase {
 pub struct ScrollEvent {
     /// The distance up (away from the person), in 1/256 of the host's point: the device's own
     /// direction, so the guest's scrolling setting applies. A notched wheel's event is its lines
-    /// at 10 points each.
+    /// at 10 points each, and so is every event of a host that reports lines (SDL's, on Linux
+    /// and Windows).
     pub dy: i32,
     /// The distance left, as `dy`.
     pub dx: i32,
@@ -84,8 +85,78 @@ pub type ScrollFn = Arc<dyn Fn(ScrollEvent) + Send + Sync>;
 /// `(usage, down)`: a key of the USB HID keyboard page (0x07) went down or up. The guest's own
 /// key repeat applies: a held key is one down.
 pub type KeyFn = Arc<dyn Fn(u16, bool) + Send + Sync>;
-/// The person closed the window, or chose Quit: the host ends the VM.
+/// The person closed the window, or chose Quit, and chose Turn Off at the question the window asks
+/// first (`crate::close`): the host ends the VM.
 pub type CloseFn = Arc<dyn Fn() + Send + Sync>;
+
+/// Where a window's captured pointer goes past its image's edges: onto the guest's other
+/// displays, as the guest arranges them, through their own windows' pointers
+/// ([`WindowCallbacks::beyond`], [`crate::beyond`]). Its calls run on the window's UI thread, as
+/// the callbacks do.
+pub trait PointerBeyond: Send + Sync {
+    /// Whether another of the guest's displays lies past the window's display's edge toward
+    /// `outward` (across, then down: each -1, 0 or 1; both for a corner), at the row or column of
+    /// its pixel `at` of `mode`.
+    fn adjoins(&self, at: (u16, u16), mode: (u16, u16), outward: (i8, i8)) -> bool;
+    /// The captured pointer, at the window's pixel `at` of `mode`, within reach of an edge
+    /// another display meets ([`crate::beyond::REACH`]), leaves the window for the guest's
+    /// desktop, from that pixel: from now on its moves go to [`Self::moved`], until
+    /// [`Self::come_back`]. Whether it went: where not, it stays the window's.
+    fn leave(&self, at: (u16, u16), mode: (u16, u16)) -> bool;
+    /// The pointer gone past the edge moved by `by`, in pixels of the mode it left the window's
+    /// display in, with the `BUTTON_*` `buttons` held: it goes on to the guest, over whichever
+    /// display it lands on, through that display's window ([`crate::Window::pointer_from_beyond`]).
+    /// Where it landed.
+    fn moved(&self, by: (f64, f64), buttons: u32) -> Landed;
+    /// The pointer is the window's again.
+    fn come_back(&self);
+}
+
+/// The guest's own relative pointing device, a mouse, which a window's captured pointer drives
+/// while the guest hides its cursor, as a game does that turns its camera by the mouse's motion
+/// ([`WindowCallbacks::motion`], [`crate::game`]): the reims-graphics device's `POINTER_MOTION`.
+/// Its calls run on the window's UI thread, as the callbacks do.
+pub trait PointerMotion: Send + Sync {
+    /// How long, in nanoseconds, the guest has hidden its cursor on every display it sees,
+    /// where it takes motion; `None` where it shows it on one, or takes none.
+    fn hidden_for(&self) -> Option<u64>;
+    /// The host's pointing device moved by `by` of its counts, unaccelerated, right then down,
+    /// turned its wheel `wheel` notches up, and holds the `BUTTON_*` `buttons` after it: the
+    /// guest's mouse does the same. Whether the guest took it.
+    fn moved(&self, by: (i32, i32), wheel: i32, buttons: u32) -> bool;
+    /// The wheel turned `delta` notches (up, left), or, where `precise`, a precise device (a
+    /// trackpad) scrolled `delta` (up, left, in 1/256 point), captured or not. Where the guest's
+    /// own devices take scrolling (an x86-64 guest's, whose tablet has no sideways wheel: the
+    /// reims-graphics device's `SCROLL`), they scroll, and the host's callbacks hear nothing of
+    /// it. Whether they took it.
+    fn scrolled(&self, delta: (i32, i32), precise: bool) -> bool {
+        let _ = (delta, precise);
+        false
+    }
+}
+
+impl std::fmt::Debug for dyn PointerMotion {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("PointerMotion")
+    }
+}
+
+/// Where a captured pointer gone past the image's edge landed ([`PointerBeyond::moved`]).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Landed {
+    /// Over the window's own display, at the pixel `at` of `mode` (the display's), sent already.
+    Here {
+        /// The pixel.
+        at: (u16, u16),
+        /// The mode it is of.
+        mode: (u16, u16),
+    },
+    /// Over another display.
+    Elsewhere,
+    /// Nowhere: the guest's desktop let it go (the guest reset its device); the window takes it
+    /// back.
+    Lost,
+}
 
 /// A window's callbacks, each on the UI thread (the module doc). `None` is a callback the host does not give:
 /// that input goes nowhere.
@@ -93,7 +164,8 @@ pub type CloseFn = Arc<dyn Fn() + Send + Sync>;
 pub struct WindowCallbacks {
     /// The pointer moved, or a button went down or up.
     pub pointer: Option<PointerFn>,
-    /// The wheel turned.
+    /// The wheel turned. Neither it nor `scroll` hears what the guest's own devices take
+    /// ([`PointerMotion::scrolled`]).
     pub wheel: Option<WheelFn>,
     /// A key went down or up.
     pub key: Option<KeyFn>,
@@ -102,6 +174,14 @@ pub struct WindowCallbacks {
     /// The wheel or a trackpad scrolled, smoothly and as notches. With it, scrolling comes here
     /// and not to `wheel`.
     pub scroll: Option<ScrollFn>,
+    /// Where the captured pointer goes past the image's edges, onto the guest's other displays.
+    /// Without it, it is held at the image's edges. Taken by the SDL window on Linux and Windows
+    /// alone: on macOS the window holds the pointer at its edges whatever this is.
+    pub beyond: Option<Arc<dyn PointerBeyond>>,
+    /// The guest's own mouse, which the captured pointer drives while the guest hides its cursor
+    /// ([`crate::game`]). Without it, the pointer stays the host's absolute one. Taken by the SDL
+    /// window on Linux and Windows and by the macOS window.
+    pub motion: Option<Arc<dyn PointerMotion>>,
 }
 
 impl std::fmt::Debug for WindowCallbacks {
@@ -112,6 +192,8 @@ impl std::fmt::Debug for WindowCallbacks {
             .field("key", &self.key.is_some())
             .field("close", &self.close.is_some())
             .field("scroll", &self.scroll.is_some())
+            .field("beyond", &self.beyond.is_some())
+            .field("motion", &self.motion.is_some())
             .finish()
     }
 }

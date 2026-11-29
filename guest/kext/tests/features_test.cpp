@@ -18,6 +18,7 @@ static_assert(RGFX_SURFACE_PAGES_ATTACH == (1u << 3), "SURFACE_PAGES_ATTACH");
 static_assert(RGFX_SURFACE_PAGES_ASK_CACHE == (1u << 4), "SURFACE_PAGES_ASK_CACHE");
 static_assert(RGFX_FEATURE_SURFACE_CACHE_REFUSED == (1u << 29), "SURFACE_CACHE_REFUSED is bit 29");
 static_assert(RGFX_FEATURE_SURFACE_DEFERRED_ASK == (1u << 30), "SURFACE_DEFERRED_ASK is bit 30");
+static_assert(RGFX_FEATURE_UNCHANGING_PAGES == (1ull << 31), "UNCHANGING_PAGES is bit 31");
 static_assert(RGFX_FEATURE_SURFACE_DEFERRED_CARRY == (1ull << 32),
               "SURFACE_DEFERRED_CARRY is bit 32");
 static_assert(RGFX_FEATURE_SCHEDULED_ASK == (1ull << 33), "SCHEDULED_ASK is bit 33");
@@ -78,11 +79,67 @@ constexpr uint64_t k16KCarried = RGFX_GUEST_ARM64 ? k16K : 0;
 // display's panel goes dark and lights, and the arm64e kext does not.
 constexpr uint64_t kDisplayPower = RGFX_FEATURE_DISPLAY_POWER;
 constexpr uint64_t kDisplayPowerCarried = RGFX_GUEST_ARM64 ? 0 : kDisplayPower;
+// MULTI_DISPLAY, which both kexts carry, a framebuffer of its own driving each display the device
+// lists; the arm64e kext only where the firmware placed a node for display 1 too.
+constexpr uint64_t kMultiDisplay = RGFX_FEATURE_MULTI_DISPLAY;
+constexpr uint64_t kMultiDisplayCarried = kMultiDisplay;
+// POINTER_OVER, which both kexts carry, moving the cursor onto the display the host's pointer is
+// over; the arm64e kext only with MULTI_DISPLAY.
+constexpr uint64_t kPointerOver = RGFX_FEATURE_POINTER_OVER;
+constexpr uint64_t kPointerOverCarried = kPointerOver;
+// DISPLAY_BOUNDS, which both kexts carry, telling the host where each display lies in
+// WindowServer's global space; the arm64e kext only with MULTI_DISPLAY.
+constexpr uint64_t kDisplayBounds = RGFX_FEATURE_DISPLAY_BOUNDS;
+constexpr uint64_t kDisplayBoundsCarried = kDisplayBounds;
+// POINTER_MOTION, which both kexts carry, publishing the guest's own mouse for it.
+constexpr uint64_t kPointerMotion = RGFX_FEATURE_POINTER_MOTION;
+// VT_MESSAGES, which the arm64e kext carries, publishing the VideoToolbox service for it, and
+// the x86-64 kext does not.
+constexpr uint64_t kVtMessages = RGFX_FEATURE_VT_MESSAGES;
+constexpr uint64_t kVtMessagesCarried = RGFX_GUEST_ARM64 ? kVtMessages : 0;
+// UPLOADS_WRITTEN, which both kexts carry, their bundle naming its Managed upload chunks' bytes in
+// each command buffer's stream.
+constexpr uint64_t kUploadsWritten = RGFX_FEATURE_UPLOADS_WRITTEN;
+// VT_RING, which the arm64e kext carries with VT_MESSAGES, taking the host's messages from the
+// VideoToolbox ring, and the x86-64 kext does not.
+constexpr uint64_t kVtRing = RGFX_FEATURE_VT_RING;
+constexpr uint64_t kVtRingCarried = RGFX_GUEST_ARM64 ? kVtRing : 0;
+// CURSOR_COLOR, which the arm64e kext carries, posting the cursor layer's ICC chain, and the
+// x86-64 kext does not.
+constexpr uint64_t kCursorColor = RGFX_FEATURE_CURSOR_COLOR;
+constexpr uint64_t kCursorColorCarried = RGFX_GUEST_ARM64 ? kCursorColor : 0;
+// POOL, which both kexts carry, mapping the Shared pool's blocks into their processes.
+constexpr uint64_t kPool = RGFX_FEATURE_POOL;
+// POOL_ADDRESSES, which both kexts carry beside POOL, handing their processes the GPU address the
+// host gave each block.
+constexpr uint64_t kPoolAddresses = RGFX_FEATURE_POOL_ADDRESSES;
+// PRIVATE_BLOCKS, which both kexts carry, handing their processes the Private blocks the host
+// gives their contexts.
+constexpr uint64_t kPrivateBlocks = RGFX_FEATURE_PRIVATE_BLOCKS;
+// IMPORT_ADDRESSES, which both kexts carry, handing their processes the GPU address the host gave
+// each pages block's view.
+constexpr uint64_t kImportAddresses = RGFX_FEATURE_IMPORT_ADDRESSES;
+// IMPORT_ADDRESSES_LATER, which both kexts carry beside IMPORT_ADDRESSES, their bundles making
+// their buffers over a pages block answered with no address at the host's.
+constexpr uint64_t kImportAddressesLater = RGFX_FEATURE_IMPORT_ADDRESSES_LATER;
+// SURFACE_CACHE_EVERY, which both kexts carry, naming every block in place cached.
+constexpr uint64_t kCacheEvery = RGFX_FEATURE_SURFACE_CACHE_EVERY;
+// MANAGED_AT_COPY, which both kexts carry, their bundles making each Managed buffer at its CPU
+// copy's address.
+constexpr uint64_t kManagedAtCopy = RGFX_FEATURE_MANAGED_AT_COPY;
+// A bit the wire does not name: FEATURES_LO bit 10, which it keeps reserved.
+constexpr uint64_t kUnnamed = 1ull << 10;
 // Every bit the wire names from bit 3 that the kext does not carry out yet.
 constexpr uint64_t kNotCarried = RGFX_FEATURE_QUIET_SCHEDULED | RGFX_FEATURE_CONSUMED_DOORBELL |
                                  RGFX_FEATURE_QUEUE_BARRIER | RGFX_FEATURE_CB_PARTS |
                                  RGFX_FEATURE_QUEUE_VECTORS | (k16K & ~k16KCarried) |
-                                 (kDisplayPower & ~kDisplayPowerCarried);
+                                 (kDisplayPower & ~kDisplayPowerCarried) |
+                                 (kMultiDisplay & ~kMultiDisplayCarried) |
+                                 (kPointerOver & ~kPointerOverCarried) |
+                                 (kDisplayBounds & ~kDisplayBoundsCarried) |
+                                 (kVtMessages & ~kVtMessagesCarried) |
+                                 (kVtRing & ~kVtRingCarried) |
+                                 (kCursorColor & ~kCursorColorCarried);
 // The ones it does: the bundle lays no-copy buffers over pages blocks the kext makes, orders its
 // command buffers over IOSurfaces and places its Managed buffers' CPU copies in its heaps, neither
 // of which needs anything of the kext, makes indirect command buffers, whose creates and writes,
@@ -143,20 +200,33 @@ constexpr uint64_t kGuestTimes = RGFX_FEATURE_GUEST_TIMES;
 // Its kext makes pages blocks of memory a process maps read-only, and its bundle lays its no-copy
 // buffers over read-only memory there.
 constexpr uint64_t kReadOnlyPages = RGFX_FEATURE_READ_ONLY_PAGES;
+// Its kext makes pages blocks of a file's pages on a read-only volume marked unchanging, of its
+// bundle's shared mapping of them.
+constexpr uint64_t kUnchangingPages = RGFX_FEATURE_UNCHANGING_PAGES;
 // Its kext binds a doorbell page to each context and maps it into the process, where its bundle
 // rings its queues.
 constexpr uint64_t kDoorbellPages = RGFX_FEATURE_DOORBELL_PAGES;
 // Its framebuffer seeds the answers kept for every process with the device's of earlier runs.
 constexpr uint64_t kPipelineAnswers = RGFX_FEATURE_PIPELINE_ANSWERS;
+// Its bundle tells the host, once, that a no-copy buffer's identity left with no message.
+constexpr uint64_t kBufferEscaped = RGFX_FEATURE_BUFFER_ESCAPED;
+// Its bundle asks the host to fill a cached surface's device cache again after a CPU's unlock.
+constexpr uint64_t kSurfaceRefill = RGFX_FEATURE_SURFACE_REFILL;
 constexpr uint64_t kCarried = kPages | kOrder | kIcb | kUnshared | kManaged | kHeaps | kRoom |
                               kSlots | kCommits | kDeferred | kTime | kTextureSlabs |
                               kBufferSlabs | kSmallIds | kColor | kMesh | kShares | kOpenCL |
-                              kPrivate | kCacheRefused | kDeferredAsk | kDeferredCarry |
+                              kPrivate | kCacheRefused | kDeferredAsk | kUnchangingPages |
+                              kDeferredCarry |
                               kScheduledAsk | kDisplayScale | kDidModify | kRateMaps |
                               kFunctionPointers | kDynamicLibraries | kPipelineKeys |
                               kSlotsInPages | kDoorbellAsks | kGuestTimes | kReadOnlyPages |
                               kDoorbellPages | kPipelineAnswers | kDisplayPowerCarried |
-                              k16KCarried;
+                              kMultiDisplayCarried | kPointerOverCarried | kDisplayBoundsCarried |
+                              kPointerMotion | k16KCarried | kVtMessagesCarried | kUploadsWritten |
+                              kVtRingCarried | kCursorColorCarried | kBufferEscaped |
+                              kPool | kSurfaceRefill | kPoolAddresses | kPrivateBlocks |
+                              kImportAddresses | kImportAddressesLater | kCacheEvery |
+                              kManagedAtCopy;
 // Every bit the wire names from bit 3.
 constexpr uint64_t kNew = kNotCarried | kCarried;
 } // namespace
@@ -168,19 +238,29 @@ int main()
 	// ICB_SLOTS, COMMIT_ORDER, SURFACE_DEFERRED, HOST_TIME, MANAGED_TEXTURE_SLABS,
 	// MANAGED_BUFFER_SLABS, SMALL_ID_CHUNKS, DISPLAY_COLOR, MESH_PIPELINES,
 	// SHARED_EVENT_NAMES, OPENCL_MODE, PRIVATE_RENDER_STATE, SURFACE_CACHE_REFUSED,
-	// SURFACE_DEFERRED_ASK, SURFACE_DEFERRED_CARRY, SCHEDULED_ASK, DISPLAY_SCALE,
+	// SURFACE_DEFERRED_ASK, UNCHANGING_PAGES, SURFACE_DEFERRED_CARRY, SCHEDULED_ASK, DISPLAY_SCALE,
 	// TEXTURE_DID_MODIFY_DATA, RATE_MAPS, FUNCTION_POINTERS, DYNAMIC_LIBRARIES, PIPELINE_KEYS,
 	// ICB_SLOTS_IN_PAGES, DOORBELL_ASKS, GUEST_TIMES, READ_ONLY_PAGES, DOORBELL_PAGES,
-	// PIPELINE_ANSWERS and, the x86-64 kext, DISPLAY_POWER, and writes each only where offered.
+	// PIPELINE_ANSWERS, POINTER_MOTION, MULTI_DISPLAY, POINTER_OVER, DISPLAY_BOUNDS,
+	// UPLOADS_WRITTEN, BUFFER_ESCAPED, SURFACE_REFILL, POOL, POOL_ADDRESSES, PRIVATE_BLOCKS,
+	// IMPORT_ADDRESSES, IMPORT_ADDRESSES_LATER, SURFACE_CACHE_EVERY, MANAGED_AT_COPY and, the
+	// x86-64 kext, DISPLAY_POWER, or, the arm64e kext, PAGES_16K, VT_MESSAGES, VT_RING and
+	// CURSOR_COLOR, and writes each only where offered.
 	check(kRgfxCarriedFeatures == kCarried,
 	      "the kext takes PAGES_BUFFERS, SURFACE_ORDER, ICBs, UNSHARED_QUEUES, MANAGED_AT_OFFSET, "
 	      "HEAP_OVER_PAGES, SUBMIT_ROOM, ICB slots, COMMIT_ORDER, SURFACE_DEFERRED, HOST_TIME, "
 	      "MANAGED_TEXTURE_SLABS, MANAGED_BUFFER_SLABS, SMALL_ID_CHUNKS, DISPLAY_COLOR, "
 	      "MESH_PIPELINES, SHARED_EVENT_NAMES, OPENCL_MODE, PRIVATE_RENDER_STATE, "
-	      "SURFACE_CACHE_REFUSED, SURFACE_DEFERRED_ASK, SURFACE_DEFERRED_CARRY, SCHEDULED_ASK, "
+	      "SURFACE_CACHE_REFUSED, SURFACE_DEFERRED_ASK, UNCHANGING_PAGES, SURFACE_DEFERRED_CARRY, "
+	      "SCHEDULED_ASK, "
 	      "DISPLAY_SCALE, TEXTURE_DID_MODIFY_DATA, RATE_MAPS, FUNCTION_POINTERS, DYNAMIC_LIBRARIES, "
 	      "PIPELINE_KEYS, ICB_SLOTS_IN_PAGES, DOORBELL_ASKS, GUEST_TIMES, READ_ONLY_PAGES, "
-	      "DOORBELL_PAGES, PIPELINE_ANSWERS and, on x86-64, DISPLAY_POWER from bit 3");
+	      "DOORBELL_PAGES, PIPELINE_ANSWERS, POINTER_MOTION, MULTI_DISPLAY, POINTER_OVER, "
+	      "DISPLAY_BOUNDS, UPLOADS_WRITTEN, BUFFER_ESCAPED, SURFACE_REFILL, POOL, POOL_ADDRESSES, "
+	      "PRIVATE_BLOCKS, IMPORT_ADDRESSES, IMPORT_ADDRESSES_LATER, SURFACE_CACHE_EVERY, "
+	      "MANAGED_AT_COPY and, on x86-64, "
+	      "DISPLAY_POWER, on arm64e PAGES_16K, "
+	      "VT_MESSAGES, VT_RING and CURSOR_COLOR, from bit 3");
 	check(RGFX_FEATURE_PAGES_BUFFERS == (1u << 7), "PAGES_BUFFERS is bit 7");
 	check(RGFX_FEATURE_SURFACE_ORDER == (1u << 11), "SURFACE_ORDER is bit 11");
 	check(RGFX_FEATURE_INDIRECT_COMMAND_BUFFERS == (1u << 12), "INDIRECT_COMMAND_BUFFERS is bit 12");
@@ -352,6 +432,14 @@ int main()
 	check(rgfxFeatureWord(kRgfxOfferedFeatures | kReadOnlyPages, kReadOnlyPages) ==
 	          (kRgfxOfferedFeatures | kReadOnlyPages),
 	      "READ_ONLY_PAGES taken is in the word");
+	check(rgfxDriverFeatures(kRgfxOfferedFeatures | kNotCarried | kUnchangingPages) ==
+	          kUnchangingPages,
+	      "UNCHANGING_PAGES offered, written");
+	check(rgfxFeatureWord(kRgfxOfferedFeatures | kUnchangingPages, 0) == kRgfxOfferedFeatures,
+	      "UNCHANGING_PAGES offered but not taken is not in the word");
+	check(rgfxFeatureWord(kRgfxOfferedFeatures | kUnchangingPages, kUnchangingPages) ==
+	          (kRgfxOfferedFeatures | kUnchangingPages),
+	      "UNCHANGING_PAGES taken is in the word");
 	check(rgfxDriverFeatures(kRgfxOfferedFeatures | kNotCarried | kDoorbellPages) == kDoorbellPages,
 	      "DOORBELL_PAGES offered, written");
 	check(rgfxDriverFeatures(kRgfxOfferedFeatures | kNotCarried) == 0,
@@ -371,6 +459,150 @@ int main()
 	      "DISPLAY_POWER offered, written by the x86-64 kext alone");
 	check(rgfxDriverFeatures(kRgfxOfferedFeatures | kNotCarried) == 0,
 	      "DISPLAY_POWER not offered, not written");
+	check(RGFX_FEATURE_MULTI_DISPLAY == (1ull << 48), "MULTI_DISPLAY is bit 48");
+	check(rgfxDriverFeatures(kRgfxOfferedFeatures | kNotCarried | kMultiDisplay) ==
+	          kMultiDisplayCarried,
+	      "MULTI_DISPLAY offered, written");
+	// On arm64, only where the firmware placed nodes for displays 0 and 1: with display 0's alone,
+	// or none, the word written is the one before the arm64e kext carried the bit. The x86-64 kext
+	// counts no nodes and writes it wherever offered.
+	{
+		const uint64_t offered = kRgfxOfferedFeatures | kNotCarried | kMultiDisplay | kScheduledAsk;
+		const uint64_t before = kScheduledAsk;
+		const uint64_t lone = RGFX_GUEST_ARM64 ? before : before | kMultiDisplay;
+		check(rgfxDriverFeatures(offered, 0) == lone, "no display node: MULTI_DISPLAY on x86-64 alone");
+		check(rgfxDriverFeatures(offered, 1) == lone,
+		      "display 0's node alone: MULTI_DISPLAY on x86-64 alone, the arm64 word as before");
+		for (uint32_t nodes = 2; nodes <= RGFX_DISPLAYS_MAX; nodes++)
+			check(rgfxDriverFeatures(offered, nodes) == (before | kMultiDisplay),
+			      "nodes for displays 0 and 1: MULTI_DISPLAY written");
+		check(rgfxDriverFeatures(offered & ~kMultiDisplay, 2) == before,
+		      "MULTI_DISPLAY not offered: not written, whatever the nodes");
+	}
+	check(rgfxFeatureWord(kRgfxOfferedFeatures | kMultiDisplay, kMultiDisplay) ==
+	          (kRgfxOfferedFeatures | kMultiDisplayCarried),
+	      "MULTI_DISPLAY taken is in the word where carried");
+	check(RGFX_FEATURE_POINTER_OVER == (1ull << 49), "POINTER_OVER is bit 49");
+	check(rgfxDriverFeatures(kRgfxOfferedFeatures | kNotCarried | kPointerOver) ==
+	          kPointerOverCarried,
+	      "POINTER_OVER offered, written");
+	check(RGFX_FEATURE_DISPLAY_BOUNDS == (1ull << 50), "DISPLAY_BOUNDS is bit 50");
+	check(rgfxDriverFeatures(kRgfxOfferedFeatures | kNotCarried | kDisplayBounds) ==
+	          kDisplayBoundsCarried,
+	      "DISPLAY_BOUNDS offered, written");
+	check(RGFX_FEATURE_POINTER_MOTION == (1ull << 51), "POINTER_MOTION is bit 51");
+	check(rgfxDriverFeatures(kRgfxOfferedFeatures | kNotCarried | kPointerMotion) == kPointerMotion,
+	      "POINTER_MOTION offered, written by both kexts");
+	check(rgfxDriverFeatures(kRgfxOfferedFeatures | kNotCarried) == 0,
+	      "POINTER_MOTION not offered, not written: the guest publishes no mouse");
+	// On arm64, POINTER_OVER and DISPLAY_BOUNDS go with MULTI_DISPLAY: with display 0's node
+	// alone, or none, none of the three is written, so the word is the one before the arm64e kext
+	// carried them. The x86-64 kext writes them wherever offered.
+	{
+		const uint64_t pointer = kMultiDisplay | kPointerOver | kDisplayBounds;
+		const uint64_t offered = kRgfxOfferedFeatures | kNotCarried | pointer | kScheduledAsk;
+		const uint64_t lone = RGFX_GUEST_ARM64 ? kScheduledAsk : kScheduledAsk | pointer;
+		check(rgfxDriverFeatures(offered, 0) == lone,
+		      "no display node: the pointer's bits on x86-64 alone");
+		check(rgfxDriverFeatures(offered, 1) == lone,
+		      "display 0's node alone: the pointer's bits on x86-64 alone");
+		for (uint32_t nodes = 2; nodes <= RGFX_DISPLAYS_MAX; nodes++)
+			check(rgfxDriverFeatures(offered, nodes) == (kScheduledAsk | pointer),
+			      "nodes for displays 0 and 1: MULTI_DISPLAY, POINTER_OVER and "
+			      "DISPLAY_BOUNDS written");
+		check(rgfxDriverFeatures(kRgfxOfferedFeatures | kScheduledAsk, 2) == kScheduledAsk,
+		      "none of them offered (a device of one display): the word as before");
+	}
+	check(RGFX_FEATURE_VT_MESSAGES == (1ull << 52), "VT_MESSAGES is bit 52");
+	check(rgfxDriverFeatures(kRgfxOfferedFeatures | kNotCarried | kVtMessages) ==
+	          kVtMessagesCarried,
+	      "VT_MESSAGES offered, written by the arm64e kext alone");
+	check(RGFX_FEATURE_UPLOADS_WRITTEN == (1ull << 53), "UPLOADS_WRITTEN is bit 53");
+	check(rgfxDriverFeatures(kRgfxOfferedFeatures | kNotCarried | kUploadsWritten) ==
+	          kUploadsWritten,
+	      "UPLOADS_WRITTEN offered, written by both kexts");
+	check(rgfxFeatureWord(kRgfxOfferedFeatures | kUploadsWritten, 0) == kRgfxOfferedFeatures,
+	      "UPLOADS_WRITTEN offered but not taken is not in the word");
+	check(rgfxFeatureWord(kRgfxOfferedFeatures | kUploadsWritten, kUploadsWritten) ==
+	          (kRgfxOfferedFeatures | kUploadsWritten),
+	      "UPLOADS_WRITTEN taken is in the word");
+	check(RGFX_FEATURE_VT_RING == (1ull << 54), "VT_RING is bit 54");
+	check(rgfxDriverFeatures(kRgfxOfferedFeatures | kNotCarried | kVtMessages | kVtRing) ==
+	          (kVtMessagesCarried | kVtRingCarried),
+	      "VT_MESSAGES and VT_RING offered, both written by the arm64e kext alone");
+	check(RGFX_FEATURE_CURSOR_COLOR == (1ull << 55), "CURSOR_COLOR is bit 55");
+	check(rgfxDriverFeatures(kRgfxOfferedFeatures | kNotCarried | kCursorColor) ==
+	          kCursorColorCarried,
+	      "CURSOR_COLOR offered, written by the arm64e kext alone");
+	check(RGFX_FEATURE_BUFFER_ESCAPED == (1ull << 56), "BUFFER_ESCAPED is bit 56");
+	check(rgfxDriverFeatures(kRgfxOfferedFeatures | kNotCarried | kBufferEscaped) ==
+	          kBufferEscaped,
+	      "BUFFER_ESCAPED offered, written by both kexts");
+	check(rgfxFeatureWord(kRgfxOfferedFeatures | kBufferEscaped, 0) == kRgfxOfferedFeatures,
+	      "BUFFER_ESCAPED offered but not taken is not in the word");
+	check(rgfxFeatureWord(kRgfxOfferedFeatures | kBufferEscaped, kBufferEscaped) ==
+	          (kRgfxOfferedFeatures | kBufferEscaped),
+	      "BUFFER_ESCAPED taken is in the word");
+	check(RGFX_FEATURE_POOL == (1ull << 57), "POOL is bit 57");
+	check(rgfxDriverFeatures(kRgfxOfferedFeatures | kNotCarried | kPool) == kPool,
+	      "POOL offered, written by both kexts");
+	check(rgfxFeatureWord(kRgfxOfferedFeatures | kPool, 0) == kRgfxOfferedFeatures,
+	      "POOL offered but not taken is not in the word");
+	check(rgfxFeatureWord(kRgfxOfferedFeatures | kPool, kPool) == (kRgfxOfferedFeatures | kPool),
+	      "POOL taken is in the word");
+	check(RGFX_FEATURE_SURFACE_REFILL == (1ull << 58), "SURFACE_REFILL is bit 58");
+	check(rgfxDriverFeatures(kRgfxOfferedFeatures | kNotCarried | kSurfaceRefill) ==
+	          kSurfaceRefill,
+	      "SURFACE_REFILL offered, written by both kexts");
+	check(rgfxFeatureWord(kRgfxOfferedFeatures | kSurfaceRefill, 0) == kRgfxOfferedFeatures,
+	      "SURFACE_REFILL offered but not taken is not in the word");
+	check(rgfxFeatureWord(kRgfxOfferedFeatures | kSurfaceRefill, kSurfaceRefill) ==
+	          (kRgfxOfferedFeatures | kSurfaceRefill),
+	      "SURFACE_REFILL taken is in the word");
+	check(RGFX_FEATURE_POOL_ADDRESSES == (1ull << 59), "POOL_ADDRESSES is bit 59");
+	check(rgfxDriverFeatures(kRgfxOfferedFeatures | kNotCarried | kPoolAddresses) ==
+	          kPoolAddresses,
+	      "POOL_ADDRESSES offered, written by both kexts");
+	check(rgfxFeatureWord(kRgfxOfferedFeatures | kPoolAddresses, 0) == kRgfxOfferedFeatures,
+	      "POOL_ADDRESSES offered but not taken is not in the word");
+	check(rgfxFeatureWord(kRgfxOfferedFeatures | kPoolAddresses, kPoolAddresses) ==
+	          (kRgfxOfferedFeatures | kPoolAddresses),
+	      "POOL_ADDRESSES taken is in the word");
+	check(RGFX_FEATURE_IMPORT_ADDRESSES == (1ull << 61), "IMPORT_ADDRESSES is bit 61");
+	check(rgfxDriverFeatures(kRgfxOfferedFeatures | kNotCarried | kImportAddresses) ==
+	          kImportAddresses,
+	      "IMPORT_ADDRESSES offered, written by both kexts");
+	check(rgfxFeatureWord(kRgfxOfferedFeatures | kImportAddresses, 0) == kRgfxOfferedFeatures,
+	      "IMPORT_ADDRESSES offered but not taken is not in the word");
+	check(rgfxFeatureWord(kRgfxOfferedFeatures | kImportAddresses, kImportAddresses) ==
+	          (kRgfxOfferedFeatures | kImportAddresses),
+	      "IMPORT_ADDRESSES taken is in the word");
+	check(RGFX_FEATURE_IMPORT_ADDRESSES_LATER == (1u << 9), "IMPORT_ADDRESSES_LATER is bit 9");
+	check(rgfxDriverFeatures(kRgfxOfferedFeatures | kNotCarried | kImportAddressesLater) ==
+	          kImportAddressesLater,
+	      "IMPORT_ADDRESSES_LATER offered, written by both kexts");
+	check(rgfxFeatureWord(kRgfxOfferedFeatures | kImportAddressesLater, 0) == kRgfxOfferedFeatures,
+	      "IMPORT_ADDRESSES_LATER offered but not taken is not in the word");
+	check(rgfxFeatureWord(kRgfxOfferedFeatures | kImportAddresses | kImportAddressesLater,
+	                      kImportAddresses | kImportAddressesLater) ==
+	          (kRgfxOfferedFeatures | kImportAddresses | kImportAddressesLater),
+	      "IMPORT_ADDRESSES_LATER taken is in the word");
+	check(RGFX_FEATURE_SURFACE_CACHE_EVERY == (1ull << 62), "SURFACE_CACHE_EVERY is bit 62");
+	check(rgfxDriverFeatures(kRgfxOfferedFeatures | kNotCarried | kCacheEvery) == kCacheEvery,
+	      "SURFACE_CACHE_EVERY offered, written by both kexts");
+	check(rgfxFeatureWord(kRgfxOfferedFeatures | kCacheEvery, 0) == kRgfxOfferedFeatures,
+	      "SURFACE_CACHE_EVERY offered but not taken is not in the word");
+	check(rgfxFeatureWord(kRgfxOfferedFeatures | kCacheEvery, kCacheEvery) ==
+	          (kRgfxOfferedFeatures | kCacheEvery),
+	      "SURFACE_CACHE_EVERY taken is in the word");
+	check(RGFX_FEATURE_MANAGED_AT_COPY == (1ull << 63), "MANAGED_AT_COPY is bit 63");
+	check(rgfxDriverFeatures(kRgfxOfferedFeatures | kNotCarried | kManagedAtCopy) == kManagedAtCopy,
+	      "MANAGED_AT_COPY offered, written by both kexts");
+	check(rgfxFeatureWord(kRgfxOfferedFeatures | kManagedAtCopy, 0) == kRgfxOfferedFeatures,
+	      "MANAGED_AT_COPY offered but not taken is not in the word");
+	check(rgfxFeatureWord(kRgfxOfferedFeatures | kManagedAtCopy, kManagedAtCopy) ==
+	          (kRgfxOfferedFeatures | kManagedAtCopy),
+	      "MANAGED_AT_COPY taken is in the word");
 	// PAGES_16K: the arm64e kext writes it first where offered, and then with the rest; the
 	// x86-64 kext never writes it, and writes nothing first.
 	check(rgfxDriverFeaturesFirst(~0ull) == k16KCarried, "PAGES_16K first where carried");
@@ -381,9 +613,9 @@ int main()
 	check(rgfxFeatureWord(kRgfxOfferedFeatures | k16K, k16K) == (kRgfxOfferedFeatures | k16KCarried),
 	      "PAGES_16K taken is in the word where carried");
 	check(rgfxDriverFeatures(0) == 0, "nothing offered, nothing written");
-	check(rgfxDriverFeatures(kRgfxOfferedFeatures | kNotCarried | (1ull << 48)) == 0,
+	check(rgfxDriverFeatures(kRgfxOfferedFeatures | kNotCarried | kUnnamed) == 0,
 	      "every other bit offered, none written");
-	check(rgfxDriverFeatures(kRgfxOfferedFeatures | kNew | (1ull << 48)) == kCarried,
+	check(rgfxDriverFeatures(kRgfxOfferedFeatures | kNew | kUnnamed) == kCarried,
 	      "every bit offered, the carried bits written");
 	check(rgfxDriverFeatures(kRgfxOfferedFeatures | kNotCarried | kPages) == kPages,
 	      "PAGES_BUFFERS offered, written");
@@ -424,7 +656,7 @@ int main()
 	      "SUBMIT_ROOM offered but not taken is not");
 	// A read-back of bits the kext never wrote, or of bits 0 to 2 the host does not offer, adds
 	// nothing.
-	check(rgfxFeatureWord(kRgfxOfferedFeatures, kNotCarried | (1ull << 48)) ==
+	check(rgfxFeatureWord(kRgfxOfferedFeatures, kNotCarried | kUnnamed) ==
 	          kRgfxOfferedFeatures,
 	      "taken bits the kext does not carry out are dropped");
 	check(rgfxFeatureWord(kRgfxOfferedFeatures | kNew, kNew) == (kRgfxOfferedFeatures | kCarried),

@@ -9,6 +9,7 @@
 #import "RgfxGLFunction.h"
 #import "RgfxLibrary.h"
 #import "RgfxTexture.h" // rgfxAppleGPU
+#include "RgfxLog.hpp"
 
 #include <mutex>
 #include <set>
@@ -24,7 +25,7 @@ void logOnce(NSString *what, NSString *why)
 	static std::set<std::string> said;
 	std::lock_guard<std::mutex> hold(lock);
 	if (said.insert(why.UTF8String).second)
-		NSLog(@"RGFX: %@: no reflection (%@); answered nil", what, why);
+		rgfxLogLine(@"RGFX: %@: no reflection (%@); answered nil", what, why);
 }
 
 // A kernel's entry as its pipeline of OpenCL mode binds it (RgfxClMode.hpp; measured: macOS
@@ -136,6 +137,104 @@ id RgfxFunctionReflectionOf(id<MTLFunction> function)
 	if (r == nil)
 		logOnce([NSString stringWithFormat:@"function %@", function.name], why);
 	return r;
+}
+
+// Each attribute of `list`, Metal's attribute objects, as a declaration: its name, index, type, use
+// and patch flags.
+static std::vector<RgfxStageAttributeDecl> declarationsOf(NSArray *list)
+{
+	std::vector<RgfxStageAttributeDecl> out;
+	for (MTLAttribute *a in list) {
+		RgfxStageAttributeDecl d;
+		d.name = a.name.UTF8String ?: "";
+		d.index = static_cast<uint32_t>(a.attributeIndex);
+		d.type = static_cast<uint32_t>(a.attributeType);
+		d.active = a.active;
+		d.patchControlPoint = a.patchControlPointData;
+		d.patchData = a.patchData;
+		out.push_back(std::move(d));
+	}
+	return out;
+}
+
+// The stage input attributes a function of Metal's answers: a vertex function its vertexAttributes,
+// a kernel its stageInputAttributes.
+static NSArray *attributesOf(id<MTLFunction> genuine, bool vertex)
+{
+	return vertex ? (NSArray *)genuine.vertexAttributes : (NSArray *)genuine.stageInputAttributes;
+}
+
+// Metal's own function of `f`, where `f`'s library has Metal's own library: the one of the compile,
+// link or stitching that made it (rgfxAdoptShadow:), or one Metal makes over the bytes it was made
+// from (a library of a file, of data or of a framework's bundle, rgfxShadow). It is Metal's own
+// function of the same name and constant values (rgfxShadowOrMake), specialised by Metal's compiler
+// where `f` was; nil where the library has no such library, Metal made none, or `f` was specialised
+// by values it does not hold.
+static id<MTLFunction> metalFunctionOf(RgfxFunction *f)
+{
+	RgfxResource *library = [f rgfxLibrary];
+	if (![library isKindOfClass:[RgfxLibrary class]] || [(RgfxLibrary *)library rgfxShadow] == nil)
+		return nil;
+	return [f rgfxShadowOrMake];
+}
+
+// measured: on x86-64 macOS 11.7.11 the metadata of oracle_fnreflect's library compiled from
+// source declares no function's attributes (the bundle reads no VATT or VATY tag of it), and
+// Metal's own unspecialised function there leaves out an attribute under a function constant,
+// where on 26.7.2 the metadata declares them and Metal's function answers that one too.
+// measured: RealityKit's vsRealityPbr (CoreRE.framework's library) specialised by the constants of
+// its usdz preview's pipeline answers its attribute 1 inactive on the AMD 5300M under macOS 26.7.1,
+// where the attribute's reads are dead only after Metal's compiler folds the values (the bundle's
+// own reading of the AIR kept it active); unspecialised, it answers none of the 15 attributes its
+// metadata declares.
+NSArray *RgfxStageAttributesOf(id<MTLFunction> function)
+{
+	if (![(id)function isKindOfClass:[RgfxFunction class]])
+		return nil;
+	RgfxFunction *f = (RgfxFunction *)function;
+	const bool vertex = f.functionType == MTLFunctionTypeVertex;
+	NSString *why = nil;
+	// Metal's own function's answer, where there is one to ask: its compiler decides which reads the
+	// values leave, and an unspecialised function's answer is not always its metadata's.
+	if (id<MTLFunction> genuine = metalFunctionOf(f)) {
+		NSArray *theirs = attributesOf(genuine, vertex);
+		if (theirs == nil)
+			return nil;
+		NSArray *list = RgfxStageAttributesMake(declarationsOf(theirs), vertex, &why);
+		if (list == nil)
+			logOnce([NSString stringWithFormat:@"stage input attributes of %@", f.name], why);
+		return list;
+	}
+	// Else those its library's metadata declares, or where it declares none those of Metal's own
+	// unspecialised function in the library Metal compiled, as its values specialise them in its AIR.
+	std::vector<RgfxStageAttributeDecl> attributes;
+	const bool read = [f rgfxDeclaredStageAttributes:attributes];
+	if (read && attributes.empty() && f.name != nil) {
+		RgfxResource *library = [f rgfxLibrary];
+		id<MTLLibrary> adopted =
+		    [library isKindOfClass:[RgfxLibrary class]] ? [(RgfxLibrary *)library rgfxAdoptedShadow] : nil;
+		attributes = declarationsOf(attributesOf([adopted newFunctionWithName:f.name], vertex));
+	}
+	if (!read) {
+		why = @"its library's metadata of it was not read";
+	} else if (attributes.empty()) {
+		return nil;
+	} else if ([f rgfxConstantCount] != 0) {
+		RgfxResource *library = [f rgfxLibrary];
+		std::shared_ptr<const RgfxAirEntries> module =
+		    [library isKindOfClass:[RgfxLibrary class]]
+		        ? [(RgfxLibrary *)library rgfxAirEntryNamed:[f rgfxEntryPointUTF8]]
+		        : nullptr;
+		if (module == nullptr || module->entries.size() != 1)
+			why = @"its function's AIR was not read";
+		else
+			RgfxSpecialiseStageAttributes(*module, module->entries[0], [f rgfxConstants], [f rgfxConstantCount],
+			                              attributes, &why);
+	}
+	NSArray *list = why == nil ? RgfxStageAttributesMake(attributes, vertex, &why) : nil;
+	if (list == nil)
+		logOnce([NSString stringWithFormat:@"stage input attributes of %@", f.name], why);
+	return list;
 }
 
 id RgfxRenderPipelineReflectionOf(id<MTLFunction> vertex, MTLVertexDescriptor *vertexDescriptor,

@@ -6,7 +6,6 @@
 
 #import "RgfxMetalDevice+Resources.h"
 #include "RgfxLog.hpp"
-#include "RgfxLogOnce.hpp"
 
 #import "RgfxBlockCall.h"
 #import "RgfxBuffer.h"
@@ -33,19 +32,10 @@
 
 namespace {
 
-// A nil the device's creator `creator` answers for `cause`, asked for `asked`: logged at the info
-// level (`log show --info`) once per creator and cause in the process (docs/conventions.md), what
-// was asked the first time named, so a process that ends at a nil it was given (14.6.1's
-// WindowServer ends at a texture's, in SkyLight's MetalBacking::AbortWithTextureInfo) has the
-// device's answer named beside it. A creator asked every frame, the same or not, logs once.
+// A nil the device's creator `creator` answers for `cause`, asked for `asked` (rgfxNoteNil).
 void noteNil(const char *creator, const char *cause, const std::string &asked)
 {
-	static char site;
-	if (!rgfxLogFirst(&site, rgfxLogKindOf(creator) ^ (rgfxLogKindOf(cause) * 31)))
-		return;
-	os_log_info(rgfxLog(),
-	            "RGFX: the device answers nil at %{public}s (%{public}s): %{public}s", creator,
-	            cause, asked.c_str());
+	rgfxNoteNil(creator, cause, asked.c_str());
 }
 
 // What a texture's descriptor asks, its protection options among it where the descriptor has
@@ -92,6 +82,17 @@ const char *bufferCause(NSUInteger length, MTLResourceOptions options, NSUIntege
 	return "no room in the slabs, or the device never got the create";
 }
 
+// Why the device's no-copy buffer factory answered nil for `length` (RgfxBuffer's
+// bufferWithBytesNoCopy:..., which says no more).
+const char *noCopyCause(NSUInteger length, NSUInteger maxLength)
+{
+	if (length == 0)
+		return "no bytes";
+	if (maxLength != 0 && length > maxLength)
+		return "more bytes than maxBufferLength";
+	return "the buffer's factory made none";
+}
+
 } // namespace
 
 @implementation RgfxMetalDevice (Resources)
@@ -113,7 +114,7 @@ const char *bufferCause(NSUInteger length, MTLResourceOptions options, NSUIntege
 	if (buffer == nil)
 		noteNil("newBufferWithLength:options:",
 		        bufferCause(length, options, [self maxBufferLength]), bufferAsked(length, options));
-	return buffer;
+	return RgfxCounted(self, buffer);
 }
 
 - (id<MTLBuffer>)newBufferWithBytes:(const void *)pointer
@@ -140,7 +141,7 @@ const char *bufferCause(NSUInteger length, MTLResourceOptions options, NSUIntege
 		            ? "bytes for a Private buffer"
 		            : bufferCause(length, options, [self maxBufferLength]),
 		        bufferAsked(length, options));
-	return buffer;
+	return RgfxCounted(self, buffer);
 }
 
 - (id<MTLBuffer>)newBufferWithBytesNoCopy:(void *)pointer
@@ -149,19 +150,21 @@ const char *bufferCause(NSUInteger length, MTLResourceOptions options, NSUIntege
                               deallocator:(void (^)(void *, NSUInteger))deallocator
 {
 	// Over the caller's bytes in place where they lie in a block of ours or the kext wires their
-	// pages, else over a range of a slab synced with them (RgfxBuffer.h).
+	// pages, else over a range of a slab synced with them; none past maxBufferLength, as the Intel
+	// 630 makes none (RgfxBuffer.h).
 	id<MTLBuffer> buffer = [RgfxBuffer bufferWithBytesNoCopy:pointer
 	                                                  length:length
 	                                                 options:options
 	                                             deallocator:deallocator
+	                                               maxLength:[self maxBufferLength]
 	                                                  region:[self region]
 	                                                   slabs:[self slabs]
 	                                                  device:self
 	                                              serializer:[self serializer]];
 	if (buffer == nil)
 		noteNil("newBufferWithBytesNoCopy:length:options:deallocator:",
-		        "the buffer's factory made none", bufferAsked(length, options));
-	return buffer;
+		        noCopyCause(length, [self maxBufferLength]), bufferAsked(length, options));
+	return RgfxCounted(self, buffer);
 }
 
 // --- textures ----------------------------------------------------------------
@@ -203,7 +206,7 @@ const char *bufferCause(NSUInteger length, MTLResourceOptions options, NSUIntege
 		                                                          device:self
 		                                                      serializer:[self serializer]];
 		if (managed != nil) {
-			return managed;
+			return RgfxCounted(self, managed);
 		}
 	}
 	RgfxTexture *texture = [RgfxTexture textureWithDescriptor:descriptor
@@ -214,7 +217,7 @@ const char *bufferCause(NSUInteger length, MTLResourceOptions options, NSUIntege
 	if (texture == nil)
 		noteNil(creator, "no route, no resource id left, or the device never got the create",
 		        textureAsked(descriptor));
-	return texture;
+	return RgfxCounted(self, texture);
 }
 
 - (id<MTLTexture>)newTextureWithDescriptor:(MTLTextureDescriptor *)descriptor
@@ -233,12 +236,12 @@ const char *bufferCause(NSUInteger length, MTLResourceOptions options, NSUIntege
 		        textureAsked(descriptor));
 		return nil;
 	}
-	return [RgfxIOSurfaceTexture textureWithDescriptor:descriptor
-	                                         iosurface:iosurface
-	                                             plane:plane
-	                                            region:[self region]
-	                                            device:self
-	                                        serializer:[self serializer]];
+	return RgfxCounted(self, [RgfxIOSurfaceTexture textureWithDescriptor:descriptor
+	                                                           iosurface:iosurface
+	                                                               plane:plane
+	                                                              region:[self region]
+	                                                              device:self
+	                                                          serializer:[self serializer]]);
 }
 
 // The same with a slice (measured: _MTLDevice's on macOS 27's x86-64 slice,
@@ -260,7 +263,10 @@ const char *bufferCause(NSUInteger length, MTLResourceOptions options, NSUIntege
 // for the texture (newTiledTextureWithDescriptor:offset:bytesPerRow:). Ours is the same over the
 // device's no-copy buffer: a Shared one, as a tiled texture needs (RgfxBuffer.mm), with the
 // descriptor's other resource options. The deallocator goes to that buffer, which calls it with
-// the bytes and their length; one whose own signature takes other arguments is refused.
+// the bytes and their length; one whose own signature takes other arguments is refused. So it is
+// nil for bytes past maxBufferLength, as the buffer is, as the Intel 630 under macOS 26.7.1
+// answers: made over bytes of its maxBufferLength, nil over a page more (oracle_errors bounds,
+// tiled.L and tiled.L+P; the AMD 5300M makes both).
 - (id<MTLTexture>)newTiledTextureWithBytesNoCopy:(void *)bytes
                                           length:(NSUInteger)length
                                      deallocator:(id)deallocator
@@ -368,7 +374,7 @@ const char *bufferCause(NSUInteger length, MTLResourceOptions options, NSUIntege
 	                                    slotsInPages:(features & RGFX_FEATURE_ICB_SLOTS_IN_PAGES) != 0];
 	if (icb == nil)
 		noteNil(creator, "the factory made none", asked);
-	return icb;
+	return RgfxCounted(self, icb);
 }
 
 // --- rasterization rate maps -------------------------------------------------
@@ -446,11 +452,13 @@ const char *bufferCause(NSUInteger length, MTLResourceOptions options, NSUIntege
 
 - (id<MTLHeap>)newHeapWithDescriptor:(MTLHeapDescriptor *)descriptor
 {
-	// A Shared heap lives in the device region so the host sees its sub-resources in place, or
-	// is nil; any other storage mode is a device heap (createHeap).
+	// A Shared heap lives in a block of the Shared pool where the device has one, else in the
+	// device region, so the host sees its sub-resources in place, or is nil; any other storage
+	// mode is a device heap (createHeap).
 	id<MTLHeap> heap = [RgfxHeap heapForDeviceWithDescriptor:descriptor
 	                                               maxLength:[self maxBufferLength]
 	                                                  region:[self region]
+	                                                    pool:[self rgfxPool]
 	                                                  device:self
 	                                              serializer:[self serializer]];
 	if (heap == nil) {
@@ -460,7 +468,7 @@ const char *bufferCause(NSUInteger length, MTLResourceOptions options, NSUIntege
 		         (unsigned long)descriptor.storageMode);
 		noteNil("newHeapWithDescriptor:", "the factory made none", asked);
 	}
-	return heap;
+	return RgfxCounted(self, heap);
 }
 
 @end

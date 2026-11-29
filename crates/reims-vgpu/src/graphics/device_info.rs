@@ -41,6 +41,18 @@ pub(crate) fn makes_mesh_pipelines(identity: &IdentityCaps) -> bool {
     identity.families[at(MTL_GPU_FAMILY_METAL3)] == Some(true)
 }
 
+/// Whether the device makes the guest's rasterization rate maps on its platform
+/// (`RGFX_FEATURE_RATE_MAPS`): where the platform answers a largest layer count of one or more,
+/// which the device info gives the guest, yes. rt makes none and answers 0, so the device offers
+/// no rate map, and the guest's `supportsRasterizationRateMapWithLayerCount:` answers no for every
+/// count and `newRasterizationRateMapWithDescriptor:` nil, with no message to the host.
+pub(crate) fn makes_rate_maps(identity: &IdentityCaps) -> bool {
+    identity
+        .sizes
+        .largest_rasterization_rate_map_layer_count
+        .is_some_and(|layers| layers >= 1)
+}
+
 /// 1 when the query answered a present `true`; 0 for a present `false` or a host
 /// gap (an `Err`). A gap is never reported as support.
 fn bit(answer: &RaiseResult<bool>) -> u8 {
@@ -104,7 +116,8 @@ fn at(family: i64) -> usize {
 /// A feature that the rows of Apple's Metal Feature Set Tables require of an Apple GPU family.
 /// [`WIRED`] lists those the lane's wire, decoder and bundle carry; the bundle answers each other
 /// one's members as Metal answers a device without the feature, and marks them
-/// `RGFX_UNSUPPORTED`.
+/// `RGFX_UNSUPPORTED`. A shader's piece ([`Piece::UlongAtomicMinMax`]) has no members: the
+/// platform translates it, and it is in [`WIRED`] once the platform makes it.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 enum Piece {
     /// `MTLArgumentEncoder`, from the device, a function and an encoder (argument buffers tier 1).
@@ -157,6 +170,13 @@ enum Piece {
     Metal4,
     /// Placement sparse buffers and textures.
     PlacementSparse,
+    /// 64-bit atomic minimum and maximum using `ulong`, on both buffers and textures, which the
+    /// tables give Apple8 on macOS alone (the note to their "64-bit atomics" row, an Apple9 one).
+    /// A shader's piece, which no wire message carries: the platform translates the shader. rt
+    /// refuses the texture form (`atomic_min` and `atomic_max` of a `ulong` texture) on every
+    /// device, so the piece is not in [`WIRED`]: it joins it when rt makes that form, and until
+    /// then it holds Apple8 and the families after it back.
+    UlongAtomicMinMax,
     /// Mesh draws in an indirect command buffer.
     IndirectMeshDraws,
     /// Memory barriers in a render indirect command buffer.
@@ -216,7 +236,7 @@ const APPLE_PIECES: [(i64, &[Piece]); 11] = {
                 P::Metal4,
             ],
         ),
-        (1008, &[P::PlacementSparse]),
+        (1008, &[P::PlacementSparse, P::UlongAtomicMinMax]),
         (1009, &[P::IndirectMeshDraws, P::RenderIndirectBarriers]),
         (1010, &[P::DepthBounds]),
         (1011, &[]),
@@ -237,12 +257,14 @@ const APPLE_PIECES: [(i64, &[Piece]); 11] = {
 /// makes mesh pipelines: [`makes_mesh_pipelines`]). Mesh draws in an indirect command buffer are
 /// not: no mesh pipeline the bundle makes supports them, as on the x86 Macs. And rasterization
 /// rate maps (`RATE_MAP_CREATE`, `RATE_MAP_RESET` and `RATE_MAP_QUERY`, and a pass's map after its
-/// other records, `RGFX_PASS_FLAG_RATE_MAP`), whose layer counts are the platform's. Function
+/// other records, `RGFX_PASS_FLAG_RATE_MAP`), whose layer counts are the platform's, and which the
+/// device offers only where the platform makes a layer ([`makes_rate_maps`]). Function
 /// pointers (`FUNCTION_HANDLE_CREATE`, `FUNCTION_TABLE_CREATE` and `FUNCTION_TABLE_SET`, and a
 /// compute pass's table bindings) are carried in compute pipelines alone, so their piece stays out
 /// of this list until a render pipeline's are carried too, and so are dynamic libraries
 /// (`DYNAMIC_LIBRARY_CREATE`, and the run of libraries that ends a compute create).
-/// A piece joins this list when its wire messages, its decoding and its bundle members land, and
+/// A piece joins this list when its wire messages, its decoding and its bundle members land (a
+/// shader's piece, when the platform makes it), and
 /// the Apple families it holds back rise with it once every piece up to Apple7's is here
 /// ([`cap_apple_families`]).
 const WIRED: &[Piece] = &[
@@ -310,9 +332,9 @@ fn cap_apple_families(identity: &mut IdentityCaps, wired: &[Piece]) {
 /// | `supportsRenderDynamicLibraries` | no, as the AMD Radeon Pro 5300M answers | a render pipeline's preloaded and linked dynamic libraries: the lane carries a compute pipeline's alone |
 /// | `supportsPlacementSparse` | no | placement sparse buffers and textures |
 /// | `supportsCounterSampling:` | no, at every point | counter sample buffers |
-/// | `maximumConcurrentCompilationTaskCount` | the device's compile threads, which run its pipeline compiles | nothing: the device's own answer |
+/// | `maximumConcurrentCompilationTaskCount` | the guest's own logical processor count, its `hw.logicalcpu`, at either state of `shouldMaximizeConcurrentCompilation`, which the guest's device reads in the guest (the bundle's `rgfxConcurrentCompilationTaskCount`): the blob's field still carries the device's compile threads, which run its pipeline compiles, and the guest reads nothing of it | nothing: a choice, the one count both Macs measured answer at YES, and the M3 Max's at NO, where the 2019 MacBook Pro's GPUs answer 2 |
 /// | `recommendedMaxWorkingSetSize` | on a GPU that shares the CPU's memory, three quarters of the guest's RAM rounded down to 16 KiB, or the platform's where that is less or the host maps no RAM; on a GPU of its own memory the platform's ([`lane_working_set`]) | nothing: a choice |
-/// | `maxBufferLength` | the platform's, but at most three quarters of `recommendedMaxWorkingSetSize`, rounded down to 16 KiB ([`lane_max_buffer_length`]) | nothing: a choice |
+/// | `maxBufferLength` | the platform's, but at most three quarters of `recommendedMaxWorkingSetSize`, rounded down to 16 KiB, and at most 2 GiB ([`lane_max_buffer_length`], [`BUFFER_LENGTH_CAP`]) | nothing: a choice, under the most the platform's shaders address in a buffer |
 /// | `isFramebufferReadSupported` (SPI) | no for an x86-64 guest; the platform's for an arm64 guest ([`lane_flags`]) | nothing: a choice |
 /// | `supportsTileShaders`, `supportsNonSquareTileShaders`, `supportsImageBlocks` (SPI) | no ([`lane_flags`]) | tile pipelines, their non-square dispatch and imageblocks, Apple4's and Apple5's pieces |
 ///
@@ -438,20 +460,37 @@ fn lane_working_set(platform: Option<u64>, unified: bool, guest_ram: Option<u64>
     }
 }
 
+/// The most `maxBufferLength` answers, whatever the platform and the working set: 2 GiB, the
+/// Intel UHD 630 Mac's own answer (2147483648 bytes, docs/graphics-kext/dgpu-oracle.md, Q9).
+/// The Vulkan platform's runtime keeps a shader's offset from a buffer argument's bound address in
+/// 32 bits, so a shader's access 4 GiB or more past it lands exactly 4 GiB lower, in the same
+/// buffer, with no fault: metal2vulkan's test `scratch_accesses_past_4_gib` (job m3-max-42921,
+/// metal2vulkan development 4e02a34a38) read or wrote the word 4 GiB below in all 24 of its
+/// accesses past 4 GiB, on the CPU interpreter, lavapipe and RDNA3, and its own word in each
+/// access within 4 GiB. metal2vulkan's new runtime has one direct access form for a buffer
+/// argument, which needs a buffer of at most 2 GiB; at 2 GiB it timed level with or ahead of the
+/// old runtime's on every row metal2vulkan timed (an RX 550, an RX 7900 XTX, an RTX 2080). Each
+/// Mac answers its own GPU's (an AMD Radeon Pro 5300M 3208642560 bytes, an Apple M3 Max
+/// 41747087360), so a guest's frameworks take 2 GiB as a real Mac's answer.
+const BUFFER_LENGTH_CAP: u64 = 1 << 31;
+
 /// `maxBufferLength`: the platform's, but at most three quarters of `recommended_max_working_set`,
-/// rounded down to 16 KiB; the platform's alone where it gives no working set. That is the rule
+/// rounded down to 16 KiB, and at most [`BUFFER_LENGTH_CAP`]; the platform's under that cap alone
+/// where it gives no working set, and none where it gives no answer. Three quarters is the rule
 /// both Macs measured with GPU memory of their own answer by: an AMD Radeon Pro 5300M (macOS
 /// 26.7.1) 3208642560 of 4278190080 bytes, three quarters exactly, and an Apple M3 Max (macOS
 /// 27.0.1) 41747087360 of 55662788608, three quarters rounded down to its 16 KiB pages. It keeps the
 /// answer to a buffer the host's memory can hold: the Vulkan platform answers the driver's
 /// `maxBufferSize` (a terabyte on an RTX 5080), which no allocation reaches, and its working set is
-/// the GPU's device-local memory. Never above the platform's answer.
+/// the GPU's device-local memory. The cap keeps it to a buffer the platform's shaders address
+/// whole, in its direct form. Never above the platform's answer.
 fn lane_max_buffer_length(platform: Option<u64>, working_set: Option<u64>) -> Option<u64> {
     const PAGE: u64 = 16 << 10;
-    match (platform, working_set) {
+    let length = match (platform, working_set) {
         (Some(length), Some(set)) => Some(length.min(set / 4 * 3 / PAGE * PAGE)),
         (length, _) => length,
-    }
+    };
+    length.map(|length| length.min(BUFFER_LENGTH_CAP))
 }
 
 /// The device's `BOOL` SPI answers where the lane's differ from the platform's, for a guest of
@@ -760,6 +799,25 @@ mod tests {
         assert_eq!(family(&info, 7), None);
     }
 
+    /// The device makes rate maps where the platform answers a layer count of one or more (the
+    /// fake, 2, as an M3 Max), and not where it answers 0, as rt does, or has no answer
+    #[test]
+    fn rate_maps_follow_the_platform_s_layer_count() {
+        let p = Arc::new(FakePlatform::new());
+        let mut identity = p.device().identity_caps();
+        assert_eq!(
+            identity.sizes.largest_rasterization_rate_map_layer_count,
+            Some(2)
+        );
+        assert!(makes_rate_maps(&identity));
+        identity.sizes.largest_rasterization_rate_map_layer_count = Some(1);
+        assert!(makes_rate_maps(&identity));
+        identity.sizes.largest_rasterization_rate_map_layer_count = Some(0);
+        assert!(!makes_rate_maps(&identity));
+        identity.sizes.largest_rasterization_rate_map_layer_count = None;
+        assert!(!makes_rate_maps(&identity));
+    }
+
     /// The device makes mesh pipelines where the platform answers Metal3 (the fake, as an M3
     /// Max), and not where it answers no, or has no answer
     #[test]
@@ -907,6 +965,30 @@ mod tests {
         assert_eq!(answer(&apple7, 1008), Some(false));
     }
 
+    /// Apple8's 64-bit atomic minimum and maximum, whose texture form rt refuses, is not the
+    /// lane's: with every other piece, Apple1 to Apple7 stand and Apple8 and Apple9 do not
+    #[test]
+    fn ulong_atomic_min_max_holds_apple8_back() {
+        assert!(!WIRED.contains(&Piece::UlongAtomicMinMax));
+        let p = Arc::new(FakePlatform::new());
+        let mut identity = p.device().identity_caps();
+        let every_other: Vec<Piece> = (APPLE_PIECES.iter())
+            .flat_map(|(_, pieces)| pieces.iter().copied())
+            .filter(|&piece| piece != Piece::UlongAtomicMinMax)
+            .collect();
+        cap_apple_families(&mut identity, &every_other);
+        for family in 1001..=1007 {
+            assert_eq!(identity.families[at(family)], Some(true), "family {family}");
+        }
+        for family in [1008, 1009] {
+            assert_eq!(
+                identity.families[at(family)],
+                Some(false),
+                "family {family}"
+            );
+        }
+    }
+
     /// The identity is the platform's, a name longer than v1's 32 bytes whole and the memory as
     /// the platform shares it, but where the lane's table says otherwise: what the wire does
     /// not carry answers no
@@ -947,9 +1029,12 @@ mod tests {
             info.sizes[0],
             identity.sizes.recommended_max_working_set_size.unwrap()
         );
+        // maxBufferLength the platform's, an M3 Max's 41747087360 on the fake, past the lane's
+        // 2 GiB.
+        assert_eq!(identity.sizes.max_buffer_length, Some(41_747_087_360));
         assert_eq!(
             info.sizes[reims_vgpu_graphics::wire::RGFX_DEVICE_INFO_MAX_BUFFER_LENGTH],
-            identity.sizes.max_buffer_length.unwrap()
+            BUFFER_LENGTH_CAP
         );
         // maximum_concurrent_compilation_task_count is the device's compile threads.
         assert_eq!(info.sizes[12], 4);
@@ -970,32 +1055,49 @@ mod tests {
     }
 
     /// `maxBufferLength` is three quarters of the working set rounded down to 16 KiB where that is
-    /// below the platform's answer, as the 5300M's and the M3 Max's answers are of theirs, and the
-    /// platform's otherwise; the linear texture alignments are the platform's, below 256 bytes as
-    /// past it; for an x86-64 guest the framebuffer read, tile shader and imageblock answers are
-    /// no, whatever the platform's, and the other SPI flags the platform's.
+    /// below the platform's answer, and the platform's otherwise, but never past 2 GiB, the Intel
+    /// UHD 630's answer, which the platform's shaders address whole; the linear texture
+    /// alignments are the platform's, below 256 bytes as past it; for an x86-64 guest the
+    /// framebuffer read, tile shader and imageblock answers are no, whatever the platform's, and
+    /// the other SPI flags the platform's.
     #[test]
     fn the_lanes_buffer_length_and_spi_flags_and_the_platforms_linear_alignments() {
-        // An RTX 5080 on the Vulkan platform: a terabyte against 17094934528 bytes of VRAM.
+        const CAP: u64 = 2_147_483_648;
+        assert_eq!(BUFFER_LENGTH_CAP, CAP);
+        // An RTX 5080 on the Vulkan platform: a terabyte against 17094934528 bytes of VRAM, whose
+        // three quarters, 12821200896 bytes, pass the cap.
         assert_eq!(
             lane_max_buffer_length(Some(1 << 40), Some(17_094_934_528)),
-            Some(12_821_200_896)
+            Some(CAP)
         );
-        // The 5300M's and the M3 Max's own answers, from their working sets.
+        // The 5300M's and the M3 Max's working sets give the cap, where the 5300M answers
+        // 3208642560 bytes, three quarters of its, and the M3 Max 41747087360.
         assert_eq!(
             lane_max_buffer_length(Some(u64::MAX), Some(4_278_190_080)),
-            Some(3_208_642_560)
+            Some(CAP)
         );
         assert_eq!(
             lane_max_buffer_length(Some(u64::MAX), Some(55_662_788_608)),
-            Some(41_747_087_360)
+            Some(CAP)
         );
-        // Never above the platform's; the platform's where it gives no working set.
+        // Of a working set of 3 GiB the cap, where three quarters are 2.25 GiB; of one of 2 GiB
+        // three quarters, 1.5 GiB.
+        assert_eq!(
+            lane_max_buffer_length(Some(u64::MAX), Some(3 << 30)),
+            Some(CAP)
+        );
+        assert_eq!(
+            lane_max_buffer_length(Some(u64::MAX), Some(2 << 30)),
+            Some(1_610_612_736)
+        );
+        // Never above the platform's; the platform's where it gives no working set, but never
+        // past the cap; none where the platform answers none.
         assert_eq!(
             lane_max_buffer_length(Some(4096), Some(1 << 34)),
             Some(4096)
         );
         assert_eq!(lane_max_buffer_length(Some(4096), None), Some(4096));
+        assert_eq!(lane_max_buffer_length(Some(1 << 40), None), Some(CAP));
         assert_eq!(lane_max_buffer_length(None, Some(1 << 34)), None);
 
         let p = Arc::new(FakePlatform::new());
@@ -1005,7 +1107,7 @@ mod tests {
         identity.sizes.recommended_max_working_set_size = Some(17_094_934_528);
         // The fake answers 16 for both alignments, and yes for every SPI flag.
         let info = device_info(&caps, identity.clone(), 4, GuestArch::X86_64, None);
-        assert_eq!(info.sizes[7], 12_821_200_896);
+        assert_eq!(info.sizes[7], CAP);
         // device_linear_texture_alignment_bytes first, linear_texture_alignment_bytes fourth: the
         // fake's 16, as an M3 Max answers.
         assert_eq!(info.limits[0], 16);
@@ -1062,7 +1164,7 @@ mod tests {
     /// On a GPU that shares the CPU's memory the working set is three quarters of the guest's RAM
     /// rounded down to 16 KiB, for an x86-64 and an arm64 guest alike, or the platform's where that
     /// is less or the host maps no RAM; on a GPU of its own memory it is the platform's;
-    /// `maxBufferLength` follows the working set
+    /// `maxBufferLength` follows the working set, up to 2 GiB
     #[test]
     fn a_unified_gpu_s_working_set_is_three_quarters_of_the_guest_s_ram() {
         const GIB: u64 = 1 << 30;
@@ -1090,7 +1192,8 @@ mod tests {
         assert_eq!(lane_working_set(geforce, false, Some(8 * GIB)), geforce);
 
         // In the blob: the working set first, and maxBufferLength three quarters of it, alike
-        // for both architectures.
+        // for both architectures, but at most 2 GiB: three quarters of 6 GiB are 4831838208
+        // bytes.
         const MAX_BUFFER_LENGTH: usize =
             reims_vgpu_graphics::wire::RGFX_DEVICE_INFO_MAX_BUFFER_LENGTH;
         let p = Arc::new(FakePlatform::new());
@@ -1102,13 +1205,20 @@ mod tests {
         for guest in [GuestArch::X86_64, GuestArch::Arm64] {
             let info = device_info(&caps, identity.clone(), 4, guest, Some(8 * GIB));
             assert_eq!(info.sizes[0], 6 * GIB, "{guest:?}");
-            assert_eq!(info.sizes[MAX_BUFFER_LENGTH], 4_831_838_208, "{guest:?}");
+            assert_eq!(info.sizes[MAX_BUFFER_LENGTH], 2_147_483_648, "{guest:?}");
         }
         identity.flags.has_unified_memory = Some(false);
         identity.sizes.recommended_max_working_set_size = geforce;
-        let info = device_info(&caps, identity, 4, GuestArch::X86_64, Some(8 * GIB));
+        let info = device_info(&caps, identity.clone(), 4, GuestArch::X86_64, Some(8 * GIB));
         assert_eq!(info.sizes[0], 17_094_934_528);
-        assert_eq!(info.sizes[MAX_BUFFER_LENGTH], 12_821_200_896);
+        assert_eq!(info.sizes[MAX_BUFFER_LENGTH], 2_147_483_648);
+        // A guest of 3 GiB on a GPU that shares the CPU's memory: three quarters of its 2.25 GiB,
+        // below the cap.
+        identity.flags.has_unified_memory = Some(true);
+        identity.sizes.recommended_max_working_set_size = radeon;
+        let info = device_info(&caps, identity, 4, GuestArch::X86_64, Some(3 * GIB));
+        assert_eq!(info.sizes[0], 2_415_919_104);
+        assert_eq!(info.sizes[MAX_BUFFER_LENGTH], 1_811_939_328);
     }
 
     /// `isFramebufferReadSupported` follows the guest: an x86-64 guest's device answers no, an

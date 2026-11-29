@@ -1,5 +1,5 @@
 //! USB passthrough: the host's USB devices a VM's guest is given, through QEMU's `usb-host` on
-//! the VM's xHCI controller, on Linux hosts.
+//! the VM's xHCI controller ([`bus`]), on Linux hosts, to x86-64 and arm64 VMs alike.
 //!
 //! - A chosen device is kept in the VM's settings ([`UsbDevice`], a `[[usb]]` table) by its
 //!   vendor and product IDs, which follow it from port to port. One chosen while the host has
@@ -15,10 +15,15 @@
 //!   back when it is plugged in again.
 //! - While the VM runs, a device chosen or taken back is attached or detached at once, with
 //!   QMP's `device_add` and `device_del`, and kept for the next start ([`apply`]).
+//! - QEMU resets the device itself (`libusb_reset_device`) at a port reset the guest asks for
+//!   and as it lets go of the device, except for Apple's iOS devices ([`never_reset`]): a reset
+//!   makes an iPhone leave the bus and come back as a new device, and either reset, on top of the
+//!   mode switch macOS asks of it, drove it off the bus until it was plugged in again.
 //! - QEMU opens the device's file, `/dev/bus/usb/BBB/DDD`, which only root may write unless a
 //!   udev rule says otherwise: scripts/install-ctl.sh adds one ([`UDEV_RULE`]), which gives USB
 //!   devices other than hubs to the kvm group and to the user at the host's screen.
 
+use crate::host::{Host, Os, Profile};
 use crate::vm::{UsbDevice, Vm, parse_usb_port};
 use crate::{qmp, runtime};
 use anyhow::{Context, Result, bail};
@@ -365,32 +370,79 @@ pub fn qemu_id(u: &UsbDevice) -> String {
     id
 }
 
-/// The `-device` that passes `u` through, on the q35 machine's xHCI controller.
-pub fn device_arg(u: &UsbDevice) -> Result<String> {
+/// What reims-ctl says where it gives no VM the host's USB devices.
+pub const LINUX_ONLY: &str = "USB passthrough is for VMs on Linux hosts";
+
+/// Whether this host's VMs can be given its USB devices: where they run, on Linux. x86-64 VMs on
+/// Windows are not refused, as before, though `host_devices` lists none there. Else why not.
+pub fn available(host: Host) -> Result<(), &'static str> {
+    match host.default_profile() {
+        None => Err(crate::host::UNSUPPORTED),
+        Some(Profile::VmappleArm64) if host.os != Os::Linux => Err(LINUX_ONLY),
+        Some(_) => Ok(()),
+    }
+}
+
+/// The USB bus of the VM's xHCI controller, which its host devices go on: on q35 the controller
+/// reims-ctl adds, `xhci`; on `vmapple` the machine's own, which has no id, so that its bus is
+/// named from its type (hw/core/bus.c, `qbus_init_internal`), the only USB bus there.
+pub fn bus(profile: Profile) -> &'static str {
+    match profile {
+        Profile::Q35X86_64 => "xhci.0",
+        Profile::VmappleArm64 => "usb-bus.0",
+    }
+}
+
+/// Whether QEMU never resets the device with IDs `v` and `p`: neither at the guest's port resets
+/// (`usb-host`'s `guest-reset=off`) nor as it lets go of it, at a `device_del`, an unplug or
+/// QEMU's exit (`reset-on-close=off`, vendor/qemu's own). Apple's iOS devices, the IDs usbmuxd's
+/// udev rule names (39-usbmuxd.rules: `5ac/12[9a][0-9a-f]`, `5ac/190[1-5]`, `5ac/8600`). A
+/// reset makes an iPhone leave the bus and come back as a new device. macOS asks a new iPhone to
+/// switch its USB mode (vendor request 0xc052), which re-enumerates it once. With the guest's
+/// resets passed on as well it re-enumerated again at each, and after the second mode switch it
+/// left the bus until it was plugged in again; after the reset QEMU made as a VM stopped, the
+/// next VM's mode switch did the same. Without the guest's resets, it re-enumerated once at its
+/// first boot, and across a guest restart, in which QEMU let go of nothing, the guest found it in
+/// the mode it had set, asked no switch, and drove it; a VM stopped and started again unreset is
+/// not measured (docs/qemu.md, "arm64 guests: USB passthrough"). Every other device keeps QEMU's
+/// defaults, with which a USB stick and an audio device were measured.
+pub fn never_reset(v: u16, p: u16) -> bool {
+    v == 0x05ac && matches!(p, 0x1290..=0x12af | 0x1901..=0x1905 | 0x8600)
+}
+
+/// The `-device` that passes `u` through, on `bus`, the VM's xHCI controller's ([`bus`]).
+pub fn device_arg(u: &UsbDevice, bus: &str) -> Result<String> {
     let (v, p) = u.ids()?;
     let mut a = format!(
-        "usb-host,id={},bus=xhci.0,vendorid={v:#06x},productid={p:#06x}",
+        "usb-host,id={},bus={bus},vendorid={v:#06x},productid={p:#06x}",
         qemu_id(u)
     );
     if let Some((bus, port)) = u.bus_port()? {
         a.push_str(&format!(",hostbus={bus},hostport={port}"));
     }
+    if never_reset(v, p) {
+        a.push_str(",guest-reset=off,reset-on-close=off");
+    }
     Ok(a)
 }
 
 /// QMP's `device_add` arguments for the same device, typed as QMP takes them.
-fn device_add(u: &UsbDevice) -> Result<serde_json::Value> {
+fn device_add(u: &UsbDevice, bus: &str) -> Result<serde_json::Value> {
     let (v, p) = u.ids()?;
     let mut a = json!({
         "driver": "usb-host",
         "id": qemu_id(u),
-        "bus": "xhci.0",
+        "bus": bus,
         "vendorid": v,
         "productid": p,
     });
     if let Some((bus, port)) = u.bus_port()? {
         a["hostbus"] = json!(bus);
         a["hostport"] = json!(port);
+    }
+    if never_reset(v, p) {
+        a["guest-reset"] = json!(false);
+        a["reset-on-close"] = json!(false);
     }
     Ok(a)
 }
@@ -451,7 +503,7 @@ pub fn apply(
     }
     for u in new {
         let plugged = devices.iter().find(|d| d.is(u));
-        match q.execute("device_add", Some(device_add(u)?)) {
+        match q.execute("device_add", Some(device_add(u, bus(now.config.profile))?)) {
             Ok(_) => said.push(match plugged {
                 Some(d) if !d.usable() => {
                     format!("{name}: {} can't be the guest's: {}", label(u), unusable(d))
@@ -853,19 +905,24 @@ mod tests {
         let u = choice("1050:0407", None, "YubiKey");
         assert_eq!(qemu_id(&u), "usb-1050-0407");
         assert_eq!(
-            device_arg(&u).unwrap(),
+            device_arg(&u, bus(Profile::Q35X86_64)).unwrap(),
             "usb-host,id=usb-1050-0407,bus=xhci.0,vendorid=0x1050,productid=0x0407"
+        );
+        // On vmapple, the machine's own controller's bus.
+        assert_eq!(
+            device_arg(&u, bus(Profile::VmappleArm64)).unwrap(),
+            "usb-host,id=usb-1050-0407,bus=usb-bus.0,vendorid=0x1050,productid=0x0407"
         );
         let u = choice("0403:6001", Some("3-2.1"), "FT232R");
         assert_eq!(qemu_id(&u), "usb-0403-6001-3-2.1");
         assert_eq!(
-            device_arg(&u).unwrap(),
+            device_arg(&u, "xhci.0").unwrap(),
             "usb-host,id=usb-0403-6001-3-2.1,bus=xhci.0,vendorid=0x0403,productid=0x6001,\
              hostbus=3,hostport=2.1"
         );
         // QMP takes the IDs and the bus as numbers, the port as a string.
         assert_eq!(
-            device_add(&u).unwrap(),
+            device_add(&u, "xhci.0").unwrap(),
             json!({
                 "driver": "usb-host",
                 "id": "usb-0403-6001-3-2.1",
@@ -876,8 +933,48 @@ mod tests {
                 "hostport": "2.1",
             })
         );
-        assert!(device_arg(&choice("1050:04070", None, "")).is_err());
-        assert!(device_arg(&choice("1050:0407", Some("3-2.1,x=y"), "")).is_err());
+        // An iPhone is never reset, for the guest nor at its close: on the command line and
+        // over QMP.
+        let u = choice("05ac:12a8", None, "iPhone");
+        assert_eq!(
+            device_arg(&u, "usb-bus.0").unwrap(),
+            "usb-host,id=usb-05ac-12a8,bus=usb-bus.0,vendorid=0x05ac,productid=0x12a8,\
+             guest-reset=off,reset-on-close=off"
+        );
+        let a = device_add(&u, "usb-bus.0").unwrap();
+        assert_eq!(a["guest-reset"], json!(false));
+        assert_eq!(a["reset-on-close"], json!(false));
+        let a = device_add(&choice("1050:0407", None, ""), "xhci.0").unwrap();
+        assert!(a["guest-reset"].is_null() && a["reset-on-close"].is_null());
+        assert!(device_arg(&choice("1050:04070", None, ""), "xhci.0").is_err());
+        assert!(device_arg(&choice("1050:0407", Some("3-2.1,x=y"), ""), "xhci.0").is_err());
+    }
+
+    /// Apple's iOS devices, as usbmuxd's udev rule names them, and those alone are never reset:
+    /// an iPhone, an iPad, an Apple TV; not a Mac's keyboard, nor another vendor's device with an
+    /// iPhone's product ID.
+    #[test]
+    fn apple_ios_devices_are_never_reset() {
+        for p in [0x1290, 0x12a8, 0x12ab, 0x12af, 0x1901, 0x1905, 0x8600] {
+            assert!(never_reset(0x05ac, p), "{p:#x}");
+        }
+        for p in [0x128f, 0x12b0, 0x1900, 0x1906, 0x8601, 0x024f] {
+            assert!(!never_reset(0x05ac, p), "{p:#x}");
+        }
+        assert!(!never_reset(0x1050, 0x12a8));
+    }
+
+    /// A host's VMs take its USB devices where it runs them on Linux: x86-64 VMs there and on
+    /// Windows, as before, and arm64 VMs on arm64 Linux and on Linux on x86-64; not on a Mac.
+    #[test]
+    fn vms_take_usb_devices_on_linux_hosts() {
+        use crate::host::Arch;
+        let on = |os, arch| available(Host { os, arch });
+        assert_eq!(on(Os::Linux, Arch::X86_64), Ok(()));
+        assert_eq!(on(Os::Linux, Arch::Aarch64), Ok(()));
+        assert_eq!(on(Os::Windows, Arch::X86_64), Ok(()));
+        assert_eq!(on(Os::Mac, Arch::Aarch64), Err(LINUX_ONLY));
+        assert_eq!(on(Os::Mac, Arch::X86_64), Err(crate::host::UNSUPPORTED));
     }
 
     /// The rule `usb --help` shows and the fix names is the one scripts/install-ctl.sh writes,

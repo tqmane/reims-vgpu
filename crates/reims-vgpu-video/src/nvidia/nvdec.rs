@@ -4,10 +4,12 @@
 //! and the DPB kept, by our own codec code; NVDEC gets each picture's
 //! parameters as `CUVIDPICPARAMS`, as VA-API gets its buffers.
 
+pub(crate) mod av1;
 pub(crate) mod decoder;
 pub(crate) mod ffi;
 pub(crate) mod h264;
 pub(crate) mod hevc;
+pub(crate) mod vp9;
 
 use std::sync::OnceLock;
 
@@ -48,16 +50,22 @@ pub enum NvdecCodec {
     H264,
     /// HEVC.
     Hevc,
+    /// AV1.
+    Av1,
+    /// VP9.
+    Vp9,
 }
 
 impl NvdecCodec {
     /// Every codec, in `cudaVideoCodec`'s order.
-    pub const ALL: [Self; 2] = [Self::H264, Self::Hevc];
+    pub const ALL: [Self; 4] = [Self::H264, Self::Hevc, Self::Av1, Self::Vp9];
 
     pub(crate) fn raw(self) -> ffi::cudaVideoCodec {
         match self {
             Self::H264 => ffi::cudaVideoCodec_H264,
             Self::Hevc => ffi::cudaVideoCodec_HEVC,
+            Self::Av1 => ffi::cudaVideoCodec_AV1,
+            Self::Vp9 => ffi::cudaVideoCodec_VP9,
         }
     }
 }

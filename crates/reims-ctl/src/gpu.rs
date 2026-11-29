@@ -1,18 +1,19 @@
 //! The host's GPUs a VM can be given.
 //!
-//! On Linux and Windows the library runs on Vulkan. Of the host's GPUs it opens the only one, or,
-//! of several, the one that ran a short workload fastest, timed once for each set of GPUs and
-//! drivers (reims-vgpu-vulkan's `device_choice`), unless the host's user picked one. The list
-//! comes from asking each driver's manifest (an ICD JSON file) in a child process (`reims-ctl
-//! __vulkan-probe`), so a driver that hangs or crashes costs only that one. The manifests are
-//! the loader's: on Linux in its search paths, on Windows in the registry ([`icd_files`]).
+//! On Linux and Windows the library runs on Vulkan. Of the host's GPUs it opens the one the host's
+//! user picked, else the only one, else the first in the runtime's order of kinds, discrete
+//! before integrated; it times none (reims-vgpu-vulkan's `device_choice`, `chosen_untimed`). The
+//! list comes from asking each driver's manifest (an ICD JSON file) in a child process
+//! (`reims-ctl __vulkan-probe`), so a driver that hangs or crashes costs only that one. The
+//! manifests are the loader's: on Linux in its search paths, on Windows in the registry
+//! ([`icd_files`]).
 //!
 //! **A VM's GPU.** A GPU picked from the list is named by its vendor and device IDs, in
 //! `MESA_VK_DEVICE_SELECT` and `VK_LOADER_DEVICE_SELECT` ([`crate::vm::Gpu::select`]): both list
-//! that GPU first without hiding the others, and the library opens the first. Every driver still
-//! loads, so the library also sees the GPU the desktop composites the window on, and where that
-//! is another GPU it presents the window from a device of its own there, instead of sending every
-//! frame across from the pick. Mesa's device-select layer reads the first; it sorts the GPUs after
+//! that GPU first without hiding the others, and the library opens the one they name. Its window
+//! presents from that GPU, the process's one device, wherever the desktop composites it: where
+//! that is another GPU, each frame crosses to it through the window system (reims-vgpu's
+//! `graphics/rt_window.rs`). Mesa's device-select layer reads the first; it sorts the GPUs after
 //! the loader does and puts its own default first, so the loader's variable alone leaves that
 //! default first. The loader reads the second, on a host without the layer. **Measured** on a host
 //! with an RTX 3090 and a Radeon 780M (loader 1.4.363, Mesa 26.2.6's layer, 2026-11-14): the
@@ -29,6 +30,18 @@
 //!   driver;
 //! - a manifest given by its path (`--gpu FILE.json`), which may be a driver outside the
 //!   loader's search paths, or a second driver for a GPU the loader reaches by its own.
+//!
+//! **A probe past its manifest.** A manifest names one driver, so a probe that finds GPUs of
+//! several drivers (by `VkPhysicalDeviceDriverProperties::driverID`, else by vendor) shows a
+//! loader that did not keep to it, nor would keep a VM's process to it: its GPUs are named by
+//! their IDs alone ([`GpuInfo::past_manifest`]), and one another manifest's probe found is listed
+//! from that probe. **Seen** in a user's report from a Windows host with an Intel GPU and a GTX
+//! 1650 Ti: the probe of Intel's manifest found both GPUs, so the GTX was saved under that
+//! manifest, and QEMU's run limited to it found both too. Why is not confirmed; a loader that
+//! ignores `VK_DRIVER_FILES` in an elevated process would do it. The library reads
+//! `MESA_VK_DEVICE_SELECT` itself (reims-vgpu-vulkan's `device_choice`), so IDs name the pick
+//! wherever the loader runs. A VM an older reims-ctl gave a GPU so, under a manifest whose probe
+//! now goes past it, is named by that GPU's IDs once ([`crate::migrate`], migration 6).
 
 use serde::{Deserialize, Serialize};
 use std::path::PathBuf;
@@ -47,10 +60,30 @@ pub struct GpuInfo {
     /// Whether another manifest reaches a GPU of the same vendor and device IDs.
     #[serde(default)]
     pub shares_ids: bool,
+    /// The driver's `VkDriverId`, where it says (Vulkan 1.2): 0 where it does not.
+    #[serde(default)]
+    pub driver_id: u32,
+    /// Whether the probe of [`GpuInfo::driver_file`] found GPUs of other drivers too, so that
+    /// manifest is not known to be this GPU's (the module doc): only its IDs name it.
+    #[serde(default)]
+    pub past_manifest: bool,
+    /// The driver's version as Vulkan gives it (`VkPhysicalDeviceProperties::driverVersion`),
+    /// raw: how it encodes a version is each vendor's own.
+    #[serde(default)]
+    pub driver_version: u32,
+    /// The driver's own name and version text (`VkPhysicalDeviceDriverProperties`'
+    /// `driverName` and `driverInfo`), where it says (Vulkan 1.2): empty where it does not.
+    #[serde(default)]
+    pub driver_name: String,
+    #[serde(default)]
+    pub driver_info: String,
 }
 
 impl GpuInfo {
     pub fn label(&self) -> String {
+        if self.past_manifest {
+            return format!("{} ({})", self.name, self.kind);
+        }
         let file = self
             .driver_file
             .file_name()
@@ -60,10 +93,10 @@ impl GpuInfo {
     }
 
     /// The VM's settings for this GPU: named by its IDs, unless it is a CPU implementation or
-    /// another manifest reaches a GPU of the same IDs, which its driver's manifest names alone
-    /// (the module doc).
+    /// another manifest reaches a GPU of the same IDs, which its driver's manifest names alone;
+    /// by its IDs wherever its probe went past its manifest (the module doc).
     pub fn to_config(&self) -> crate::vm::Gpu {
-        let by_ids = self.kind != "cpu" && !self.shares_ids;
+        let by_ids = self.past_manifest || (self.kind != "cpu" && !self.shares_ids);
         crate::vm::Gpu {
             driver_file: Some(self.driver_file.clone()),
             device_id: self.shares_driver.then_some(self.device_id),
@@ -131,6 +164,12 @@ pub fn icd_files() -> Vec<PathBuf> {
 
 /// The host's GPUs, each with the driver manifest that reaches it.
 pub fn list() -> Vec<GpuInfo> {
+    from_probes(probes())
+}
+
+/// What each driver's manifest's probe found, in the loader's order of manifests: the GPUs, each
+/// with that manifest as its [`GpuInfo::driver_file`].
+pub fn probes() -> Vec<Vec<GpuInfo>> {
     if !cfg!(any(target_os = "linux", windows)) {
         return Vec::new();
     }
@@ -144,28 +183,47 @@ pub fn list() -> Vec<GpuInfo> {
             std::thread::spawn(move || probe(&exe, &file))
         })
         .collect();
-    let mut gpus: Vec<GpuInfo> = handles
-        .into_iter()
-        .filter_map(|h| h.join().ok())
-        .flatten()
-        .collect();
-    // One GPU can be reached through two manifests (a 32-bit and a 64-bit one, say): keep the
-    // first.
-    let mut seen = Vec::new();
-    gpus.retain(|g| {
-        let key = (
-            g.vendor_id,
-            g.device_id,
-            g.name.clone(),
-            g.driver_file.file_name().map(|f| f.to_os_string()),
-        );
-        if seen.contains(&key) {
-            false
-        } else {
-            seen.push(key);
-            true
+    handles.into_iter().filter_map(|h| h.join().ok()).collect()
+}
+
+/// Whether `probe`, what one manifest's probe found, holds GPUs of several drivers (by
+/// `driverID`, else by vendor), so it went past its manifest (the module doc).
+pub fn went_past(probe: &[GpuInfo]) -> bool {
+    let driver = |g: &GpuInfo| match g.driver_id {
+        0 => (0, g.vendor_id),
+        id => (id, 0),
+    };
+    probe.iter().any(|g| driver(g) != driver(&probe[0]))
+}
+
+/// The host's GPUs from each manifest's probe, in the loader's order of manifests: a probe that
+/// found several drivers' GPUs marked [`GpuInfo::past_manifest`], and each GPU listed once,
+/// discrete before integrated.
+pub fn from_probes(probes: Vec<Vec<GpuInfo>>) -> Vec<GpuInfo> {
+    let mut found: Vec<GpuInfo> = Vec::new();
+    for mut probe in probes {
+        let past = went_past(&probe);
+        for g in &mut probe {
+            g.past_manifest = past;
         }
-    });
+        found.extend(probe);
+    }
+    // Those found through their own manifest first. One GPU can be reached through two manifests
+    // (a 32-bit and a 64-bit one, say): keep the first. One found past its manifest is kept only
+    // where none kept has its IDs, which alone name it.
+    found.sort_by_key(|g| g.past_manifest);
+    let mut gpus: Vec<GpuInfo> = Vec::new();
+    for g in found {
+        let ids = (g.vendor_id, g.device_id);
+        let seen = gpus.iter().any(|k| {
+            (k.vendor_id, k.device_id) == ids
+                && (g.past_manifest
+                    || (k.name == g.name && k.driver_file.file_name() == g.driver_file.file_name()))
+        });
+        if !seen {
+            gpus.push(g);
+        }
+    }
     mark_shared(&mut gpus);
     let rank = |k: &str| match k {
         "discrete" => 0,
@@ -250,7 +308,7 @@ pub fn probe_main() -> i32 {
         let Ok(entry) = ash::Entry::load() else {
             return 1;
         };
-        let app = vk::ApplicationInfo::default().api_version(vk::make_api_version(0, 1, 1, 0));
+        let app = vk::ApplicationInfo::default().api_version(vk::make_api_version(0, 1, 2, 0));
         let ci = vk::InstanceCreateInfo::default().application_info(&app);
         let Ok(instance) = entry.create_instance(&ci, None) else {
             return 1;
@@ -269,6 +327,22 @@ pub fn probe_main() -> i32 {
                     vk::PhysicalDeviceType::CPU => "cpu",
                     _ => "other",
                 };
+                // VkPhysicalDeviceDriverProperties is Vulkan 1.2's.
+                let v = p.api_version;
+                let text = |c: &std::ffi::CStr| c.to_string_lossy().into_owned();
+                let says_driver = vk::api_version_major(v) > 1 || vk::api_version_minor(v) >= 2;
+                let (driver_id, driver_name, driver_info) = if says_driver {
+                    let mut driver = vk::PhysicalDeviceDriverProperties::default();
+                    let mut p2 = vk::PhysicalDeviceProperties2::default().push_next(&mut driver);
+                    instance.get_physical_device_properties2(pd, &mut p2);
+                    (
+                        driver.driver_id.as_raw() as u32,
+                        driver.driver_name_as_c_str().map(text).unwrap_or_default(),
+                        driver.driver_info_as_c_str().map(text).unwrap_or_default(),
+                    )
+                } else {
+                    (0, String::new(), String::new())
+                };
                 let info = GpuInfo {
                     name,
                     vendor_id: p.vendor_id,
@@ -277,6 +351,11 @@ pub fn probe_main() -> i32 {
                     driver_file: PathBuf::new(),
                     shares_driver: false,
                     shares_ids: false,
+                    driver_id,
+                    past_manifest: false,
+                    driver_version: p.driver_version,
+                    driver_name,
+                    driver_info,
                 };
                 println!("{}", serde_json::to_string(&info).unwrap());
             }
@@ -304,6 +383,11 @@ mod tests {
             driver_file: file.into(),
             shares_driver: false,
             shares_ids: false,
+            driver_id: 0,
+            past_manifest: false,
+            driver_version: 0,
+            driver_name: String::new(),
+            driver_info: String::new(),
         }
     }
 
@@ -384,5 +468,91 @@ mod tests {
         let small = gpu("virtio", (0x1af4, 0x50), "virtual", "/icd/virtio.json");
         assert_eq!(small.to_config().select.as_deref(), Some("1af4:0050"));
         assert_eq!(small.to_config().selected().unwrap(), Some((0x1af4, 0x50)));
+    }
+
+    /// A probe that found several drivers' GPUs went past its manifest: its GPUs are named by
+    /// their IDs, and one a probe of its own manifest found is listed from that probe. Seen on a
+    /// Windows host, where the probe of Intel's manifest found the GTX too and saved it under
+    /// Intel's manifest.
+    #[test]
+    fn gpus_a_probe_found_past_its_manifest_are_named_by_their_ids() {
+        let found = |name: &str, ids: (u32, u32), kind: &str, file: &str, driver_id: u32| GpuInfo {
+            driver_id,
+            ..gpu(name, ids, kind, file)
+        };
+        let (intel, nvidia) = ("/icd/igvk64.json", "/icd/nv-vk64.json");
+        let uhd = |file| found("Intel UHD", (0x8086, 0x9bc4), "integrated", file, 5);
+        let gtx = |file| found("GTX 1650 Ti", (0x10de, 0x1f95), "discrete", file, 4);
+        let picks = |gpus: &[GpuInfo]| {
+            gpus.iter()
+                .map(|g| {
+                    let c = g.to_config();
+                    (g.name.clone(), c.select, c.driver_file, g.past_manifest)
+                })
+                .collect::<Vec<_>>()
+        };
+        let pick = |name: &str, select: &str, file: &str, past| {
+            (
+                name.to_owned(),
+                Some(select.to_owned()),
+                Some(PathBuf::from(file)),
+                past,
+            )
+        };
+        // Every probe found both GPUs: each is listed once, by its IDs.
+        let every = from_probes(vec![
+            vec![uhd(intel), gtx(intel)],
+            vec![gtx(nvidia), uhd(nvidia)],
+        ]);
+        assert_eq!(
+            picks(&every),
+            [
+                pick("GTX 1650 Ti", "10de:1f95", intel, true),
+                pick("Intel UHD", "8086:9bc4", intel, true)
+            ]
+        );
+        assert_eq!(every[0].label(), "GTX 1650 Ti (discrete)");
+        assert_ne!(
+            every[0].to_config(),
+            every[1].to_config(),
+            "the picks differ"
+        );
+        // NVIDIA's probe kept to its manifest: the GTX is listed from it.
+        let one = from_probes(vec![vec![uhd(intel), gtx(intel)], vec![gtx(nvidia)]]);
+        assert_eq!(
+            picks(&one),
+            [
+                pick("GTX 1650 Ti", "10de:1f95", nvidia, false),
+                pick("Intel UHD", "8086:9bc4", intel, true)
+            ]
+        );
+        // Each probe kept to its manifest: as before.
+        let both = from_probes(vec![vec![uhd(intel)], vec![gtx(nvidia)]]);
+        assert_eq!(
+            picks(&both),
+            [
+                pick("GTX 1650 Ti", "10de:1f95", nvidia, false),
+                pick("Intel UHD", "8086:9bc4", intel, false)
+            ]
+        );
+        assert_eq!(both[0].label(), "GTX 1650 Ti (discrete, nv-vk64.json)");
+        // Drivers that do not say their ID are told apart by vendor; two manifests of one name
+        // (a 32-bit and a 64-bit one) list a GPU once.
+        let unsaid = from_probes(vec![
+            vec![found("A", (0x1002, 1), "discrete", "/a/x.json", 0)],
+            vec![found("A", (0x1002, 1), "discrete", "/b/x.json", 0)],
+            vec![
+                found("B", (0x10de, 2), "discrete", "/c/y.json", 0),
+                found("C", (0x8086, 3), "integrated", "/c/y.json", 0),
+            ],
+        ]);
+        assert_eq!(
+            picks(&unsaid),
+            [
+                pick("A", "1002:0001", "/a/x.json", false),
+                pick("B", "10de:0002", "/c/y.json", true),
+                pick("C", "8086:0003", "/c/y.json", true)
+            ]
+        );
     }
 }

@@ -3,7 +3,7 @@
 # crates/reims-vgpu-window/features.md up to "On Linux", plus the refresh
 # rate on a ProMotion screen, on boots of an arm64 macOS guest with the
 # reims-graphics device on Ambrosia under HVF (docs/qemu.md, "arm64 guests"),
-# at the Mac, in an unlocked session. About 15 minutes. It walks SDL3's window
+# at the Mac, in an unlocked session. About 18 minutes. It walks SDL3's window
 # by default; IMPL=appkit walks AppKit's, to compare.
 #
 #   scripts/internal/walk_window_macos.sh VM_DIR
@@ -199,7 +199,7 @@ ended() {
 } >>"$RESULTS"
 
 cat <<EOF
-The walk of the $IMPL window: three boots of $VM_DIR, about 15 minutes.
+The walk of the $IMPL window: four boots of $VM_DIR, about 18 minutes.
 Results go to $RESULTS. Keep the Mac on its built-in screen unless a step
 asks for another. Have the guest's Terminal handy: some steps run a command
 in it. While input is captured the pointer stays over the guest's image:
@@ -288,7 +288,7 @@ fi
 echo "  screendump: $(tail -1 "$RESULTS")"
 
 wait_for "Release capture, then close the window with its red button"
-step L1 "Closing the window powers the VM off, and QEMU exits."
+step L1 "Closing the window asks in a sheet on it: \"Turn off the VM?\", \"The VM turns off at once, as if its power were cut. Unsaved work in it is lost.\", Cancel (the default, Return) and Turn Off. Cancel: the window and the VM run on, no key stuck in the guest. Close it again and choose Turn Off: the VM powers off, and QEMU exits."
 ended windowed
 
 # ---------------------------------------------------------------- boot 2
@@ -299,7 +299,7 @@ step B3 "The window takes keys and clicks as a titled one does: click to capture
 step M2 "In the guest's System Settings > Displays: one mode, the borderless window's pixels with its width a multiple of 16 and its height even, HiDPI on a Retina screen, at the rate the host screen is set to (its highest is $(refresh_hz) Hz here) (tests: geometry::a_drawable_offers_a_mode_a_multiple_of_16_wide_drawn_unscaled, screens::a_screen_runs_at_its_current_mode_s_rate)."
 step B4 "Change the host's screen: System Settings > Displays, pick another \"Larger Text\"/\"More Space\" size: the window re-fills its screen, and the guest takes its new size. (With a second screen, unplugging it moves its window to the main screen.) Set it back afterwards."
 wait_for "Uncaptured, press ⌘Q"
-step L4 "⌘Q while uncaptured powers the VM off, and QEMU exits."
+step L4 "⌘Q while uncaptured asks once, in a sheet on the window; Cancel keeps the VM running; ⌘Q again and Turn Off powers the VM off, and QEMU exits."
 ended borderless
 
 # ---------------------------------------------------------------- boot 3
@@ -307,6 +307,16 @@ boot chosen RESOLUTION=2560x1600 || exit 1
 step M3 "resolution=2560x1600: the window opened for a 2560x1600 guest, a guest pixel per host point, shrunk to fit the screen's visible area where it does not fit, and the guest's desktop fills it at its pixels, HiDPI on a Retina screen (tests: geometry::a_new_window_shows_a_guest_point_per_host_point, geometry::a_new_window_shrinks_to_the_visible_area)."
 wait_for "Close the window"
 ended chosen
+
+# ---------------------------------------------------------------- boot 4
+boot nocapture REIMS_VGPU_WINDOW_CAPTURE=0 || exit 1
+step N1 "Capture off: the title ends \"— input capture off\", and names no click and no keys to release (tests: capture::capture_off_never_captures)."
+step N2 "Click into the image and move around: the guest's pointer follows over the image, and the host's pointer leaves the window at every edge for the title bar, the menu bar, the Dock and other windows; nothing holds it. A drag begun in a guest window goes on outside the image, stops at its edge in the guest, and drops there when the button comes up (tests: capture::capture_off_sends_the_pointer_outside_the_image_only_in_a_drag, native::macos::input::capture_off_sends_keys_and_the_pointer_over_the_image_and_holds_nothing)."
+step N3 "With the window in front, keys reach the guest's TextEdit or Terminal, ⌘ shortcuts too (⌘A selects all in the guest, the VM's menu does not flash); ⌘Tab and ⌘Space stay the Mac's; ⌃⌥⌘ releases nothing and the title stays as it was."
+step N4 "After clicks into the image, drag an edge and a corner of the window: it resizes as in P5."
+wait_for "Quit the VM from its menu bar (the app menu's Quit), since ⌘Q is the guest's"
+step N5 "The menu's Quit asks in a sheet on the window, \"Turn off the VM?\"; Turn Off powers the VM off, and QEMU exits."
+ended nocapture
 
 ended=1
 echo

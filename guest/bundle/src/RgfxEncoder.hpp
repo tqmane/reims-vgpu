@@ -206,6 +206,11 @@ public:
 	/// then the `size` bytes of parameter sets at `parameterSets`, padded to whole words.
 	void videoDecodeH265(const RgfxVideoOpDecodeH265 &body, const uint8_t *parameterSets,
 	                     uint32_t size);
+	/// Encodes a frame (RGFX_OP_VIDEO_ENCODE_H264 or RGFX_OP_VIDEO_ENCODE_H265, `tag`): `body`,
+	/// then the session's settings at `settings` where they changed since its last encode (null
+	/// for none); the op's settings_size says which.
+	void videoEncode(uint16_t tag, const RgfxVideoOpEncode &body,
+	                 const RgfxVideoEncodeSettings *settings);
 
 	// --- render ops (RGFX_OP_RENDER_*, group 1) --------------------------------
 
@@ -628,6 +633,10 @@ public:
 	/// Puts one RGFX_OP_COMMIT_ORDER naming `waits` (`count` of them) before the op stream's first
 	/// op, as prependSurfaceOrder does; nothing where `count` is 0.
 	void prependCommitOrder(const RgfxSurfaceOrderWait *waits, size_t count);
+	/// Puts one RGFX_OP_UPLOADS_WRITTEN of the `count` records `written` (the bytes the buffer's
+	/// encoders wrote in each Managed upload chunk, RgfxUploadArena::tellWritten) before the op
+	/// stream's first op, as prependCommitOrder does; nothing where `count` is 0.
+	void prependUploadsWritten(const RgfxUploadWritten *written, size_t count);
 	/// Where the device's word holds RGFX_FEATURE_GUEST_TIMES: the finished stream starts with
 	/// RGFX_OP_GUEST_TIMES (the last op put first, by finish), the buffer made at `beganNs`, the
 	/// guest's clock (rgfxGuestClockNs), committed as noteCommitted says, and posted as its message
@@ -779,8 +788,9 @@ private:
 	void grow(size_t n);
 	// Gives back the block the builder holds, if any.
 	void giveBackBlock();
-	// A video decode op of `tag`: its header, the `n` bytes of its body at `body`, then the
-	// `size` bytes of parameter sets at `parameterSets`, padded with zeros to whole words.
+	// A video op of `tag`: its header, the `n` bytes of its body at `body`, then the `size` bytes
+	// at `parameterSets` (a decode's parameter sets, an encode's settings), padded with zeros to
+	// whole words.
 	void appendVideoDecode(uint16_t tag, const void *body, size_t n, const uint8_t *parameterSets,
 	                       uint32_t size);
 

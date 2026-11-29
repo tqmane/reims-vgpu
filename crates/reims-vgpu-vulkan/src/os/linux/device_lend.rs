@@ -7,7 +7,8 @@
 //! udmabuf's `list_limit` takes, or more bytes than its `size_limit_mb`, is refused with both
 //! limits and its own count ([`LendRefusal::TooLarge`]), so that a device may ask for fewer pages
 //! at a time: nearly every page of a guest's buffer is a run of its own, so at the stock
-//! `list_limit` of 1,024 one dma-buf holds about 4 MiB of one.
+//! `list_limit` of 1,024 one dma-buf holds about 4 MiB of one. A device that pins a pointer's
+//! pages instead is given the memory's pages mapped from their files ([`map_for_pointer`]).
 
 use std::os::fd::OwnedFd;
 use std::ptr::NonNull;
@@ -69,22 +70,109 @@ pub fn dma_buf_of_host(
     let size = pages.iter().map(|&(_, length)| length).sum();
     match dma_buf::of_ranges(&pages) {
         Ok(fd) => Ok(LentDmaBuf { fd, size, offsets }),
-        Err(
-            refusal @ Refusal::Limit {
-                pieces,
-                bytes,
-                limits,
-                ..
-            },
-        ) => Err(LendRefusal::TooLarge {
+        Err(refusal) => Err(lend_refusal(refusal)),
+    }
+}
+
+/// Dma-bufs of the whole pages of the `length` bytes from `first`, memory the library mapped from
+/// files or the host registered, in their order, for a device that binds several dma-bufs behind
+/// one buffer, as rt's `import_dma_bufs` does, where one dma-buf does not hold them
+/// ([`dma_buf_of_host`]'s [`LendRefusal::TooLarge`]): each dma-buf with its length, the pages cut
+/// where one dma-buf's runs or bytes end, at multiples of `granule` from the first, and the last
+/// padded to a multiple of `granule` with zeroed memory of its own, which no other mapping shows
+/// ([`super::dma_buf::of_pages`]). One dma-buf of the pages' own length where one holds them now.
+/// Refused as [`dma_buf_of_host`] is: too large only where a granule of the pages is more runs or
+/// bytes than one dma-buf holds.
+///
+/// The caller keeps the `length` bytes from `first` mapped for the call.
+pub(crate) fn dma_bufs_of_host(
+    first: NonNull<u8>,
+    length: u64,
+    granule: u64,
+) -> Result<Vec<(OwnedFd, u64)>, LendRefusal> {
+    let (start, end) = whole_pages(first, length);
+    let chunks = dma_buf::of_pages(start, end - start, granule).map_err(lend_refusal)?;
+    let fds = chunks.into_iter().map(|chunk| {
+        // Each chunk's file is its own, made for it: no other handle of it is held.
+        let fd = std::sync::Arc::try_unwrap(chunk.file).or_else(|file| file.try_clone());
+        let fd = fd.map_err(|e| LendRefusal::Refused(format!("a dma-buf not taken: {e}")))?;
+        Ok((fd, chunk.length))
+    });
+    fds.collect()
+}
+
+/// udmabuf's `refusal` of a dma-buf of host memory, as a device outside the runtime is given it:
+/// too large where its limits refused it, with them named.
+fn lend_refusal(refusal: Refusal) -> LendRefusal {
+    match refusal {
+        refusal @ Refusal::Limit {
+            pieces,
+            bytes,
+            limits,
+            ..
+        } => LendRefusal::TooLarge {
             pieces,
             bytes,
             most_pieces: limits.pieces,
             most_bytes: limits.bytes,
             why: refusal.to_string(),
-        }),
-        Err(refusal) => Err(LendRefusal::Refused(refusal.to_string())),
+        },
+        refusal => LendRefusal::Refused(refusal.to_string()),
     }
+}
+
+/// Maps what of the `length` bytes from `first` lies in views through dma-bufs from its files
+/// instead, for a device outside the runtime that pins a pointer's pages, as CUDA's registration
+/// of host memory does (NVIDIA's `cuMemHostRegister`), which no driver does of a dma-buf's
+/// mapping (`super::vm`'s module docs, "Imports of views"): a view one dma-buf holds is mapped
+/// through it from the first on a device that takes it so. True where every page of them is
+/// mapped from its file then; false where mapping them so would come within the headroom of the
+/// views' budget, and they are left as they were. The caller keeps the bytes mapped for the call.
+pub fn map_for_pointer(first: NonNull<u8>, length: u64) -> bool {
+    let page = vm::page_size();
+    let first = first.as_ptr().addr().to_u64();
+    let start = first & !(page - 1);
+    let end = first.saturating_add(length).next_multiple_of(page);
+    vm::unfold(start, end).is_ok()
+}
+
+/// Whether a page of the `length` bytes from `first` lies in a view mapped through a dma-buf
+/// (`super::vm`'s module docs, "Views through dma-bufs"): a `VM_PFNMAP` mapping, which no kernel
+/// pin takes, so no driver imports its pointer, and the rt platform hands rt none
+/// (`crate::rt_platform`'s `buffer::import_pages`). False where every page of them is mapped
+/// otherwise: from its file, or with no file behind it.
+pub(crate) fn through_dma_bufs(first: NonNull<u8>, length: u64) -> bool {
+    let (start, end) = whole_pages(first, length);
+    !crate::os::files::through_pieces(start, end).is_empty()
+}
+
+/// The pages of a range kept as they are mapped while it lives: no fold of the views maps them
+/// through dma-bufs (`super::vm`'s module docs, "Folding back"), as for the pages of an import a
+/// device may pin (`super::import`'s `Pinned`). The rt platform holds one for each import it
+/// may hand rt by its pointer, from before it asks where the pages lie ([`through_dma_bufs`])
+/// until rt frees the import, so no pointer it hands rt comes to lie in a dma-buf's mapping.
+#[derive(Debug)]
+pub(crate) struct MappingsHeld {
+    /// The record no fold maps through dma-bufs, until it drops.
+    _pinned: super::import::Pinned,
+}
+
+/// The whole pages of the `length` bytes from `first`, held as they are mapped while the answer
+/// lives ([`MappingsHeld`]).
+pub(crate) fn hold_mappings(first: NonNull<u8>, length: u64) -> MappingsHeld {
+    let (start, end) = whole_pages(first, length);
+    MappingsHeld {
+        _pinned: super::import::Pinned::of(start, end),
+    }
+}
+
+/// The first byte of the first host page the `length` bytes from `first` lie in, and the end of
+/// the last.
+fn whole_pages(first: NonNull<u8>, length: u64) -> (u64, u64) {
+    let page = vm::page_size();
+    let first = first.as_ptr().addr().to_u64();
+    let start = first & !(page - 1);
+    (start, first.saturating_add(length).next_multiple_of(page))
 }
 
 /// The pages of some ranges ([`pages_of`]): each run of them a first byte and a length, and where
@@ -286,6 +374,83 @@ mod tests {
         unsafe { libc::munmap(anonymous, page.to_usize()) };
         free(view, 3 * page);
         free(at, 3 * page);
+    }
+
+    /// A view of a guest's pages lies in a dma-buf's mapping where the library maps views so
+    /// (udmabuf the process's), all of it or a byte of it; the pages' own mapping from their file
+    /// and memory no file is behind never do, nor does the view once mapped from its files for a
+    /// pointer ([`map_for_pointer`]), which then shows the same pages
+    #[test]
+    fn views_through_dma_bufs_are_told_from_pages_a_pin_takes() {
+        let page = vm::page_size();
+        let ptr = |at: u64| {
+            NonNull::new(std::ptr::with_exposed_provenance_mut::<u8>(at.to_usize())).unwrap()
+        };
+        let (at, runs) = scattered_pages(3);
+        let view = view_of(&runs);
+        let through = super::super::import::views_through_dma_bufs();
+        assert_eq!(through_dma_bufs(ptr(view), 3 * page), through);
+        assert_eq!(through_dma_bufs(ptr(view + page + 0x10), 1), through);
+        assert!(
+            !through_dma_bufs(ptr(at), 3 * page),
+            "the pages' own mapping"
+        );
+        // SAFETY: a fresh private anonymous mapping, unmapped below.
+        let anonymous = unsafe {
+            libc::mmap(
+                std::ptr::null_mut(),
+                page.to_usize(),
+                libc::PROT_READ | libc::PROT_WRITE,
+                libc::MAP_PRIVATE | libc::MAP_ANONYMOUS,
+                -1,
+                0,
+            )
+        };
+        assert_ne!(anonymous, libc::MAP_FAILED);
+        let plain = NonNull::new(anonymous.cast::<u8>()).unwrap();
+        assert!(!through_dma_bufs(plain, page), "memory no file is behind");
+        // SAFETY: the mapping made above, which nothing holds.
+        unsafe { libc::munmap(anonymous, page.to_usize()) };
+        if through {
+            assert!(map_for_pointer(ptr(view), 3 * page));
+            assert!(
+                !through_dma_bufs(ptr(view), 3 * page),
+                "mapped from its files"
+            );
+            // The view's pages are the file's last first, each byte its page's index.
+            assert_eq!([0, page, 2 * page].map(|i| read(view + i)), [2, 1, 0]);
+        } else {
+            eprintln!("views are mapped from their files here: the dma-bufs' side unchecked");
+        }
+        free(view, 3 * page);
+        free(at, 3 * page);
+    }
+
+    /// A view mapped from its files for a pointer stays so through a fold of the views while its
+    /// pages are held ([`hold_mappings`]), and is folded back into a dma-buf's mapping once they
+    /// are not, showing the same pages, where views are mapped through dma-bufs here
+    #[test]
+    fn held_pages_stay_mapped_from_their_files_through_a_fold() {
+        let page = vm::page_size();
+        if !super::super::import::views_through_dma_bufs() {
+            eprintln!("views are mapped from their files here: unchecked");
+            return;
+        }
+        let (at, runs) = scattered_pages(5);
+        let view = view_of(&runs);
+        let first =
+            NonNull::new(std::ptr::with_exposed_provenance_mut::<u8>(view.to_usize())).unwrap();
+        assert!(through_dma_bufs(first, 5 * page));
+        let held = hold_mappings(first, 5 * page);
+        assert!(map_for_pointer(first, 5 * page));
+        vm::fold_idle();
+        assert!(!through_dma_bufs(first, 5 * page), "held");
+        drop(held);
+        vm::fold_idle();
+        assert!(through_dma_bufs(first, 5 * page), "folded once let go");
+        assert_eq!([0, 4].map(|i| read(view + i * page)), [4, 0]);
+        free(view, 5 * page);
+        free(at, 5 * page);
     }
 
     /// The pages of ranges: merged where two share or meet a page, each range's offset in the

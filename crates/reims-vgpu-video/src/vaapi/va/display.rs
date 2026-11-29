@@ -1,17 +1,28 @@
-//! A VA display on a DRM render node, and libva's errors.
+//! A VA display on a DRM render node, or on Windows on a DXGI adapter, and
+//! libva's errors.
 
 use std::ffi::CStr;
-use std::fs::{File, OpenOptions};
+use std::fs::File;
+#[cfg(unix)]
+use std::fs::OpenOptions;
+#[cfg(unix)]
 use std::os::fd::AsRawFd;
+#[cfg(unix)]
 use std::path::Path;
+#[cfg(windows)]
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, OnceLock};
 
-use crate::core::runtime::{MonoTime, Runtime, park_for_good};
+use crate::core::runtime::{ExitStep, MonoTime, Runtime, park_for_good};
 use crate::core::sync::Mutex;
 
 use super::calls::{Calls, Late};
 use super::caps::Answers;
+#[cfg(windows)]
+use super::caps::{ContextShape, KeptContext};
 use super::ffi;
+#[cfg(windows)]
+use super::held::{Asked, Held, Kept};
 use super::import_check::{ImportWrite, ImportWrites};
 use super::surface::SurfaceFormat;
 use super::wait;
@@ -37,8 +48,12 @@ pub enum Error {
     },
     /// The stream is malformed, or uses what the decoder refuses.
     Bitstream(crate::codec::h264::Error),
+    /// The VP9 stream is malformed, or uses what the decoder refuses.
+    Vp9Bitstream(crate::codec::vp9::Error),
     /// The HEVC stream is malformed, or uses what the decoder refuses.
     HevcBitstream(crate::codec::hevc::Error),
+    /// The AV1 stream is malformed, or uses what the decoder refuses.
+    Av1Bitstream(crate::codec::av1::Error),
     /// The driver cannot decode this stream: what is missing, in words.
     Unsupported(String),
     /// The caller holds every surface the decoder may make.
@@ -56,18 +71,38 @@ impl std::fmt::Display for Error {
         match self {
             Self::Load(e) => write!(f, "{e}"),
             Self::Open(e) => write!(f, "cannot open the render node: {e}"),
+            #[cfg(unix)]
             Self::NoDisplay => write!(f, "vaGetDisplayDRM returned no display"),
+            #[cfg(windows)]
+            Self::NoDisplay => write!(f, "vaGetDisplayWin32 returned no display"),
             Self::Va {
                 call,
                 status,
                 message,
             } => write!(f, "{call} failed: {message} ({status:#x})"),
+            Self::Vp9Bitstream(e) => write!(f, "{e}"),
             Self::Bitstream(e) => write!(f, "{e}"),
             Self::HevcBitstream(e) => write!(f, "{e}"),
+            Self::Av1Bitstream(e) => write!(f, "{e}"),
             Self::Unsupported(what) => write!(f, "the driver cannot: {what}"),
             Self::OutOfSurfaces => write!(f, "every decode surface is held"),
             Self::PlaneTooSmall(plane) => write!(f, "the {plane} plane is too small"),
             Self::Stalled(what) => write!(f, "the GPU did not finish {what}"),
+        }
+    }
+}
+
+impl Error {
+    /// Whether the error is one picture's of the stream, after which the decoder goes on (the
+    /// codec crate's `is_picture_error`, H.264's, HEVC's, AV1's and VP9's): the rest are the
+    /// decoder's own or the driver's.
+    pub fn is_picture_error(&self) -> bool {
+        match self {
+            Self::Vp9Bitstream(e) => e.is_picture_error(),
+            Self::Bitstream(e) => e.is_picture_error(),
+            Self::HevcBitstream(e) => e.is_picture_error(),
+            Self::Av1Bitstream(e) => e.is_picture_error(),
+            _ => false,
         }
     }
 }
@@ -80,16 +115,28 @@ impl From<crate::codec::h264::Error> for Error {
     }
 }
 
+impl From<crate::codec::vp9::Error> for Error {
+    fn from(e: crate::codec::vp9::Error) -> Self {
+        Self::Vp9Bitstream(e)
+    }
+}
+
 impl From<crate::codec::hevc::Error> for Error {
     fn from(e: crate::codec::hevc::Error) -> Self {
         Self::HevcBitstream(e)
     }
 }
 
+impl From<crate::codec::av1::Error> for Error {
+    fn from(e: crate::codec::av1::Error) -> Self {
+        Self::Av1Bitstream(e)
+    }
+}
+
 /// `Ok` for `VA_STATUS_SUCCESS`, else the error with libva's text.
 pub(crate) fn check(call: &'static str, status: ffi::VAStatus) -> Result<(), Error> {
     // The session-start probe's timeline of the calls (`crate::probes::timeline`).
-    #[cfg(test)]
+    #[cfg(all(test, target_os = "linux"))]
     crate::probes::timeline::stamp(call);
     if status == ffi::VA_STATUS_SUCCESS {
         return Ok(());
@@ -142,7 +189,40 @@ struct DisplayInner {
     /// What the driver's video processing writes into imported memory, as
     /// the check at the opening found it (`super::import_check`).
     import_writes: OnceLock<ImportWrites>,
+    /// On Windows, the LUID of the DXGI adapter the display was opened on
+    /// (`None`: the adapter the driver picked), and the Direct3D 12 device
+    /// on it that the display's pools make their textures with
+    /// (`super::d3d12`), made at its first use.
+    #[cfg(windows)]
+    adapter: Option<[u8; 8]>,
+    #[cfg(windows)]
+    d3d12: OnceLock<Result<super::d3d12::Device, String>>,
+    /// On Windows, the display's live contexts, and the teardowns held and the decoders'
+    /// contexts kept while one lives ([`Display::release_teardown`],
+    /// [`Display::context_let_go`]).
+    #[cfg(windows)]
+    teardowns: Mutex<Held<HeldRelease, KeptContext>>,
 }
+
+/// A teardown held on Windows ([`Display::release_teardown`]).
+#[cfg(windows)]
+type HeldRelease = Box<dyn FnOnce(ffi::VADisplay) + Send>;
+
+/// What a teardown ends ([`Display::release_teardown`]).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Teardown {
+    /// A context (`vaDestroyContext`).
+    Context,
+    /// A config (`vaDestroyConfig`).
+    Config,
+    /// A pool's surfaces (`vaDestroySurfaces`), and on Windows the textures they are.
+    Surfaces,
+}
+
+/// Whether a teardown was held, or a decoder's context kept, yet in this process, which the log
+/// says once.
+#[cfg(windows)]
+static HELD_LOGGED: AtomicBool = AtomicBool::new(false);
 
 // SAFETY: "All VAAPI functions implemented in libva are thread-safe" and
 // a backend's must be too (va.h, "Multithreading Guide"). The handle is
@@ -176,6 +256,7 @@ impl Display {
     /// What is made on it runs on `runtime`. Once the process's exit began,
     /// the thread parks for good before any call of libva's, as before each
     /// call of the display's (`super::calls`, "The process's exit").
+    #[cfg(unix)]
     pub fn open(path: impl AsRef<Path>, runtime: Arc<dyn Runtime>) -> Result<Self, Error> {
         let path = path.as_ref();
         // The open's own calls of libva, `vaInitialize` and a failed one's `vaTerminate` among
@@ -197,6 +278,73 @@ impl Display {
         if raw.is_null() {
             return Err(Error::NoDisplay);
         }
+        Self::initialise(
+            raw,
+            path.display().to_string(),
+            Some(node),
+            None,
+            runtime,
+            step,
+        )
+    }
+
+    /// Initialises VA-API on the DXGI adapter whose LUID is `luid` (the
+    /// Vulkan device's `deviceLUID`), as `Display::open` does on a render
+    /// node: libva-win32 picks the adapter's driver, Mesa's VA-on-D3D12
+    /// (`vaon12`) where the adapter's registry names none. `None` is the
+    /// adapter the driver picks, for the examples. No import check runs:
+    /// Windows makes no dma-buf, so the driver is lent no import
+    /// ([`Display::import_writes`] says so) and frames come back through
+    /// images. `Err` where the driver takes no Direct3D 12 resource as a
+    /// decode's surface, the one way a pool hands it its textures
+    /// (`super::surface::takes_resources`).
+    #[cfg(windows)]
+    pub fn open_adapter(luid: Option<[u8; 8]>, runtime: Arc<dyn Runtime>) -> Result<Self, Error> {
+        let Some(step) = runtime.exit_step() else {
+            park_for_good()
+        };
+        super::libva::load().map_err(Error::Load)?;
+        let adapter = luid
+            .as_ref()
+            .map_or(core::ptr::null(), |luid| luid.as_ptr().cast());
+        // SAFETY: `adapter` is null or a LUID's 8 bytes (`LowPart` then
+        // `HighPart`, little-endian, as Vulkan's `deviceLUID` holds them),
+        // read during the call alone.
+        let raw = unsafe { ffi::vaGetDisplayWin32(adapter) };
+        if raw.is_null() {
+            return Err(Error::NoDisplay);
+        }
+        let name = match luid {
+            Some(luid) => format!("the DXGI adapter of LUID {:#x}", u64::from_le_bytes(luid)),
+            None => "the DXGI adapter the driver picks".to_owned(),
+        };
+        let display = Self::initialise(raw, name, None, luid, runtime, step)?;
+        super::surface::takes_resources(&display)?;
+        Ok(display)
+    }
+
+    /// The Direct3D 12 device on the display's adapter, which its pools
+    /// make their shared textures with (`super::d3d12`); `Err` with why
+    /// where none is made.
+    #[cfg(windows)]
+    pub(crate) fn d3d12(&self) -> Result<&super::d3d12::Device, String> {
+        super::d3d12::device_of(&self.inner.d3d12, self.inner.adapter)
+    }
+
+    /// The rest of an open, on the display `raw` libva made: `vaInitialize`,
+    /// the driver's answers and, where Linux makes dma-bufs, the import
+    /// check. `step` is the open's step of the host's exit gate, ended once
+    /// libva's own calls of the open are made.
+    fn initialise(
+        raw: ffi::VADisplay,
+        path: String,
+        node: Option<File>,
+        adapter: Option<[u8; 8]>,
+        runtime: Arc<dyn Runtime>,
+        step: ExitStep,
+    ) -> Result<Self, Error> {
+        #[cfg(unix)]
+        let _ = adapter;
         // SAFETY: `raw` is a display; a null callback disables the
         // messages (va.h, vaSetInfoCallback).
         unsafe { ffi::vaSetInfoCallback(raw, None, core::ptr::null_mut()) };
@@ -229,11 +377,17 @@ impl Display {
                 calls: Calls::new(raw, Arc::clone(&runtime)),
                 version: (major, minor),
                 vendor,
-                path: path.display().to_string(),
+                path,
                 answers: Mutex::new(Answers::default()),
-                node: Some(node),
+                node,
                 runtime,
                 import_writes: OnceLock::new(),
+                #[cfg(windows)]
+                adapter,
+                #[cfg(windows)]
+                d3d12: OnceLock::new(),
+                #[cfg(windows)]
+                teardowns: Mutex::new(Held::new()),
             }),
         };
         display.prime();
@@ -363,6 +517,106 @@ impl Display {
     pub(crate) fn release(&self, release: impl FnOnce(ffi::VADisplay) + Send + 'static) {
         self.inner.calls.release(release);
     }
+
+    /// Counts a context made on the display, which on Windows holds the teardowns asked for
+    /// while it lives ([`Display::release_teardown`]).
+    pub(crate) fn context_made(&self) {
+        #[cfg(windows)]
+        {
+            self.inner.teardowns.lock().context_made();
+        }
+    }
+
+    /// `release`, the teardown `kind`, made as [`Display::release`] makes a release.
+    ///
+    /// On Windows it is held while a context lives on the display (a context's, while another
+    /// does), and made, behind the teardowns held and the contexts kept before it
+    /// (`Display::context_let_go`), once the last live context's end is asked for. **Measured**
+    /// on the UHD Graphics 630 (vaon12 of Mesa 26.2.7 over Intel's Direct3D 12 video driver,
+    /// 2026-11-17), two threads each decoding a 4K H.264 stream on one display, their decoders
+    /// let go round after round or kept (`super::teardown`): a decoder let go while another
+    /// lived ended the process in an access violation inside Intel's `igd12dxva64.dll` at the
+    /// other's next `vaEndPicture`, or had that call fail, in every run of every shape tried:
+    /// with the other decoder idle and its last picture done and read back; with no teardown
+    /// between another context's `vaBeginPicture` and its `vaEndPicture`'s return; with each
+    /// context's pictures submitted alone, once the other contexts' last pictures were done.
+    /// With teardowns held until no context lived, and with the decoders kept until both
+    /// threads ended, every run passed, as one thread making and letting go decoders one after
+    /// another did. **Measured** again there (2026-11-20), with the context's teardown alone
+    /// held: that test passed twice with a pool's surfaces destroyed at once, and twice with
+    /// its surfaces and the config, but rounds of 1, 2 and 4 decoders on one display, each
+    /// decoding the whole stream at once with each picture waited for and not read back, so that
+    /// a decoder of a round is let go while the others decode, failed in every run of 6
+    /// (potluck jobs m3-max-61922, 61930 and 61939): in the round of 2 or of 4, a decoder's
+    /// `vaEndPicture` failed ("operation failed"). With the pool's surfaces' teardown held as
+    /// well, 2 runs of 2 passed (m3-max-61948), as 4 of 4 did with every teardown held
+    /// (m3-max-61878 and 61926). So every teardown is held, and a decoder's context is kept
+    /// with its pool and its config (`super::caps::Context::new_decoder`), so that a decoder of
+    /// its shape takes them back rather than holding more. `super::held` counts the live
+    /// contexts and keeps what is held.
+    pub(crate) fn release_teardown(
+        &self,
+        kind: Teardown,
+        release: impl FnOnce(ffi::VADisplay) + Send + 'static,
+    ) {
+        #[cfg(windows)]
+        {
+            let asked = self.inner.teardowns.lock().ask(kind, Box::new(release));
+            self.made(asked);
+        }
+        #[cfg(unix)]
+        {
+            let _ = kind;
+            self.release(release);
+        }
+    }
+
+    /// A decoder's context let go (`Context::new_decoder`), with its config and its pool: kept
+    /// while another context lives on the display, for a decoder of its shape to take back
+    /// ([`Display::take_context`]), else destroyed, behind what was held and kept before it, as
+    /// a context's teardown is made ([`Display::release_teardown`]). A context kept holds what
+    /// its decoder holds, and is taken back rather than another made beside it, so what the
+    /// contexts kept hold is bounded by the most decoders of one shape that lived at once.
+    #[cfg(windows)]
+    pub(crate) fn context_let_go(&self, context: KeptContext) {
+        let asked = self.inner.teardowns.lock().let_go(context);
+        self.made(asked);
+    }
+
+    /// A decoder's context of `shape` kept on the display ([`Display::context_let_go`]), whose
+    /// pool has not stalled since, taken back and counted live.
+    #[cfg(windows)]
+    pub(crate) fn take_context(&self, shape: &ContextShape) -> Option<KeptContext> {
+        self.inner
+            .teardowns
+            .lock()
+            .take(|kept| kept.shape == *shape && !kept.pool.is_stalled())
+    }
+
+    /// What [`Held`] made of what was let go: nothing yet where it was kept, else each release
+    /// made and each context kept destroyed, in order.
+    #[cfg(windows)]
+    fn made(&self, asked: Asked<HeldRelease, KeptContext>) {
+        match asked {
+            Asked::Kept => {
+                if !HELD_LOGGED.swap(true, Ordering::Relaxed) {
+                    log::info!(
+                        "hardware video: VA-API: a session's context, its config and its \
+                         surfaces are kept while another session lives on the display, and \
+                         destroyed once none does"
+                    );
+                }
+            }
+            Asked::Now(now) => {
+                for kept in now {
+                    match kept {
+                        Kept::Release(release) => self.release(release),
+                        Kept::Context(context) => context.destroy(self),
+                    }
+                }
+            }
+        }
+    }
 }
 
 /// The error of a call not made by its deadline, the display held by a
@@ -372,6 +626,7 @@ fn held() -> Error {
 }
 
 #[cfg(test)]
+#[cfg(unix)]
 mod tests {
     use std::sync::Arc;
     use std::sync::atomic::{AtomicBool, Ordering};
@@ -385,6 +640,30 @@ mod tests {
 
     /// The child's role in [`an_open_once_the_exit_began_makes_no_call_of_libva`].
     const OPEN_CHILD: &str = "RVG_TEST_DISPLAY_OPEN_CHILD";
+
+    /// One picture's errors are the codec crate's of a picture, H.264's and HEVC's; what the
+    /// decoder does not take, a record's errors and the driver's are not.
+    #[test]
+    fn one_picture_s_errors_are_the_codec_s_of_a_picture() {
+        use crate::codec::{h264, hevc};
+        for error in [
+            Error::Bitstream(h264::Error::MissingReference),
+            Error::HevcBitstream(hevc::Error::MissingReference),
+            Error::HevcBitstream(hevc::Error::SkippedLeadingPicture),
+        ] {
+            assert!(error.is_picture_error(), "{error}");
+        }
+        for error in [
+            Error::Bitstream(h264::Error::Unsupported("data partitioning")),
+            Error::Bitstream(h264::Error::AvccVersion),
+            Error::HevcBitstream(hevc::Error::HvccVersion),
+            Error::Unsupported("4:2:2".to_owned()),
+            Error::OutOfSurfaces,
+            Error::Stalled("a decode".to_owned()),
+        ] {
+            assert!(!error.is_picture_error(), "{error}");
+        }
+    }
 
     /// An open begun once the process's exit closed the host's gate makes no call of libva's:
     /// its thread parks before it loads libva, where it would otherwise fail at once, no node

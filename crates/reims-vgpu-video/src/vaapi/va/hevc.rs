@@ -1,9 +1,18 @@
 //! HEVC decoding on VA-API: [`crate::codec::hevc::Decoder`] over an accelerator
 //! that fills libva's HEVC buffers (va_dec_hevc.h) and decodes into a pool
-//! of NV12 surfaces for Main, P010 ones for Main 10.
+//! of NV12 surfaces for Main, P010 ones for Main 10, and, for a caller that
+//! lands the range extensions' pictures
+//! ([`HevcDecoder::lands_range_extensions`]), the surfaces of the driver's
+//! range extensions profile of the stream's chroma format and depth
+//! ([`range_extensions_decoder`]): `HEVCMain12`'s P012 (NV12 and P010 at 8
+//! and 10 bits), `HEVCMain422_10`'s YUY2 and Y210, `HEVCMain422_12`'s Y212,
+//! `HEVCMain444`'s XYUV, `HEVCMain444_10`'s Y410 and `HEVCMain444_12`'s Y412.
+//! Those pictures' parameters go as va_dec_hevc.h's `…Extension` structures,
+//! the base one with the range extensions' after it, in the picture's and
+//! each slice's parameter buffer, as ffmpeg sends them for those profiles.
 
 use super::buffer::{Buffer, render_decode};
-use super::caps::{Config, Context, Entrypoint, Profile};
+use super::caps::{Context, Entrypoint, Fourcc, Profile};
 use super::display::{Display, Error};
 use super::ffi;
 use super::frame::Frame;
@@ -15,13 +24,11 @@ use crate::codec::hevc::{
     SliceParams,
     hvcc::DecoderConfiguration,
     nal::{NalUnit, is_idr, is_irap, nal_type},
+    pps::Pps,
     slice::SliceType,
     sps::Sps,
 };
-
-/// Surfaces a pool makes beyond the DPB and the current picture, so that
-/// a frame the caller still holds does not stall the next decode.
-const SPARE_SURFACES: usize = 2;
+use crate::codec::{PictureRole, PictureStart};
 
 /// An entry of `RefPicList[][]` that names no picture (va_dec_hevc.h).
 const NO_REFERENCE: u8 = 0xff;
@@ -39,21 +46,27 @@ const MAX_CURRENT_REFERENCES: usize = 8;
 /// record's length size, as VideoToolbox's samples are, or Annex B for
 /// [`HevcDecoder::new_annex_b`]. Frames come out in decode order unless
 /// [`HevcDecoder::set_output_order`] asks for display order. Main streams
-/// decode into NV12 frames, Main 10 ones into P010.
+/// decode into NV12 frames, Main 10 ones into P010, and the range extensions'
+/// into their profile's surfaces where the caller lands them
+/// ([`HevcDecoder::lands_range_extensions`]).
 pub struct HevcDecoder {
     inner: Decoder<VaHevc>,
 }
 
 impl HevcDecoder {
-    /// The frames a caller may hold at once, beyond those the decoder holds
-    /// itself, before a decode finds no free surface (`Error::OutOfSurfaces`):
-    /// the pool's spare surfaces.
-    pub const SPARE_FRAMES: usize = SPARE_SURFACES;
+    /// The frames a caller is to hold at once, beyond those the decoder holds itself. The
+    /// decoder's pool makes a surface for a picture as it needs one, whether the DPB, the
+    /// caller or the picture being decoded holds it, up to a bound past which a decode finds no
+    /// free surface (`Error::OutOfSurfaces`).
+    pub const SPARE_FRAMES: usize = 2;
 
     /// A decoder for samples described by an `hvcC` record (ISO/IEC
     /// 14496-15, 8.3.3.1), whose parameter sets it takes. The record's
     /// first SPS is checked against what the decoder and the driver take,
-    /// so that a stream they cannot decode is refused here.
+    /// so that a stream they cannot decode is refused here. A range
+    /// extensions stream the driver decodes is taken here, and refused at its
+    /// first picture unless [`Self::lands_range_extensions`] was called before
+    /// it.
     pub fn new(display: &Display, hvcc: &[u8]) -> Result<Self, Error> {
         let inner = Decoder::from_hvcc(VaHevc::new(display), hvcc)?;
         let config = DecoderConfiguration::parse(hvcc)?;
@@ -64,7 +77,7 @@ impl HevcDecoder {
         if let Some(sps) = first_sps {
             let sps = Sps::parse(sps)?;
             hevc::check_supported(&sps)?;
-            select_profile(display, &sps)?;
+            select_profile(display, &sps, true)?;
         }
         Ok(Self { inner })
     }
@@ -74,6 +87,15 @@ impl HevcDecoder {
         Self {
             inner: Decoder::new(VaHevc::new(display), NalFormat::AnnexB),
         }
+    }
+
+    /// Has a range extensions stream decoded ([`range_extensions_decoder`]),
+    /// whose packed frames the caller reads back with
+    /// [`super::ReadBack::copy_packed_into`] ([`Frame::is_packed`]), and the
+    /// rest with [`super::ReadBack::copy_into`]; without it, a range
+    /// extensions stream is refused when its SPS is taken.
+    pub fn lands_range_extensions(&mut self) {
+        self.inner.accelerator_mut().range_extensions = true;
     }
 
     /// Chooses decode order (the default) or display order.
@@ -111,6 +133,12 @@ impl HevcDecoder {
             .collect())
     }
 
+    /// The picture the last access unit started, whether it decoded or not
+    /// (see [`crate::codec::hevc::Decoder::last_picture`]).
+    pub fn last_picture(&self) -> Option<PictureStart> {
+        self.inner.last_picture()
+    }
+
     /// Emits the frames still waiting for display order. References are
     /// kept, so decoding can go on.
     pub fn flush(&mut self) -> Result<Vec<Frame>, Error> {
@@ -130,6 +158,13 @@ impl HevcDecoder {
     /// The VA profile the decoder runs, once it has started a picture.
     pub fn profile(&self) -> Option<Profile> {
         self.inner.accelerator().session.as_ref().map(|s| s.profile)
+    }
+
+    /// How many surfaces of its own the decoder's session made, once it has started a picture.
+    #[cfg(test)]
+    pub(super) fn surfaces_made(&self) -> Option<usize> {
+        let session = self.inner.accelerator().session.as_ref()?;
+        Some(session.pool.made())
     }
 }
 
@@ -168,6 +203,9 @@ struct VaHevc {
     session: Option<Session>,
     /// What gives the decode in hand its picture's target, taken as the picture is made.
     target_for: Option<TargetFor>,
+    /// Whether the caller lands the range extensions' pictures
+    /// ([`HevcDecoder::lands_range_extensions`]).
+    range_extensions: bool,
 }
 
 /// What one SPS's pictures are decoded with.
@@ -193,6 +231,7 @@ impl VaHevc {
             display: display.clone_ref(),
             session: None,
             target_for: None,
+            range_extensions: false,
         }
     }
 
@@ -204,18 +243,101 @@ impl VaHevc {
 }
 
 /// The VA profile and surface format for `sps`'s stream: Main at 8 bits,
-/// Main 10 at 10 (`check_supported` has refused the rest).
-fn profile_for(sps: &Sps) -> (Profile, SurfaceFormat) {
-    if sps.bit_depth_luma_minus8 == 0 {
-        (Profile::HEVC_MAIN, SurfaceFormat::Nv12)
-    } else {
-        (Profile::HEVC_MAIN10, SurfaceFormat::P010)
+/// Main 10 at 10, of 4:2:0, and a range extensions stream's
+/// ([`range_extensions_format`]) where the caller lands its pictures
+/// (`range_extensions`). `check_supported` has refused other depths and
+/// formats.
+fn profile_for(sps: &Sps, range_extensions: bool) -> Result<(Profile, SurfaceFormat), Error> {
+    if !hevc::is_range_extensions(sps) {
+        let bits = sps.bit_depth_luma_minus8.saturating_add(8);
+        return (sps.chroma_format_idc == 1)
+            .then(|| main_format(bits))
+            .flatten()
+            .ok_or_else(|| {
+                Error::Unsupported("HEVC Main: VA-API decodes 4:2:0 at 8 and 10 bits".into())
+            });
+    }
+    if !range_extensions {
+        return Err(Error::Unsupported(
+            "HEVC range extensions: its caller lands Main and Main 10 pictures alone".into(),
+        ));
+    }
+    let bits = sps.bit_depth_luma_minus8.saturating_add(8);
+    range_extensions_format(sps.chroma_format_idc, bits).ok_or_else(|| {
+        Error::Unsupported(format!(
+            "HEVC range extensions of chroma_format_idc {} at {bits} bits",
+            sps.chroma_format_idc
+        ))
+    })
+}
+
+/// The driver's range extensions profile that decodes a stream of
+/// `chroma_format_idc` at `bits`, and the surfaces it decodes into: Main 12
+/// for 4:2:0, into P012 at 12 bits, and NV12 and P010 below, which a driver
+/// whose Main 12 decoder makes none of those render targets declines; Main
+/// 4:2:2 10 for 4:2:2 at 8 and 10 bits, into YUY2 and Y210, and Main 4:2:2
+/// 12 at 12, into Y212; Main 4:4:4, Main 4:4:4 10 and Main 4:4:4 12 for
+/// 4:4:4, into XYUV, Y410 and Y412 (va.h's profiles; the surfaces as ffmpeg's
+/// VA-API decoder maps those formats).
+fn range_extensions_format(chroma_format_idc: u8, bits: u8) -> Option<(Profile, SurfaceFormat)> {
+    Some(match (chroma_format_idc, bits) {
+        (1, 8) => (Profile::HEVC_MAIN12, SurfaceFormat::Nv12),
+        (1, 10) => (Profile::HEVC_MAIN12, SurfaceFormat::P010),
+        (1, 12) => (Profile::HEVC_MAIN12, SurfaceFormat::P012),
+        (2, 8) => (Profile::HEVC_MAIN422_10, SurfaceFormat::Yuy2),
+        (2, 10) => (Profile::HEVC_MAIN422_10, SurfaceFormat::Y210),
+        (2, 12) => (Profile::HEVC_MAIN422_12, SurfaceFormat::Y212),
+        (3, 8) => (Profile::HEVC_MAIN444, SurfaceFormat::Xyuv),
+        (3, 10) => (Profile::HEVC_MAIN444_10, SurfaceFormat::Y410),
+        (3, 12) => (Profile::HEVC_MAIN444_12, SurfaceFormat::Y412),
+        _ => return None,
+    })
+}
+
+/// The profile and surface format of a 4:2:0 stream of Main or Main 10 at
+/// `bits`: Main at 8 bits into NV12, Main 10 at 10 into P010.
+fn main_format(bits: u8) -> Option<(Profile, SurfaceFormat)> {
+    match bits {
+        8 => Some((Profile::HEVC_MAIN, SurfaceFormat::Nv12)),
+        10 => Some((Profile::HEVC_MAIN10, SurfaceFormat::P010)),
+        _ => None,
     }
 }
 
+/// What a 4:2:0 stream of Main or Main 10 at `bits` decodes on, for a caller that checks the
+/// driver's answers for it: the profile and the render-target format (a `VA_RT_FORMAT_*` bit)
+/// its config is made with; `None` for a depth the decoder takes none of.
+pub fn main_decoder(bits: u8) -> Option<(Profile, u32)> {
+    let (profile, format) = main_format(bits)?;
+    Some((profile, format.rt_format()))
+}
+
+/// What a range extensions stream of `chroma_format_idc` at `bits` decodes on, for a caller that
+/// checks the driver's answers for it: the profile, the render-target format (a `VA_RT_FORMAT_*`
+/// bit) its config is made with, and the surfaces' FOURCC; `None` for a chroma format or depth
+/// the decoder takes none of.
+pub fn range_extensions_decoder(chroma_format_idc: u8, bits: u8) -> Option<(Profile, u32, Fourcc)> {
+    let (profile, format) = range_extensions_format(chroma_format_idc, bits)?;
+    Some((profile, format.rt_format(), Fourcc(format.fourcc())))
+}
+
+/// Whether `profile` is one of the range extensions', whose pictures' parameters go as
+/// va_dec_hevc.h's `…Extension` structures.
+fn takes_extensions(profile: Profile) -> bool {
+    [
+        Profile::HEVC_MAIN12,
+        Profile::HEVC_MAIN422_10,
+        Profile::HEVC_MAIN422_12,
+        Profile::HEVC_MAIN444,
+        Profile::HEVC_MAIN444_10,
+        Profile::HEVC_MAIN444_12,
+    ]
+    .contains(&profile)
+}
+
 /// The VA profile, when the driver decodes `sps`'s stream at its size.
-fn select_profile(display: &Display, sps: &Sps) -> Result<Profile, Error> {
-    let (profile, format) = profile_for(sps);
+fn select_profile(display: &Display, sps: &Sps, range_extensions: bool) -> Result<Profile, Error> {
+    let (profile, format) = profile_for(sps, range_extensions)?;
     let name = profile.name().unwrap_or("HEVC");
     if !display.supports(profile, Entrypoint::VLD) {
         return Err(Error::Unsupported(format!(
@@ -255,10 +377,10 @@ impl Accelerator for VaHevc {
     type Picture = Surface;
     type Error = Error;
 
-    fn configure(&mut self, sps: &Sps, dpb_size: usize) -> Result<(), Error> {
+    fn configure(&mut self, sps: &Sps, _dpb_size: usize) -> Result<(), Error> {
         self.session = None;
-        let profile = select_profile(&self.display, sps)?;
-        let (_, format) = profile_for(sps);
+        let profile = select_profile(&self.display, sps, self.range_extensions)?;
+        let (_, format) = profile_for(sps, self.range_extensions)?;
         let (width, height) = (
             sps.pic_width_in_luma_samples,
             sps.pic_height_in_luma_samples,
@@ -267,16 +389,16 @@ impl Accelerator for VaHevc {
             type_: ffi::VAConfigAttribRTFormat,
             value: format.rt_format(),
         }];
-        let config = Config::new(&self.display, profile, Entrypoint::VLD, &mut attribs)?;
-        let pool = SurfacePool::new(
+        // The DPB the driver sizes the decoder by: `sps_max_dec_pic_buffering_minus1`.
+        let references = u32::from(sps.highest_ordering().max_dec_pic_buffering_minus1);
+        let (context, pool) = Context::new_decoder(
             &self.display,
+            profile,
+            &mut attribs,
             format,
-            width,
-            height,
-            dpb_size + 1 + SPARE_SURFACES,
+            (width, height),
+            references,
         )?;
-        let mut targets = pool.ids();
-        let context = Context::new(&self.display, config, width, height, &mut targets)?;
         self.session = Some(Session {
             profile,
             context: Some(context),
@@ -285,13 +407,14 @@ impl Accelerator for VaHevc {
         Ok(())
     }
 
-    /// The decode's target where it was handed one of the picture's shape, else a surface of the
-    /// pool.
-    fn new_picture(&mut self) -> Result<Surface, Error> {
+    /// The decode's target where it was handed one of the picture's shape for a picture of
+    /// `role`, else a surface of the pool.
+    fn new_picture(&mut self, role: PictureRole) -> Result<Surface, Error> {
         let target_for = self.target_for.take();
         let pool = &self.session()?.pool;
         let lent = target_for
-            .and_then(|target_for| target_for(pool.shape()))
+            .zip(pool.shape())
+            .and_then(|(target_for, shape)| target_for(shape, role))
             .and_then(|target| pool.lend_target(target));
         match lent {
             Some(surface) => Ok(surface),
@@ -312,12 +435,25 @@ impl Accelerator for VaHevc {
             .ok_or_else(|| Error::Unsupported("decoding without a context".into()))?;
         let context = decoding.id;
         let display = &self.display;
-        let picture_buffer = Buffer::with_value(
-            display,
-            context,
-            ffi::VAPictureParameterBufferType,
-            &picture_parameters(picture, params)?,
-        )?;
+        // The range extensions' profiles take the extension structures
+        // whole (va_dec_hevc.h), as ffmpeg sends them.
+        let extensions = takes_extensions(session.profile);
+        let base = picture_parameters(picture, params)?;
+        let picture_buffer = if extensions {
+            let parameters = ffi::VAPictureParameterBufferHEVCExtension {
+                base,
+                rext: range_extension_parameters(params.sps, params.pps),
+                scc: ffi::VAPictureParameterBufferHEVCScc::none(),
+            };
+            Buffer::with_value(
+                display,
+                context,
+                ffi::VAPictureParameterBufferType,
+                &parameters,
+            )?
+        } else {
+            Buffer::with_value(display, context, ffi::VAPictureParameterBufferType, &base)?
+        };
         // va_dec_hevc.h: the matrix is sent "only when
         // scaling_list_enabled_flag = 1".
         let matrix_buffer = match &params.scaling_lists {
@@ -331,13 +467,23 @@ impl Accelerator for VaHevc {
         };
         let mut slice_buffers = Vec::with_capacity(slices.len());
         for slice in slices {
-            slice_buffers.push((
+            let base = slice_parameters(slice)?;
+            let parameters = if extensions {
+                let parameters = ffi::VASliceParameterBufferHEVCExtension {
+                    base,
+                    rext: slice_range_extension(slice),
+                };
                 Buffer::with_value(
                     display,
                     context,
                     ffi::VASliceParameterBufferType,
-                    &slice_parameters(slice)?,
-                )?,
+                    &parameters,
+                )?
+            } else {
+                Buffer::with_value(display, context, ffi::VASliceParameterBufferType, &base)?
+            };
+            slice_buffers.push((
+                parameters,
                 Buffer::with_bytes(display, context, ffi::VASliceDataBufferType, slice.nal)?,
             ));
         }
@@ -670,6 +816,79 @@ fn slice_parameters(slice: &SliceParams<'_>) -> Result<ffi::VASliceParameterBuff
     Ok(out)
 }
 
+/// `VAPictureParameterBufferHEVCRext` of an SPS's and a PPS's range
+/// extensions: their flags, and the PPS's chroma QP offset lists (7.3.2.3.2).
+fn range_extension_parameters(sps: &Sps, pps: &Pps) -> ffi::VAPictureParameterBufferHEVCRext {
+    use ffi::hevc_range_extension_pic_fields as rf;
+    let flag = u32::from;
+    let (s, p) = (&sps.range_extension, &pps.range_extension);
+    let range_extension_pic_fields = rf::TRANSFORM_SKIP_ROTATION_ENABLED_FLAG
+        .put(flag(s.transform_skip_rotation_enabled_flag))
+        | rf::TRANSFORM_SKIP_CONTEXT_ENABLED_FLAG.put(flag(s.transform_skip_context_enabled_flag))
+        | rf::IMPLICIT_RDPCM_ENABLED_FLAG.put(flag(s.implicit_rdpcm_enabled_flag))
+        | rf::EXPLICIT_RDPCM_ENABLED_FLAG.put(flag(s.explicit_rdpcm_enabled_flag))
+        | rf::EXTENDED_PRECISION_PROCESSING_FLAG.put(flag(s.extended_precision_processing_flag))
+        | rf::INTRA_SMOOTHING_DISABLED_FLAG.put(flag(s.intra_smoothing_disabled_flag))
+        | rf::HIGH_PRECISION_OFFSETS_ENABLED_FLAG.put(flag(s.high_precision_offsets_enabled_flag))
+        | rf::PERSISTENT_RICE_ADAPTATION_ENABLED_FLAG
+            .put(flag(s.persistent_rice_adaptation_enabled_flag))
+        | rf::CABAC_BYPASS_ALIGNMENT_ENABLED_FLAG.put(flag(s.cabac_bypass_alignment_enabled_flag))
+        | rf::CROSS_COMPONENT_PREDICTION_ENABLED_FLAG
+            .put(flag(p.cross_component_prediction_enabled_flag))
+        | rf::CHROMA_QP_OFFSET_LIST_ENABLED_FLAG.put(flag(p.chroma_qp_offset_list_enabled_flag));
+    let mut out = ffi::VAPictureParameterBufferHEVCRext {
+        range_extension_pic_fields,
+        diff_cu_chroma_qp_offset_depth: p.diff_cu_chroma_qp_offset_depth,
+        chroma_qp_offset_list_len_minus1: u8::try_from(
+            p.chroma_qp_offset_lists.len().saturating_sub(1),
+        )
+        .unwrap_or(u8::MAX),
+        log2_sao_offset_scale_luma: p.log2_sao_offset_scale_luma,
+        log2_sao_offset_scale_chroma: p.log2_sao_offset_scale_chroma,
+        log2_max_transform_skip_block_size_minus2: p.log2_max_transform_skip_block_size_minus2,
+        ..Default::default()
+    };
+    for ((cb, cr), &(cb_offset, cr_offset)) in (out.cb_qp_offset_list.iter_mut())
+        .zip(out.cr_qp_offset_list.iter_mut())
+        .zip(&p.chroma_qp_offset_lists)
+    {
+        (*cb, *cr) = (cb_offset, cr_offset);
+    }
+    out
+}
+
+/// `VASliceParameterBufferHEVCRext` of a slice: its prediction weights'
+/// offsets at 16 bits, as the base structure has them at 8 (the same
+/// values, at the 8 bits this decodes), and `cu_chroma_qp_offset_enabled_flag`.
+fn slice_range_extension(slice: &SliceParams<'_>) -> ffi::VASliceParameterBufferHEVCRext {
+    let h = slice.header;
+    let mut out = ffi::VASliceParameterBufferHEVCRext {
+        slice_ext_flags: ffi::hevc_slice_ext_flags::CU_CHROMA_QP_OFFSET_ENABLED_FLAG
+            .put(u32::from(h.cu_chroma_qp_offset_enabled_flag)),
+        ..Default::default()
+    };
+    if let Some(table) = &h.pred_weight_table {
+        for list in 0..2 {
+            let (luma_offset, chroma_offset) = if list == 0 {
+                (&mut out.luma_offset_l0, &mut out.chroma_offset_l0)
+            } else {
+                (&mut out.luma_offset_l1, &mut out.chroma_offset_l1)
+            };
+            for (i, entry) in table.entries[list].iter().enumerate().take(15) {
+                if let Some((_, offset)) = entry.luma {
+                    luma_offset[i] = i16::from(offset);
+                }
+                if entry.chroma.is_some() {
+                    for (c, slot) in chroma_offset[i].iter_mut().enumerate() {
+                        *slot = table.chroma_offset(list, i, c);
+                    }
+                }
+            }
+        }
+    }
+    out
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -685,6 +904,84 @@ mod tests {
         assert_eq!(DIAGONAL_8X8[63], 63);
         let coded: [u8; 16] = core::array::from_fn(|i| i as u8);
         assert_eq!(raster(&coded, &DIAGONAL_4X4)[..4], [0, 2, 5, 9]);
+    }
+
+    #[test]
+    fn a_range_extensions_stream_takes_its_profile_where_its_caller_lands_it() -> Result<(), Error>
+    {
+        use crate::codec::hevc::tests::sps_of;
+        use SurfaceFormat::{Nv12, P010, P012, Xyuv, Y210, Y212, Y410, Y412, Yuy2};
+        for (chroma, bits, profile, format) in [
+            (1, 12, Profile::HEVC_MAIN12, P012),
+            (1, 10, Profile::HEVC_MAIN12, P010),
+            (1, 8, Profile::HEVC_MAIN12, Nv12),
+            (2, 8, Profile::HEVC_MAIN422_10, Yuy2),
+            (2, 10, Profile::HEVC_MAIN422_10, Y210),
+            (2, 12, Profile::HEVC_MAIN422_12, Y212),
+            (3, 8, Profile::HEVC_MAIN444, Xyuv),
+            (3, 10, Profile::HEVC_MAIN444_10, Y410),
+            (3, 12, Profile::HEVC_MAIN444_12, Y412),
+        ] {
+            // Of the range extensions' profile, with their SPS syntax.
+            let sps = Sps::parse(&sps_of(4, chroma, u32::from(bits) - 8, true, None))?;
+            assert_eq!(profile_for(&sps, true)?, (profile, format));
+            assert!(takes_extensions(profile));
+            assert_eq!(
+                range_extensions_decoder(chroma as u8, bits),
+                Some((profile, format.rt_format(), Fourcc(format.fourcc())))
+            );
+            assert!(matches!(
+                profile_for(&sps, false),
+                Err(Error::Unsupported(why))
+                    if why == "HEVC range extensions: its caller lands Main and Main 10 pictures alone"
+            ));
+        }
+        assert_eq!(range_extensions_decoder(0, 8), None);
+        assert_eq!(range_extensions_decoder(3, 14), None);
+        let main = Sps::parse(&sps_of(1, 1, 0, false, None))?;
+        let ten = Sps::parse(&sps_of(2, 1, 2, false, None))?;
+        for range_extensions in [false, true] {
+            assert_eq!(
+                profile_for(&main, range_extensions)?,
+                (Profile::HEVC_MAIN, SurfaceFormat::Nv12)
+            );
+            assert_eq!(
+                profile_for(&ten, range_extensions)?,
+                (Profile::HEVC_MAIN10, SurfaceFormat::P010)
+            );
+        }
+        assert!(!takes_extensions(Profile::HEVC_MAIN10));
+        Ok(())
+    }
+
+    #[test]
+    fn range_extension_parameters_carry_each_flag_and_the_chroma_qp_offset_lists()
+    -> Result<(), Error> {
+        use crate::codec::hevc::pps::PpsRangeExtension;
+        use crate::codec::hevc::tests::{pps_with_range_extension, sps_4_4_4_with};
+        // sps_range_extension()'s flags in syntax order: rotation, implicit RDPCM,
+        // persistent Rice adaptation and CABAC bypass alignment on.
+        let sps = Sps::parse(&sps_4_4_4_with(0b1_0100_0011))?;
+        let pps = Pps::parse(&pps_with_range_extension(PpsRangeExtension {
+            log2_max_transform_skip_block_size_minus2: 2,
+            cross_component_prediction_enabled_flag: true,
+            chroma_qp_offset_list_enabled_flag: true,
+            diff_cu_chroma_qp_offset_depth: 1,
+            chroma_qp_offset_lists: vec![(-3, 4), (5, -6)],
+            log2_sao_offset_scale_luma: 0,
+            log2_sao_offset_scale_chroma: 0,
+        }))?;
+        let rext = range_extension_parameters(&sps, &pps);
+        // va_dec_hevc.h's bits: 0, 2, 7 and 8 of the SPS's, 9 and 10 of the PPS's.
+        assert_eq!(rext.range_extension_pic_fields, 0x785);
+        assert_eq!(rext.diff_cu_chroma_qp_offset_depth, 1);
+        assert_eq!(rext.chroma_qp_offset_list_len_minus1, 1);
+        assert_eq!(rext.log2_max_transform_skip_block_size_minus2, 2);
+        assert_eq!(rext.cb_qp_offset_list, [-3, 5, 0, 0, 0, 0]);
+        assert_eq!(rext.cr_qp_offset_list, [4, -6, 0, 0, 0, 0]);
+        let plain = range_extension_parameters(&Sps::parse(&sps_4_4_4_with(0))?, &pps);
+        assert_eq!(plain.range_extension_pic_fields, 0x600);
+        Ok(())
     }
 
     #[test]

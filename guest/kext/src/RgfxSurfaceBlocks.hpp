@@ -27,7 +27,11 @@
 // the cache's copy in the GPU's memory is used again rather than made and filled anew, as a GPU
 // of its own memory keeps a surface's copy past the textures over it. The dormant blocks are
 // let go past kRgfxDormantMaxBlocks of them or a byte cap the caller sets (rgfxSurfaceOverCaps),
-// those of volatile surfaces first, then the oldest, and for the causes RgfxDormantCause names.
+// those of volatile surfaces first, then the oldest, and for the causes RgfxDormantCause names;
+// and each once it has slept kRgfxDormantAgeMs (rgfxSurfaceAged), the host's age for a shape no
+// texture references, so a cache no process asked for that long goes, with its wired pages, as
+// the host's images of a cache whose textures went do. A revive after that makes a new block,
+// which the host fills from the pages.
 //
 // A cached block in place may be deferred (RGFX_SURFACE_PAGES_DEFERRED): its surface had no
 // pages at its first ask, a fresh surface only the GPU has touched, and the host's device cache
@@ -36,7 +40,8 @@
 // ask looks up by the IOSurfaceID it gives in its own task, and its holders hold no wired pages.
 // It stays keyed so for its life, its pages named or not. Its bytes count against the device's
 // budget for such caches (rgfxSurfaceDeferFits), held and dormant, until it goes, and a dormant
-// one's against half of it (rgfxSurfaceOverDeferredCap) rather than the cap of wired pages.
+// one's against the dormant deferred cap (rgfxSurfaceDormantDeferredCap,
+// rgfxSurfaceOverDeferredCap) rather than the cap of wired pages.
 // The caller holds the accelerator's lock around every call. Header-only and free of the
 // kernel's headers, so its native test (tests/surface_blocks_test.cpp) builds it as the kext
 // does.
@@ -55,7 +60,8 @@
 // A block's BLOCK_UNSHAREs not yet posted (rgfxBlockUnsharing).
 #include "RgfxBlockTable.hpp"
 
-// The most clients that hold one plane's block.
+// The clients that hold one plane's block in its entry itself: the most, but where the kext grows
+// a block's holds past them (rgfxSurfaceGrowHolds, RGFX_FEATURE_SURFACE_CACHE_EVERY taken).
 constexpr uint32_t kRgfxSurfaceHolders = 16;
 
 // One client's hold of a plane's block.
@@ -69,6 +75,25 @@ struct RgfxSurfaceHold {
 	void *pages;
 	// The hold is new and its BLOCK_SHARE not yet posted (rgfxSurfaceSharing).
 	bool sharing;
+};
+
+// A block's holds: the first kRgfxSurfaceHolders in the entry, and past them, where the kext grew
+// them, `moreCapacity` more in `more`, the caller's memory, which stays with the table's entry
+// for its next block (rgfxSurfaceClear) and is never given back while the table lasts.
+struct RgfxSurfaceHolds {
+	RgfxSurfaceHold first[kRgfxSurfaceHolders];
+	RgfxSurfaceHold *more;
+	uint32_t moreCapacity;
+
+	RgfxSurfaceHold &operator[](uint32_t i)
+	{
+		return i < kRgfxSurfaceHolders ? first[i] : more[i - kRgfxSurfaceHolders];
+	}
+	const RgfxSurfaceHold &operator[](uint32_t i) const
+	{
+		return i < kRgfxSurfaceHolders ? first[i] : more[i - kRgfxSurfaceHolders];
+	}
+	uint32_t capacity() const { return kRgfxSurfaceHolders + moreCapacity; }
 };
 
 // A plane's shared block, where `used`.
@@ -88,7 +113,7 @@ struct RgfxSurfaceEntry {
 	uint64_t length;
 	RgfxPageRun *runs;
 	uint32_t runCount;
-	RgfxSurfaceHold holds[kRgfxSurfaceHolders];
+	RgfxSurfaceHolds holds;
 	uint32_t holdCount;
 	// The surface's IOSurface and its device cache (RgfxAcceleratorLocks.cpp), opaque here, made
 	// at the first write a holder names and kept with the entry (the surface retained); null
@@ -107,6 +132,9 @@ struct RgfxSurfaceEntry {
 	// lowest.
 	bool dormant;
 	uint64_t dormantSeq;
+	// The caller's clock at its sleep (rgfxSurfaceSleep), from which it ages (rgfxSurfaceAged);
+	// 0 while it is not dormant.
+	uint64_t sleptAt;
 	// A dormant block whose surface was made volatile (RgfxSurfaceCaches.hpp): the first of
 	// them to go.
 	bool purgeable;
@@ -118,8 +146,38 @@ struct RgfxSurfaceEntry {
 	bool surfaceStart;
 };
 
+// The entries past a table's first array grow in chunks of this many (rgfxSurfaceGrow).
+constexpr uint32_t kRgfxSurfaceChunkEntries = 512;
+// The most chunks: with the first array (kRgfxSurfaceMaxBlocks), more entries than the region's
+// block table holds blocks (kRgfxMaxBlocks), so a table that grows never refuses a block for want
+// of an entry before the block table does.
+constexpr uint32_t kRgfxSurfaceChunks = 32;
+
+// A table's entries: the first array, the caller's, and the chunks the table grew by, each the
+// caller's too, from entry `moreFrom` on. No entry ever moves, as a caller holds one across the
+// lock's drops (RgfxAcceleratorContexts.cpp), and no chunk is given back while the table lasts.
+struct RgfxSurfaceEntries {
+	RgfxSurfaceEntry *first = nullptr;
+	uint32_t moreFrom = 0;
+	uint32_t chunks = 0;
+	RgfxSurfaceEntry *more[kRgfxSurfaceChunks] = {};
+
+	constexpr RgfxSurfaceEntries() = default;
+	constexpr RgfxSurfaceEntries(RgfxSurfaceEntry *entries) : first(entries) {}
+	RgfxSurfaceEntry &operator[](uint32_t i) const
+	{
+		if (!chunks || i < moreFrom)
+			return first[i];
+		const uint32_t at = i - moreFrom;
+		return more[at / kRgfxSurfaceChunkEntries][at % kRgfxSurfaceChunkEntries];
+	}
+	// An index the table's searches answer (int32_t, -1 for none), once checked.
+	RgfxSurfaceEntry &operator[](int32_t i) const { return (*this)[static_cast<uint32_t>(i)]; }
+	explicit operator bool() const { return first != nullptr; }
+};
+
 struct RgfxSurfaceTable {
-	RgfxSurfaceEntry *entries;
+	RgfxSurfaceEntries entries;
 	uint32_t capacity;
 	// The dormant entries: how many, the bytes of their surfaces' pages, all wired, and the last
 	// `dormantSeq` given.
@@ -136,6 +194,26 @@ struct RgfxSurfaceTable {
 constexpr uint32_t kRgfxDormantMaxBlocks = 1024;
 // The most planes with a shared block at once, held or dormant: 512 held past the dormant ones.
 constexpr uint32_t kRgfxSurfaceMaxBlocks = 512 + kRgfxDormantMaxBlocks;
+
+// Whether the table may grow by one more chunk.
+inline bool rgfxSurfaceMayGrow(const RgfxSurfaceTable &t)
+{
+	return t.entries && t.entries.chunks < kRgfxSurfaceChunks;
+}
+
+// The table grows by `chunk`, kRgfxSurfaceChunkEntries entries of the caller's memory, zeroed,
+// which it keeps for its life. Where it may not grow (rgfxSurfaceMayGrow): false, the chunk still
+// the caller's.
+inline bool rgfxSurfaceGrow(RgfxSurfaceTable &t, RgfxSurfaceEntry *chunk)
+{
+	if (!chunk || !rgfxSurfaceMayGrow(t))
+		return false;
+	if (!t.entries.chunks)
+		t.entries.moreFrom = t.capacity;
+	t.entries.more[t.entries.chunks++] = chunk;
+	t.capacity += kRgfxSurfaceChunkEntries;
+	return true;
+}
 // The most cached surfaces at once (RgfxSurfaceCaches.hpp): one for every block the table holds,
 // any of them cached, and as many again whose release is posted and not yet answered, as a
 // surface stays cached from its block's let-go until then. Fewer, and dormant blocks, which are
@@ -165,10 +243,18 @@ enum RgfxDormantCause : uint32_t {
 	kRgfxDormantNoSpace,
 	// An ask of its pages it does not answer: by another device cache, or in the other mode.
 	kRgfxDormantStale,
-	// A deferred one, past half the device's budget for deferred blocks' caches, the oldest.
+	// A deferred one, past the dormant deferred cap (rgfxSurfaceDormantDeferredCap), the oldest.
 	kRgfxDormantDeferredBytes,
+	// Slept kRgfxDormantAgeMs or more (rgfxSurfaceAged).
+	kRgfxDormantAged,
 	kRgfxDormantCauses,
 };
+
+// How long a dormant block sleeps before it goes for its age (kRgfxDormantAged): the host's age
+// for a shape no texture references (UNREFERENCED_FOR, crates/reims-vgpu's
+// graphics/decode/surface_cache/shapes.rs), which lets the shapes' images of a cache whose
+// textures went go after as long.
+constexpr uint32_t kRgfxDormantAgeMs = 10000;
 
 // The guest's page, by which the two modes' keys of one surface meet: a copy's starts at plane
 // 0's first byte, which may lie past the start of the surface's first page (CoreVideo places a
@@ -288,7 +374,8 @@ enum RgfxSurfaceHoldResult {
 	kRgfxSurfaceHoldNew = 0,
 	// The client holds it already, one ask more: the caller unwires `pages`.
 	kRgfxSurfaceHoldAgain,
-	// kRgfxSurfaceHolders clients hold it: no hold; the caller unwires `pages`.
+	// As many clients hold it as its holds have room for: no hold; the caller unwires `pages`, or
+	// grows the holds (rgfxSurfaceGrowHolds) and asks again.
 	kRgfxSurfaceHoldFull,
 };
 
@@ -302,10 +389,32 @@ inline RgfxSurfaceHoldResult rgfxSurfaceHold(RgfxSurfaceEntry &e, const void *cl
 			return kRgfxSurfaceHoldAgain;
 		}
 	}
-	if (e.holdCount == kRgfxSurfaceHolders)
+	if (e.holdCount == e.holds.capacity())
 		return kRgfxSurfaceHoldFull;
 	e.holds[e.holdCount++] = {client, context, 1, pages, true};
 	return kRgfxSurfaceHoldNew;
+}
+
+// The entry's holds grow to `capacity` past the first kRgfxSurfaceHolders, in `more`, the caller's
+// memory, which the entry keeps (RgfxSurfaceHolds), the holds past the first kept in it. Answers
+// the array it held before, `*oldCapacity` holds, for the caller to free (null, 0, where none),
+// or `more` itself, where it is no bigger, the holds unchanged.
+inline RgfxSurfaceHold *rgfxSurfaceGrowHolds(RgfxSurfaceEntry &e, RgfxSurfaceHold *more,
+                                             uint32_t capacity, uint32_t *oldCapacity)
+{
+	if (!more || capacity <= e.holds.moreCapacity) {
+		*oldCapacity = capacity;
+		return more;
+	}
+	for (uint32_t i = 0; i < e.holds.moreCapacity; i++)
+		more[i] = e.holds.more[i];
+	for (uint32_t i = e.holds.moreCapacity; i < capacity; i++)
+		more[i] = RgfxSurfaceHold{};
+	RgfxSurfaceHold *old = e.holds.more;
+	*oldCapacity = e.holds.moreCapacity;
+	e.holds.more = more;
+	e.holds.moreCapacity = capacity;
+	return old;
 }
 
 // Whether `client`'s hold of the entry's block is new, its BLOCK_SHARE not yet posted: the
@@ -420,13 +529,15 @@ inline bool rgfxSurfaceHeldBy(const RgfxSurfaceTable &t, const void *client, uin
 	return false;
 }
 
-// The entry's last holder let it go, and its block stays for its surface: dormant, the newest.
-inline void rgfxSurfaceSleep(RgfxSurfaceTable &t, RgfxSurfaceEntry &e)
+// The entry's last holder let it go at `now`, the caller's clock, and its block stays for its
+// surface: dormant, the newest.
+inline void rgfxSurfaceSleep(RgfxSurfaceTable &t, RgfxSurfaceEntry &e, uint64_t now)
 {
 	if (e.dormant)
 		return;
 	e.dormant = true;
 	e.dormantSeq = ++t.dormantSeq;
+	e.sleptAt = now;
 	t.dormantCount++;
 	(e.deferred ? t.dormantDeferredBytes : t.dormantBytes) += e.length;
 }
@@ -438,6 +549,7 @@ inline void rgfxSurfaceWake(RgfxSurfaceTable &t, RgfxSurfaceEntry &e)
 		return;
 	e.dormant = false;
 	e.dormantSeq = 0;
+	e.sleptAt = 0;
 	e.purgeable = false;
 	t.dormantCount--;
 	(e.deferred ? t.dormantDeferredBytes : t.dormantBytes) -= e.length;
@@ -572,8 +684,47 @@ inline int32_t rgfxSurfaceOverCaps(const RgfxSurfaceTable &t, uint64_t maxBytes,
 	return rgfxSurfaceOldestDormant(t, kRgfxDormantWiredOnly);
 }
 
-// The dormant deferred entry to let go while their bytes pass `maxBytes`, half the device's
-// budget for deferred blocks' caches: the first of them to go; -1 within it.
+// Whether the entry is dormant and slept `age` or more before `now`, both on the caller's clock
+// (kRgfxDormantAgeMs in its units), so it goes for its age. One still pending, its last holder's
+// BLOCK_UNSHARE not yet posted, does not, as rgfxSurfaceOldestDormant's does not.
+inline bool rgfxSurfaceAged(const RgfxSurfaceEntry &e, uint64_t now, uint64_t age)
+{
+	return e.used && e.dormant && !e.pending && now >= age && e.sleptAt <= now - age;
+}
+
+// When the next dormant entry not yet aged at `now` ages (rgfxSurfaceAged): its sleep plus `age`,
+// the earliest of those not pending, in `*at`; false where there is none.
+inline bool rgfxSurfaceNextAge(const RgfxSurfaceTable &t, uint64_t now, uint64_t age,
+                               uint64_t *at)
+{
+	bool any = false;
+	for (uint32_t i = 0; t.dormantCount && i < t.capacity; i++) {
+		const RgfxSurfaceEntry &e = t.entries[i];
+		if (!e.used || !e.dormant || e.pending || rgfxSurfaceAged(e, now, age))
+			continue;
+		const uint64_t due = e.sleptAt + age;
+		if (!any || due < *at)
+			*at = due;
+		any = true;
+	}
+	return any;
+}
+
+// The dormant deferred blocks' cap: the smaller of half the device's budget for deferred blocks'
+// caches, `deferredBudget`, and `dormantMaxBytes`, the dormant blocks' cap of wired pages (an
+// eighth of the guest's memory). A dormant deferred block's bytes live only in the host's device
+// cache, which stays while the block does, so the guest's cap bounds what the host keeps for
+// blocks no process holds, as it bounds the wired pages of the others. Half the budget alone is
+// sized by the host GPU's memory, not the guest's, and left only kRgfxDormantMaxBlocks to bound
+// them (docs/graphics-kext/design.md).
+inline uint64_t rgfxSurfaceDormantDeferredCap(uint64_t deferredBudget, uint64_t dormantMaxBytes)
+{
+	const uint64_t half = deferredBudget / 2;
+	return half < dormantMaxBytes ? half : dormantMaxBytes;
+}
+
+// The dormant deferred entry to let go while their bytes pass `maxBytes`, the dormant deferred
+// cap (rgfxSurfaceDormantDeferredCap): the first of them to go; -1 within it.
 inline int32_t rgfxSurfaceOverDeferredCap(const RgfxSurfaceTable &t, uint64_t maxBytes,
                                           RgfxDormantCause *why)
 {
@@ -623,7 +774,11 @@ inline void rgfxSurfaceClear(RgfxSurfaceTable &t, RgfxSurfaceEntry &e)
 	rgfxSurfaceWake(t, e);
 	if (e.deferred)
 		t.deferredBytes -= e.length;
+	RgfxSurfaceHold *more = e.holds.more;
+	const uint32_t moreCapacity = e.holds.moreCapacity;
 	e = RgfxSurfaceEntry{};
+	e.holds.more = more;
+	e.holds.moreCapacity = moreCapacity;
 }
 
 // Appends the physical segment of `length` bytes at `addr`, the next of a plane's in its order,
@@ -688,7 +843,9 @@ inline bool rgfxSurfaceRunsSame(const RgfxRunsWalk &w)
 
 // Why the kext gives a process no shared copy block of a plane (an ask not in place): the
 // process then copies the surface in a block of its own, which no other holder shares, so
-// another process's GPU writes reach it only through the surface's pages.
+// another process's GPU writes reach it only through the surface's pages. And where the device
+// caches every surface (RGFX_FEATURE_SURFACE_CACHE_EVERY), why it gives no block in place, the
+// last three for that alone: the process then copies the surface, in a copy block.
 enum RgfxCopyRefusal : uint32_t {
 	kRgfxCopyRefusedShape = 0, // a plane length or block size the kext does not take
 	kRgfxCopyRefusedPages,     // the plane's range is not mapped in the task, or not wired
@@ -698,6 +855,9 @@ enum RgfxCopyRefusal : uint32_t {
 	kRgfxCopyRefusedRoom,      // the region has no room
 	kRgfxCopyRefusedMap,       // the block does not map into the process's window
 	kRgfxCopyRefusedShare,     // the device was not told of the hold
+	kRgfxCopyRefusedUncacheable, // in place: the ask names no surface, layout or cache to make
+	kRgfxCopyRefusedNoCache,     // in place: the surface's device cache was not made
+	kRgfxCopyRefusedHost,        // in place: the device refused the surface's pages
 	kRgfxCopyRefusals,
 };
 
@@ -720,6 +880,12 @@ inline const char *rgfxCopyRefusalName(uint32_t why)
 		return "the block does not map into the process's window";
 	case kRgfxCopyRefusedShare:
 		return "the device was not told of the hold";
+	case kRgfxCopyRefusedUncacheable:
+		return "the ask names no surface, layout or device cache to make";
+	case kRgfxCopyRefusedNoCache:
+		return "the surface's device cache was not made";
+	case kRgfxCopyRefusedHost:
+		return "the device refused the surface's pages";
 	default:
 		return "unknown";
 	}

@@ -8,22 +8,75 @@
 //! was queued. The queue's worker exits after [`reims_vgpu_vulkan::core::rt::queue::IDLE_EXIT`] idle and
 //! the next job starts another. The library never waits for it, and a queue's drop joins nothing.
 //!
-//! **By platform.** The Vulkan platform's `ApiPlatform` is `platform/vulkan.rs`.
+//! **By platform.** The rt platform's `ApiPlatform` is `platform/rt.rs`; on Linux the dma-bufs
+//! of host memory mapped from files, which a device imports, are `platform/dma_buf.rs`.
 
 use std::any::Any;
 use std::sync::{Arc, OnceLock, Weak};
 
-use reims_vgpu_vulkan::core::host::HostQueue;
+use reims_vgpu_vulkan::core::host::{HostPtr, HostQueue};
 use reims_vgpu_vulkan::core::platform::Platform;
+use reims_vgpu_vulkan::core::platform::device::GpuDevice as _;
+use reims_vgpu_vulkan::core::platform::values::{PagesAccess, TextureDesc};
+use reims_vgpu_vulkan::core::raise::OnFault;
 use reims_vgpu_vulkan::core::rt::{Executor, Job, SerialQueue};
 use reims_vgpu_vulkan::core::sync::Mutex;
 
-use crate::GuestArch;
 use crate::memory::MemoryMap;
+
+/// A platform's import of a pages block's view as a block it knows
+/// ([`ApiPlatform::view_imports`]): given the device, the view's first byte, on a host page, its
+/// length, how the block's process maps its pages (read-only: the import then drops the GPU's
+/// writes to them, as Metal's GPU does; and unchanging: it may then read them once), and what
+/// runs once the platform freed the import (which holds the view's mapping until then), the
+/// import's GPU address, at the view's first byte, and what forgets the block, which runs as the
+/// last buffer over the view at that address goes. `None` where the platform refuses it, counted.
+pub type ViewImports<P> = Arc<
+    dyn Fn(
+            &<P as Platform>::Device,
+            HostPtr,
+            u64,
+            PagesAccess,
+            Box<dyn FnOnce() + Send>,
+        ) -> Option<(u64, Box<dyn FnOnce() + Send>)>
+        + Send
+        + Sync,
+>;
 
 /// What the API asks of a platform beyond core's: the process's instance, its GPU device, a
 /// texture's pixels, what it holds of the guest's RAM, a graphics device's region and its video.
 pub trait ApiPlatform: Platform {
+    /// Whether a graphics device on the platform keeps the per-shape form of the textures over
+    /// its IOSurface device caches (`graphics::decode::surface_shapes`): each a view of its
+    /// shape's image ([`ApiPlatform::shape_image`]) rather than a texture over the cache's buffer,
+    /// and every surface cached. False by default.
+    const SURFACE_SHAPES: bool = false;
+
+    /// Whether the platform places a shape's image in memory of its own whose bytes are as they
+    /// are ([`ApiPlatform::placed_shape_image`]): a graphics device on it asks for one where a new
+    /// shape takes its first fill with its make (`graphics::decode::surface_cache`'s `shapes`,
+    /// "Placed images"). False by default.
+    const PLACED_SHAPE_IMAGES: bool = false;
+
+    /// Whether the platform keeps a pinned buffer's or heap's GPU address only inside a block it
+    /// knows, and places it at an address of its own elsewhere (metal2vulkan-runtime's): a graphics
+    /// device on it counts each pin not kept by the kind of object
+    /// (`graphics::decode::unkept`). False by default: the platform keeps every pin.
+    const PINS_IN_BLOCKS: bool = false;
+
+    /// Whether a graphics device on the platform stages its IOSurface device caches' copies
+    /// (`graphics::decode::surface_cache`, "Staged copies"): through the host's CPU and a Shared
+    /// buffer of each copy's own, with no import of a surface's pages, where an import of the
+    /// host's memory may cost each of the platform's submissions while it lives. False by default.
+    const STAGED_SURFACE_COPIES: bool = false;
+
+    /// Whether a graphics device on the platform makes views of an IOSurface's pages
+    /// (`graphics::decode::surface_pages`): where false, an IOSurface block's `SURFACE_PAGES`, and
+    /// a deferred block's pages, make no view and import nothing, however the guest's RAM is
+    /// mapped, and the surface takes a device cache whose copies move its bytes at the guest's
+    /// events. A pages block, an app's own no-copy memory, still takes its view. True by default.
+    const SURFACE_VIEWS: bool = true;
+
     /// The process's platform, made on first use.
     fn process() -> Arc<Self>;
 
@@ -31,41 +84,68 @@ pub trait ApiPlatform: Platform {
     /// device whose registry ID is `id`. `None` when there is no such device.
     fn metal_device(&self, registry_id: Option<u64>) -> Option<Self::Device>;
 
-    /// Tells the platform the architecture of the guest a graphics device serves, before the
-    /// device asks for its Metal device ([`ApiPlatform::metal_device`]), so the platform's devices
-    /// give the answers of the Macs that guest's frameworks were written against where a Mac's GPU
-    /// decides them ([`GuestArch`]). Nothing by default.
-    fn present_guest(&self, guest: GuestArch) {
-        let _ = guest;
-    }
-
-    /// Tells the platform the texture resource IDs a graphics device keeps for its guest
-    /// (`crate::graphics`'s `guest_texture_ids`), before the device asks for its Metal device
-    /// ([`ApiPlatform::metal_device`]): a platform whose devices make command queues or textures
-    /// of their own as they are made reserves them there first, before those, and answers the
-    /// graphics device's own reservation of them at once. Nothing by default.
-    fn present_guest_texture_ids(&self, ids: std::ops::RangeInclusive<u64>) {
-        let _ = ids;
-    }
-
     /// Copies the whole of `texture` into `dst`: `height` rows of `width * 4` bytes, each
     /// `bytes_per_row` after the last. The caller has checked that `dst` holds them.
     fn read_pixels(&self, texture: &Self::Texture, dst: &mut [u8], bytes_per_row: usize);
 
+    /// A texture of `desc` on `device` of the platform's own, for a helper the guest never
+    /// reaches (the window's glyph of the guest's cursor, `graphics::sink`'s `cursor`), so that no
+    /// address or ID the guest reads depends on it: a plain texture of a descriptor of `desc` by
+    /// default. `None` where the platform refuses it.
+    fn own_texture(&self, device: &Self::Device, desc: &TextureDesc) -> Option<Self::Texture> {
+        let descriptor = self.texture_descriptor(desc);
+        crate::entry::no_catch(device.new_texture(OnFault::Die, &descriptor))
+    }
+
+    /// A shape's image of `desc` on `device`, in the per-shape form
+    /// ([`ApiPlatform::SURFACE_SHAPES`]): the texture that the guest's textures over one shape of
+    /// an IOSurface plane are views of, each at its own resource index, so that no address or ID
+    /// the guest reads depends on the image. The platform's own texture by default
+    /// ([`ApiPlatform::own_texture`]). `None` where the platform refuses it.
+    fn shape_image(&self, device: &Self::Device, desc: &TextureDesc) -> Option<Self::Texture> {
+        self.own_texture(device, desc)
+    }
+
+    /// A shape's image of `desc` on `device` as [`ApiPlatform::shape_image`] makes one, placed in
+    /// memory whose bytes are as they are, which the caller fills before anything reads them
+    /// (`decode::surface_cache`'s `shapes`, "Placed images"). `None` where the platform places
+    /// none, as by default: the caller then makes the shape's image as before.
+    fn placed_shape_image(
+        &self,
+        device: &Self::Device,
+        desc: &TextureDesc,
+    ) -> Option<Self::Texture> {
+        let _ = (device, desc);
+        None
+    }
+
     /// What the platform holds of the guest's RAM while a graphics device made over `map` lives:
-    /// the views of the surfaces' pages made through the map hold it. Nothing by default.
+    /// the views of the surfaces' pages made through the map hold it, and so do the deallocators
+    /// of the platform's imports of the map's bytes, until the platform has run them. Nothing by
+    /// default.
     fn guest_memory(&self, map: &MemoryMap) -> Box<dyn Any + Send + Sync> {
         let _ = map;
         Box::new(())
     }
 
-    /// A graphics device's region of `len` bytes (BAR 2, `reims_vgpu_graphics::region::Region`) in
-    /// memory of the platform's own: where its GPUs import that better than private anonymous
-    /// memory, or where its runtime frees an import of the region's pages after the region's last
-    /// reference can go, so that the platform frees the memory once no import holds it; `None` by
-    /// default, and where the host gives none, for the region's own mapping.
-    fn graphics_region(&self, len: usize) -> Option<reims_vgpu_graphics::region::Region> {
-        let _ = len;
+    /// The source of the blocks of a graphics device on `device`: the guest's Shared pool's
+    /// (`crate::pool`) and its contexts' Private blocks (`pool::PrivateBlocks`). `None` by
+    /// default, where the pool's blocks are the process's own memory (`pool::HostBlocks`) and a
+    /// Private block is a range of addresses the host picks.
+    fn block_source(&self, device: &Self::Device) -> Option<Arc<dyn crate::pool::BlockSource>> {
+        let _ = device;
+        None
+    }
+
+    /// What imports a pages block's view as a block the platform knows, on a platform that keeps
+    /// a pin only inside a block it knows ([`ApiPlatform::PINS_IN_BLOCKS`]): a graphics device on
+    /// it answers a pages block's `SURFACE_PAGES` with its view's import's own GPU address
+    /// (`graphics::decode::surface_pages`, "Addresses the host gives"). `None` by default, where
+    /// the host picks the address and the platform keeps a pin anywhere.
+    fn view_imports(&self) -> Option<ViewImports<Self>>
+    where
+        Self: Sized,
+    {
         None
     }
 
@@ -76,6 +156,15 @@ pub trait ApiPlatform: Platform {
     fn let_go_of_devices(&self, bound: std::time::Duration) -> Result<(), String> {
         let _ = bound;
         Ok(())
+    }
+
+    /// A graphics device's region of `len` bytes (BAR 2, `reims_vgpu_graphics::region::Region`)
+    /// in memory of the platform's own, where its GPUs import that better than the region's own
+    /// private anonymous memory; `None` by default, and where the host gives none, for the
+    /// region's own ([`crate::GraphicsDevice::with_platform`]).
+    fn graphics_region(&self, len: usize) -> Option<reims_vgpu_graphics::region::Region> {
+        let _ = len;
+        None
     }
 
     /// The host's hardware video for a graphics device on `device`, the guest's video driver's
@@ -91,41 +180,27 @@ pub trait ApiPlatform: Platform {
     }
 }
 
-/// A graphics device's region of `len` bytes for a test on `platform`, as the device takes one
-/// ([`crate::GraphicsDevice::with_platform`]): the platform's own memory where it gives one, else
-/// the region's own anonymous mapping. On a platform whose runtime imports host memory (Vulkan's),
-/// the platform's memory goes through its VM, whose unmap of the pages waits until the runtime
-/// freed every import of them (`reims_vgpu_vulkan::remap`), where `Region::new`'s drop unmaps
-/// them at once: on a Radeon 780M (RADV, Linux 7.3.3) a test's region unmapped so, while a
-/// completed command buffer's handler freed a no-copy buffer's import of it on another thread,
-/// faulted the kernel in amdgpu's notifier (`docs/lessons.md`).
+/// A graphics device's region of `len` bytes for a test on a platform, as the device takes one
+/// ([`crate::GraphicsDevice::with_platform`]): the platform's ([`ApiPlatform::graphics_region`]),
+/// else the region's own private anonymous mapping.
 #[cfg(test)]
 pub(crate) fn test_region<P: ApiPlatform>(
     platform: &P,
     len: usize,
 ) -> reims_vgpu_graphics::region::Region {
-    platform
-        .graphics_region(len)
+    (platform.graphics_region(len))
         .or_else(|| reims_vgpu_graphics::region::Region::new(len))
         .expect("a region")
 }
 
-/// Whether the host page at `at` is mapped, for a test, read without touching it: `msync` of
-/// the page, which reads no byte of it and fails where none is mapped.
-#[cfg(all(test, unix))]
-pub(crate) fn page_mapped(at: *mut u8) -> bool {
-    // SAFETY: `msync` of one page, which reads no byte and fails where none is mapped.
-    unsafe { libc::msync(at.cast(), 1, libc::MS_ASYNC) == 0 }
-}
-
-/// [`page_mapped`] on Windows: the page is committed (`VirtualQuery`, which reads no byte of it).
-#[cfg(all(test, windows))]
-pub(crate) fn page_mapped(at: *mut u8) -> bool {
-    use windows_sys::Win32::System::Memory::{MEM_COMMIT, MEMORY_BASIC_INFORMATION, VirtualQuery};
-    let mut info = MEMORY_BASIC_INFORMATION::default();
-    // SAFETY: a query of the address, which reads no byte there, into a live record of its size.
-    let got = unsafe { VirtualQuery(at.cast(), &mut info, size_of::<MEMORY_BASIC_INFORMATION>()) };
-    got != 0 && info.State == MEM_COMMIT
+/// This process's count of the degradation kind `code`
+/// (`reims_vgpu_vulkan::answer::degradation_counts`), which another test in it may have counted
+/// before: a test reads it before and after what it checks.
+#[cfg(test)]
+pub(crate) fn counted(code: &str) -> u64 {
+    (reims_vgpu_vulkan::answer::degradation_counts().into_iter())
+        .find(|(c, _)| c == code)
+        .map_or(0, |(_, n)| n)
 }
 
 /// The API's state for one platform instance.
@@ -199,11 +274,12 @@ impl HostQueue for DisplayThread {
     }
 }
 
-mod vulkan;
-/// A dma-buf of host memory the Vulkan platform mapped from files, for a device to import
-/// (`platform/vulkan/lent_memory.rs`).
 #[cfg(target_os = "linux")]
-pub(crate) use vulkan::host_dma_buf;
+mod dma_buf;
+mod rt;
+/// A dma-buf of host memory the library mapped from files, for a device to import.
+#[cfg(target_os = "linux")]
+pub(crate) use dma_buf::host_dma_buf;
 
 #[cfg(any(test, feature = "testkit"))]
 mod fake {
@@ -217,11 +293,38 @@ mod fake {
         static PLATFORM: Arc<FakePlatform> = Arc::new(FakePlatform::new());
     }
 
+    /// The fake processes that import their pages blocks' views as blocks they know, each with
+    /// what imports them (`fake_view_imports`, in tests).
+    static VIEW_IMPORTS: Mutex<Vec<(std::sync::Weak<FakePlatform>, ViewImports<FakePlatform>)>> =
+        parking_lot::const_mutex(Vec::new());
+
+    /// Has `platform` import each pages block's view as a block it knows, through `imports`, as
+    /// metal2vulkan-runtime's does ([`ApiPlatform::view_imports`]): a graphics device made on it
+    /// from now on offers what goes with them. The entries of processes gone are dropped here.
+    #[cfg(test)]
+    pub(crate) fn fake_view_imports(
+        platform: &Arc<FakePlatform>,
+        imports: ViewImports<FakePlatform>,
+    ) {
+        let mut held = VIEW_IMPORTS.lock();
+        held.retain(|(p, _)| p.strong_count() > 0);
+        held.push((Arc::downgrade(platform), imports));
+    }
+
     /// The testkit's platform: a process per test thread, its one device (registry ID
-    /// [`FAKE_REGISTRY_ID`]), and pixels that read as zero.
+    /// [`FAKE_REGISTRY_ID`]), and pixels that read as zero. A process a test gave view imports
+    /// (`fake_view_imports`, in tests) answers them.
     impl ApiPlatform for FakePlatform {
         fn process() -> Arc<FakePlatform> {
             PLATFORM.with(Arc::clone)
+        }
+
+        fn view_imports(&self) -> Option<ViewImports<Self>> {
+            let held = VIEW_IMPORTS.lock();
+            // A process gone may have left its entry, at an address a new one can take.
+            let mine =
+                (held.iter()).find(|(p, _)| p.strong_count() > 0 && std::ptr::eq(p.as_ptr(), self));
+            mine.map(|(_, imports)| Arc::clone(imports))
         }
 
         fn metal_device(&self, registry_id: Option<u64>) -> Option<<Self as Platform>::Device> {
@@ -241,6 +344,8 @@ mod fake {
         }
     }
 }
+#[cfg(test)]
+pub(crate) use fake::fake_view_imports;
 
 #[cfg(test)]
 mod tests {
@@ -281,56 +386,18 @@ mod tests {
         assert_eq!(got, (0..8).collect::<Vec<_>>());
     }
 
-    /// The Vulkan platform's devices: the default one, the same object again by the registry ID
-    /// the platform answers for it, and none for an ID no device has (`UINT64_MAX`)
+    /// The platform's devices: the default one, the same object again by the registry ID the
+    /// platform answers for it, and none for an ID no device has (`UINT64_MAX`)
     #[test]
-    fn vulkan_devices_by_registry_id() {
-        use reims_vgpu_vulkan::VulkanPlatform;
+    fn on_vulkan_the_devices_by_registry_id() {
         use reims_vgpu_vulkan::core::platform::Handle as _;
 
-        let p = VulkanPlatform::new();
-        let d = p.metal_device(None).expect("a Vulkan device (MoltenVK)");
-        let id = d.registry_id;
+        let p = crate::rt_test_end::platform();
+        let d = p.metal_device(None).expect("an rt device");
+        let id = d.facts().registry_id;
         assert_eq!(p.metal_device(Some(id)).map(|o| o.id()), Some(d.id()));
         assert_eq!(p.metal_device(None).map(|o| o.id()), Some(d.id()));
         assert!(p.metal_device(Some(u64::MAX)).is_none());
-    }
-
-    /// A test build's Vulkan device keeps no pipeline records: this crate's tests turn on the
-    /// Vulkan crate's `testkit` feature, which makes them a test build there too
-    /// (`reims_vgpu_vulkan::records`), so a test process neither adds its pipelines to the
-    /// records the host's next QEMU warms nor warms them itself
-    #[test]
-    fn a_test_build_keeps_no_pipeline_records() {
-        use reims_vgpu_vulkan::VulkanPlatform;
-        use reims_vgpu_vulkan::core::platform::device::GpuDevice as _;
-        use reims_vgpu_vulkan::core::platform::resource::Library as _;
-        use reims_vgpu_vulkan::core::raise::OnFault;
-
-        let _pool = reims_vgpu_vulkan::core::rt::Pool::here();
-        let p = VulkanPlatform::new();
-        let d = p.metal_device(None).expect("a Vulkan device (MoltenVK)");
-        let library = d
-            .new_library(include_bytes!(
-                "../../../tests/shaders/compute_add.metallib"
-            ))
-            .unwrap()
-            .unwrap()
-            .unwrap();
-        let f = library
-            .new_function(OnFault::Die, "add_one")
-            .unwrap()
-            .unwrap();
-        let _state = d
-            .new_compute_pipeline_state_for_function(Some(&f))
-            .unwrap()
-            .unwrap();
-        let w = d.raw.warm_statistics();
-        assert_eq!(
-            (w.records_made, w.records_unmade),
-            (0, 0),
-            "a creation's record handed to a hook"
-        );
     }
 
     /// A test build's shader cache is the tests' own, `reims-vgpu-vulkan-tests` in the user's
@@ -339,27 +406,27 @@ mod tests {
     /// writes the cache the library's hosts share, nor the device checks kept beside it
     #[test]
     fn a_test_build_s_shader_cache_is_the_tests_own() {
-        let dir = reims_vgpu_vulkan::platform::cache_directory().expect("a shader cache directory");
+        let dir = reims_vgpu_vulkan::os::cache_directory().expect("a shader cache directory");
         let cache = reims_vgpu_vulkan::os::user_cache_directory().expect("a user cache directory");
         assert_eq!(dir, cache.join("reims-vgpu-vulkan-tests"));
     }
 
-    /// The Vulkan platform's lease of the guest's RAM lets views be made of the pages the host
+    /// The platform's lease of the guest's RAM lets views be made of the pages the host
     /// names a file behind, showing the file from its offset, while it lives; never of a range
     /// without a file
     #[cfg(target_os = "linux")]
     #[test]
-    fn the_vulkan_lease_lets_views_be_made_of_the_guests_ram() {
+    fn the_lease_lets_views_be_made_of_the_guests_ram() {
         use std::os::fd::{AsRawFd as _, FromRawFd as _, OwnedFd};
 
-        use reims_vgpu_vulkan::VulkanPlatform;
+        use reims_vgpu_vulkan::RtPlatform;
         use reims_vgpu_vulkan::core::platform::os::vm::{HostAddr, HostVm as _};
         use reims_vgpu_vulkan::os::OsVm;
 
         use crate::memory::MemoryFile;
 
         const LEN: u64 = 0x4000;
-        let p = VulkanPlatform::new();
+        let p = RtPlatform::new();
         let vm = OsVm::new();
         // The guest's RAM as QEMU maps it: a shared mapping of a memfd, from an offset into it.
         // SAFETY: a NUL-terminated name; the descriptor is owned from here on.

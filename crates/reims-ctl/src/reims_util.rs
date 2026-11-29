@@ -45,13 +45,13 @@ use std::time::{Duration, Instant};
 
 pub const REPO: &str = "https://github.com/steelbrain/reims-util";
 /// The commit [`install`] installs.
-pub const REV: &str = "84e5c98ae7fa6b0b68e7be690525dda29697ab34";
+pub const REV: &str = "7867384c0ab703b4c6aae36cbbb1a35fcffc8321";
 
 /// The reims-util binary: `REIMS_CTL_UTIL`, else the one beside reims-ctl, where both are
 /// installed, else the first on PATH.
 pub fn binary() -> Result<PathBuf> {
     if let Some(p) = std::env::var_os("REIMS_CTL_UTIL") {
-        return Ok(PathBuf::from(p));
+        return Ok(paths::native(PathBuf::from(p)));
     }
     let beside = beside();
     let on_path: Vec<PathBuf> = std::env::var_os("PATH")
@@ -67,6 +67,9 @@ pub fn binary() -> Result<PathBuf> {
         .find(|p| p.is_file())
         .context("reims-util is not installed: run reims-ctl update, which installs it")
 }
+
+/// cargo's file name: `cargo`, and `cargo.exe` on Windows.
+const CARGO_FILE: &str = if cfg!(windows) { "cargo.exe" } else { "cargo" };
 
 /// reims-util's file name: `reims-util`, and `reims-util.exe` on Windows.
 const UTIL_FILE: &str = if cfg!(windows) {
@@ -85,7 +88,7 @@ pub fn beside() -> Option<PathBuf> {
 
 /// The commit cargo installed the reims-util at `bin` from, where it installed it from reims-util's
 /// repository: the install root holding `bin/` keeps cargo's record of each package it installed,
-/// `.crates2.json`, keyed "reims-util 0.1.0 (git+<repository>?rev=<rev>#<commit>)".
+/// `.crates2.json`, keyed `reims-util 0.1.0 (git+<repository>?rev=<rev>#<commit>)`.
 pub fn installed_commit(bin: &Path) -> Option<String> {
     let root = bin.parent()?.parent()?;
     let text = std::fs::read_to_string(root.join(".crates2.json")).ok()?;
@@ -117,10 +120,11 @@ pub fn stale(bin: &Path) -> Option<String> {
     (commit != REV).then(|| {
         format!(
             "{} is reims-util's commit {}, not {}, the one this reims-ctl runs: reims-ctl update \
-             installs it (or scripts/install-ctl.sh, where reims-ctl was installed without it)",
+             installs it (or {}, where reims-ctl was installed without it)",
             bin.display(),
             &commit[..commit.len().min(7)],
-            &REV[..7]
+            &REV[..7],
+            crate::install::INSTALL_SCRIPT
         )
     })
 }
@@ -137,12 +141,12 @@ pub fn version(bin: &Path) -> Option<String> {
 /// whose rust-toolchain.toml picks the toolchain. One from another commit or source is replaced,
 /// and one at [`REV`] is left as it is (the module doc).
 pub fn install(repo: &Path) -> Result<()> {
-    let cargo = which("cargo")
+    let cargo = which(CARGO_FILE)
         .or_else(|| {
             let home = std::env::var_os("CARGO_HOME")
                 .map(PathBuf::from)
                 .unwrap_or_else(|| paths::home().join(".cargo"));
-            Some(home.join("bin/cargo")).filter(|p| p.is_file())
+            Some(home.join("bin").join(CARGO_FILE)).filter(|p| p.is_file())
         })
         .context("cargo is not installed")?;
     // An earlier commit's build there would be installed as this one's (the module's doc).
@@ -445,6 +449,7 @@ fn run(args: &[&OsStr], progress: &mut dyn FnMut(&str)) -> Result<serde_json::Va
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());
     end_with_parent(&mut cmd);
+    cache_where_reims_ctl_does(&mut cmd);
     let mut child = cmd
         .spawn()
         .with_context(|| format!("run {}", bin.display()))?;
@@ -550,6 +555,19 @@ fn end_with_parent(cmd: &mut Command) {
     let _ = cmd;
 }
 
+/// On Windows, gives reims-util the cache root reims-ctl's own cache is in, in the user's profile
+/// ([`crate::paths::cache_dir`]): reims-util keeps its downloads under `XDG_CACHE_HOME`, else
+/// under `HOME`'s `.cache`, and stops with "HOME is not set" where neither is, as in a
+/// PowerShell window; an MSYS2 or Git shell's `HOME` is not the profile.
+fn cache_where_reims_ctl_does(cmd: &mut Command) {
+    #[cfg(windows)]
+    if let Some(root) = crate::paths::cache_dir().parent() {
+        cmd.env("XDG_CACHE_HOME", root);
+    }
+    #[cfg(not(windows))]
+    let _ = cmd;
+}
+
 /// The installers directory's lock, held while it lives: two VMs made from the same macOS at
 /// once share one download, rather than both writing its file. The lock goes with reims-ctl,
 /// and reims-util, which does not inherit it, ends with reims-ctl ([`end_with_parent`]).
@@ -577,6 +595,25 @@ fn lock(dir: &Path, progress: &mut dyn FnMut(&str)) -> Result<Lock> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// On Windows reims-util caches where reims-ctl does, in the user's profile, whatever `HOME`
+    /// a shell set or left unset; elsewhere its environment is the user's.
+    #[test]
+    fn reims_util_caches_where_reims_ctl_does() {
+        let mut cmd = Command::new("reims-util");
+        cache_where_reims_ctl_does(&mut cmd);
+        let set: Vec<_> = cmd
+            .get_envs()
+            .filter(|(k, _)| *k == "XDG_CACHE_HOME")
+            .map(|(_, v)| v.map(PathBuf::from))
+            .collect();
+        if cfg!(windows) {
+            let root = crate::paths::cache_dir().parent().unwrap().to_path_buf();
+            assert_eq!(set, [Some(root)]);
+        } else {
+            assert!(set.is_empty(), "{set:?}");
+        }
+    }
 
     /// cargo's record of what it installed, beside `bin/`, gives the commit of a reims-util
     /// installed from its repository; one at another commit than [`REV`] is stale, and one from

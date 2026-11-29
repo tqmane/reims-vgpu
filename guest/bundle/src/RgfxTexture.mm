@@ -18,12 +18,14 @@
 #include "RgfxManagedLayout.hpp"
 #include "RgfxRegion.hpp"
 #include "RgfxSerializer.hpp" // RgfxSerializer, RgfxTextureDescriptor (wire)
+#include "RgfxLog.hpp"
 
 #import <objc/runtime.h>
 
 #include <algorithm>
 #include <atomic>
 #include <cstring>
+#include <mutex>
 #include <vector>
 
 /// Maps an MTLTextureDescriptor into the wire's RgfxTextureDescriptor. Each Metal
@@ -251,31 +253,40 @@ bool rgfxCopyShapeOf(MTLPixelFormat format, MTLRegion region, RgfxCopyShape *out
 void rgfxNoteCopyRefused(std::atomic<bool> &logged, NSString *what, RgfxTexture *t)
 {
 	if (!logged.exchange(true)) {
-		NSLog(@"RGFX: texture 0x%llx (format %lu, storage mode %lu): %@; nothing is copied",
-		      (unsigned long long)[t rgfxObjId], (unsigned long)t.pixelFormat,
-		      (unsigned long)t.storageMode, what);
+		rgfxLogLine(@"RGFX: texture 0x%llx (format %lu, storage mode %lu): %@; nothing is copied",
+		            (unsigned long long)[t rgfxObjId], (unsigned long)t.pixelFormat,
+		            (unsigned long)t.storageMode, what);
 	}
 }
 
-// The device's queue for the CPU's copies into and out of its textures, made at the first one
-// and kept with the device.
+} // namespace
+
+// The device's queue for the CPU's copies into and out of its textures (RgfxTexture.h). Under a
+// lock of the bundle's own, never the device object's: an app may hold @synchronized(device)
+// while it waits for a CPU copy another thread makes (AN APP'S LOCKS, tests/queue_tests.mm). A
+// plain mutex, as nothing done under it takes it again. The device's newCommandQueue runs under it,
+// so one queue is made a device: a queue made outside it and dropped would be a queue made and
+// destroyed that the host sees. The device's newCommandQueue takes no lock an app can hold, and
+// runs no block, handler or call into the app.
 id<MTLCommandQueue> rgfxCopyQueue(id<MTLDevice> device)
 {
 	static char key;
+	static std::mutex lock;
 	if (device == nil) {
 		return nil;
 	}
-	@synchronized(device) {
-		id<MTLCommandQueue> queue = objc_getAssociatedObject(device, &key);
-		if (queue == nil) {
-			queue = [device newCommandQueue];
-			if (queue != nil) {
-				objc_setAssociatedObject(device, &key, queue, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
-			}
+	std::lock_guard<std::mutex> hold(lock);
+	id<MTLCommandQueue> queue = objc_getAssociatedObject(device, &key);
+	if (queue == nil) {
+		queue = [device newCommandQueue];
+		if (queue != nil) {
+			objc_setAssociatedObject(device, &key, queue, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
 		}
-		return queue;
 	}
+	return queue;
 }
+
+namespace {
 
 // --- views ---------------------------------------------------------------------
 
@@ -758,6 +769,11 @@ bool rgfxAppleGPU(id<MTLDevice> device)
 	       [device supportsFamily:MTLGPUFamilyApple7];
 }
 
+bool rgfxAnswersGpuCoreCount(id<MTLDevice> device)
+{
+	return rgfxAppleGPU(device);
+}
+
 bool rgfxBlockCompressedFormat(uint64_t format, id<MTLDevice> device)
 {
 	return (format >= 130 && format <= 135) || (format >= 140 && format <= 143) ||
@@ -809,7 +825,7 @@ void rgfxEndAtInvalidTextureDescriptor(MTLTextureDescriptor *descriptor, id<MTLD
 	// A type past MTLTextureTypeTextureBuffer ends the process with no words, at each creator of
 	// both x86 Macs (oracle_texdesc type10).
 	if (type > MTLTextureTypeTextureBuffer) {
-		NSLog(@"RGFX: texture type %llu ends the process, as Metal's creators do", ull(type));
+		rgfxLogDeathLine(@"RGFX: texture type %llu ends the process, as Metal's creators do", ull(type));
 		abort();
 	}
 	NSString *typeName = rgfxTextureTypeName(type);
@@ -1015,14 +1031,14 @@ void rgfxEndAtInvalidTextureDescriptor(MTLTextureDescriptor *descriptor, id<MTLD
 		long long compression = -1;
 		if ([descriptor respondsToSelector:@selector(compressionType)])
 			compression = static_cast<long long>(descriptor.compressionType);
-		NSLog(@"RGFX: texture descriptor of format %llu, type %llu, %llux%llux%llu, %llu slices, "
-		      @"%llu levels, %llu samples, usage 0x%llx, storage %llu, CPU cache %llu, hazard "
-		      @"tracking %llu, options 0x%llx, GPU-optimized %d, compression %lld, on %s rules",
-		      ull(format), ull(type), ull(width), ull(height), ull(depth), ull(arrayLength),
-		      ull(levels), ull(samples), ull(usage), ull(storage), ull(descriptor.cpuCacheMode),
-		      ull(descriptor.hazardTrackingMode), ull(descriptor.resourceOptions),
-		      descriptor.allowGPUOptimizedContents ? 1 : 0, compression,
-		      apple ? "an Apple GPU's" : "the x86 Macs'");
+		rgfxLogLine(@"RGFX: texture descriptor of format %llu, type %llu, %llux%llux%llu, %llu slices, "
+		            @"%llu levels, %llu samples, usage 0x%llx, storage %llu, CPU cache %llu, hazard "
+		            @"tracking %llu, options 0x%llx, GPU-optimized %d, compression %lld, on %s rules",
+		            ull(format), ull(type), ull(width), ull(height), ull(depth), ull(arrayLength),
+		            ull(levels), ull(samples), ull(usage), ull(storage), ull(descriptor.cpuCacheMode),
+		            ull(descriptor.hazardTrackingMode), ull(descriptor.resourceOptions),
+		            descriptor.allowGPUOptimizedContents ? 1 : 0, compression,
+		            apple ? "an Apple GPU's" : "the x86 Macs'");
 		RgfxMetalAssertionFailed("-[MTLTextureDescriptorInternal validateWithDevice:]",
 		                         [@"Texture Descriptor Validation\n" stringByAppendingString:rules]);
 	}
@@ -1383,9 +1399,14 @@ std::atomic<uint64_t> g_lastTextureNumber{0};
 	if (t != nil) {
 		t->_buffer = buffer;
 		// Its texels are the buffer's bytes: the buffers in flight that name either count for
-		// both (RGFX_RESOURCE_SPI's isComplete and waitUntilComplete).
-		if (RgfxIsResource(buffer))
-			t->_rgfxInFlightAt = ((RgfxResource *)buffer)->_rgfxInFlightAt;
+		// both (RGFX_RESOURCE_SPI's isComplete and waitUntilComplete). Its resource id leaves
+		// with the buffer's identity: it owes the buffer's escape note while the buffer does
+		// (RgfxEscapes).
+		if (RgfxIsResource(buffer)) {
+			RgfxResource *under = (RgfxResource *)buffer;
+			t->_rgfxInFlightAt = under->_rgfxInFlightAt;
+			t->_rgfxEscape = __atomic_load_n(&under->_rgfxEscape, __ATOMIC_RELAXED);
+		}
 		t->_bufferOffset = offset;
 		t->_bufferBytesPerRow = bytesPerRow;
 		[t rgfxTakeDescriptor:descriptor];
@@ -1493,8 +1514,9 @@ std::atomic<uint64_t> g_lastTextureNumber{0};
 - (void)dealloc
 {
 	// The host drops the texture as the app lets it go, after any command buffer that names it
-	// (each keeps it while it runs), then its id goes back to the process's chunks, so a
-	// texture made with the id later is created on ring 0 after this one's destroy.
+	// (each keeps it while it runs), then its id goes back to the process's chunks, once the
+	// command buffers committed before are done (RgfxRetireGate), so a texture made with the id
+	// later is created on ring 0 after this one's destroy and run by no buffer before it.
 	// A texture over a buffer keeps the buffer until then: the host's texture lies in it.
 	RgfxSerializer *serializer = _serializer;
 	uint64_t resourceId = _resourceId;
@@ -1577,9 +1599,24 @@ std::atomic<uint64_t> g_lastTextureNumber{0};
 
 - (MTLResourceID)gpuResourceID
 {
+	RgfxEscapes(self, RGFX_BUFFER_ESCAPED_RESOURCE_ID);
 	MTLResourceID rid;
 	rid._impl = _resourceId;
 	return rid;
+}
+
+// A texture or view over a no-copy buffer the note covers: the buffer's note, which its own
+// texture's (a view's) or its buffer's lock serialises; the texture's flag clears, by a release
+// store, only once the buffer's note has gone.
+- (BOOL)rgfxNoteEscape:(uint32_t)kind
+{
+	RgfxResource *under = _parent;
+	if (under == nil && RgfxIsResource(_buffer))
+		under = (RgfxResource *)_buffer;
+	if (under != nil && ![under rgfxNoteEscape:kind])
+		return NO;
+	__atomic_store_n(&_rgfxEscape, 0, __ATOMIC_RELEASE);
+	return YES;
 }
 
 // --- MTLResource (decoded from the descriptor's resource options) -------------
@@ -1697,11 +1734,11 @@ std::atomic<uint64_t> g_lastTextureNumber{0};
 		    @"of a slice count its type does not take",
 		    @"of more than one slice of an array over a buffer"};
 		if (!logged[refusal].exchange(true)) {
-			NSLog(@"RGFX: a view of texture 0x%llx (format %lu, type %lu) %@ (format %lu, type "
-			      @"%lu): answered nil",
-			      (unsigned long long)[self rgfxObjId], (unsigned long)self.pixelFormat,
-			      (unsigned long)parentType, what[refusal], (unsigned long)format,
-			      (unsigned long)type);
+			rgfxLogLine(@"RGFX: a view of texture 0x%llx (format %lu, type %lu) %@ (format %lu, type "
+			            @"%lu): answered nil",
+			            (unsigned long long)[self rgfxObjId], (unsigned long)self.pixelFormat,
+			            (unsigned long)parentType, what[refusal], (unsigned long)format,
+			            (unsigned long)type);
 		}
 		return nil;
 	}
@@ -1764,6 +1801,8 @@ std::atomic<uint64_t> g_lastTextureNumber{0};
 		// Its texels are its texture's: the buffers in flight that name either count for both
 		// (RGFX_RESOURCE_SPI's isComplete and waitUntilComplete).
 		view->_rgfxInFlightAt = _rgfxInFlightAt;
+		// A view of a texture over a buffer owes the buffer's escape note while it does.
+		view->_rgfxEscape = __atomic_load_n(&_rgfxEscape, __ATOMIC_RELAXED);
 		// A view of a texture over an IOSurface writes and reads the surface's texels.
 		view->_rgfxSurfaceRoot = _rgfxSurfaceRoot;
 		view->_parentLevel = static_cast<NSUInteger>(base);
@@ -1824,9 +1863,9 @@ std::atomic<uint64_t> g_lastTextureNumber{0};
 	if ([descriptor respondsToSelector:@selector(minLOD)] && descriptor.minLOD != 0.0f) {
 		static std::atomic<bool> logged{false};
 		if (!logged.exchange(true)) {
-			NSLog(@"RGFX: a view of texture 0x%llx with a lowest level of detail of %f: answered "
-			      @"nil (the device carries none)",
-			      (unsigned long long)[self rgfxObjId], descriptor.minLOD);
+			rgfxLogLine(@"RGFX: a view of texture 0x%llx with a lowest level of detail of %f: answered "
+			            @"nil (the device carries none)",
+			            (unsigned long long)[self rgfxObjId], descriptor.minLOD);
 		}
 		return nil;
 	}

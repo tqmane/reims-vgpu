@@ -6,8 +6,9 @@ reaches it through.
 
 The library is the host side of the reims-graphics device (PCI 1234:5247), the GPU our own guest
 drivers (`guest/`) drive in x86-64 macOS guests. The guest's Metal bundle serialises its Metal
-calls onto the device's rings, and the library carries them out on the host's GPU: on Metal on a
-Mac, and on metal2vulkan's runtime on Linux. The device's wire protocol and what the guest sees are
+calls onto the device's rings, and the library carries them out on the host's GPU, over
+metal2vulkan-runtime, a Metal-shaped runtime on Vulkan: on the host's Vulkan driver on Linux and
+Windows, and on Mesa's KosmicKrisp on a Mac. The device's wire protocol and what the guest sees are
 [graphics-kext/design.md](graphics-kext/design.md); its C API is [api.md](api.md).
 
 What crosses the API, and the wire, is the contract: the C API's results and refusals; the host
@@ -30,8 +31,8 @@ Where the rest is:
 - [conventions.md](conventions.md): the coding conventions (17 repeats the ones code cites);
 - [qemu.md](qemu.md): QEMU on the library, its build and VM boots;
 - [lessons.md](lessons.md): traps that tests, reviews and boots found;
-- [accuracy-ledger.md](accuracy-ledger.md): what the Vulkan platform's defaults trade against
-  Metal's answers, and the switches that take Metal's;
+- [accuracy-ledger.md](accuracy-ledger.md): where the Vulkan platform's answers can differ from
+  Metal's, and what it has not built or rt refuses;
 - `crates/reims-vgpu-window/features.md`: what the device's window does for the person at the host;
 - module `//!` docs: each area's ordering contracts and the odd behaviours it keeps, each naming its
   test, and the platform facts the area relies on.
@@ -67,7 +68,7 @@ table is retired and not reused.
 
 | # | decision | why |
 |---|---|---|
-| D1 | One Cargo workspace at the repository root: the library's crates (`reims-vgpu-vulkan`, `-window`, `reims-vgpu-graphics`, `reims-vgpu`, `-c`), the host video crates (`reims-vgpu-video-*`), and `xtask`. `reims-vgpu-vulkan` is the library's `Platform`, over `metal2vulkan-runtime`, a Metal-shaped API on Vulkan: on Linux, and on macOS over MoltenVK, a build for development and tests; its module `core` is what the platform and the device share (2.1, 2.2). | Each crate does one job the others cannot without breaking a rule below. |
+| D1 | One Cargo workspace at the repository root: the library's crates (`reims-vgpu-vulkan`, `-window`, `reims-vgpu-graphics`, `reims-vgpu`, `-c`), the host video crates (`reims-vgpu-video-*`), and `xtask`. `reims-vgpu-vulkan` is the library's `Platform`, `RtPlatform`, over `metal2vulkan-runtime`, a Metal-shaped API on Vulkan: on Linux and Windows on the host's Vulkan driver, and on macOS on Mesa's KosmicKrisp; its module `core` is what the platform and the device share (2.1, 2.2). | Each crate does one job the others cannot without breaking a rule below. |
 | D2 | Modules by area and responsibility, not one file per Objective-C class. | The code is Rust; the contract binds behaviour, not file shape. |
 | D3 | Core is generic over one `P: Platform` whose associated types name every Metal object kind. `dyn` only for the host's callbacks, the display executor and the OS services. | A handle flows into another Metal call (a texture into an encoder) with its kind checked at compile time. |
 | D4 | One typed platform method per Metal method the library calls, and one enum variant per encoder and ICB command (`BlitCmd`, `ComputeCmd`, `RenderCmd`, `IcbRenderCmd`, `IcbComputeCmd`), with no table of ops between the caller and Metal. The platform's dispatch is one exhaustive `match` per command family, and it names each call by its selector and raise policy (4.3, 4.6). A call whose position the guest or host observes (a creation, release or retain, an aliasing setter, a command, a call with raw guest values) is sent where the caller makes it; a getter or device query is not ordered. | A send per guest operation, in order, with raw guest values: Metal's results, aborts and numbering follow the calls a process makes. |
@@ -78,11 +79,11 @@ table is retired and not reused.
 | D9 | `panic = "unwind"` in every profile. The API's singleton installs a panic hook that aborts before unwinding. A death is `abort()`. | objc2's `exception::catch` needs unwind; an unintended panic still dies at its op with no side effects (6.5). |
 | D14 | Containers are std's, each named by the order it gives (8). | Nothing depends on a hash table's order. |
 | D16 | Queues, threads, locks, condition variables and signals are ours (7.1). A lock keeps the scope, and a race the outcome, that decides what crosses the API. No runtime lock-order checker. | A checker that panics would turn the hangs the API shows into deaths. |
-| D17 | One platform instance per process (`VulkanPlatform`), a singleton in production (`reims-vgpu/src/singleton.rs`). | Process-wide where the platform holds one state per process (its devices by registry ID, its compiled shaders); every test hermetic. |
+| D17 | One platform instance per process (`RtPlatform`), a singleton in production (`reims-vgpu/src/singleton.rs`). | Process-wide where the platform holds one state per process (its devices by registry ID, its compiled shaders); every test hermetic. |
 | D18 | The guest's RAM is reached only through the host's mapping of it, by copies and the platform's imports; there is never a Rust reference into guest memory (15.1). | The guest writes concurrently; a Rust reference into memory another writer changes is undefined behaviour. |
 | D19 | Integer widths and wrap points are visible: std's `wrapping_*`, `overflowing_*`, `checked_*`, `From`/`TryFrom`, and `num::` for the few with odd semantics (17.4). | Widths and wrap points are behaviour. |
 | D22 | Values drop where Rust's scoping puts them. Each unit of work (a command, an API entry) pushes a real pool (`rt::Pool`) for what Metal autoreleases, and a release that crosses the API is held to its point in the API's order by a holder (`rt::Held`) (7.4). | Metal's autoreleased returns must be drained (the 65th command buffer); the host's callbacks and IOSurface counts are observable, the lifetime of the library's own values is not. |
-| D24 | The display's present shaders are the library's own, in Metal Shading Language (`vulkan/src/gpu/shaders.metal`), which the Vulkan platform loads as a metallib built from that source, once per device (4.7). | No shader of Apple's is read at run time or committed. |
+| D24 | The display's present shaders are the library's own, in Metal Shading Language (`vulkan/src/gpu/shaders.metal`), which the Vulkan platform loads as the metallib its build makes of that source, once per device (4.7). | No shader of Apple's is read at run time or committed. |
 | D27 | The C API: prefix `rvg_`; an opaque handle; one config struct per object, headed by `struct_size`; one callback table per object, with one `ctx` and one `destroy` (the window's from its own config); a status from every call that can fail; no Objective-C types, dispatch queues or blocks; a cbindgen header (11). | A C host calls it with nothing of Objective-C, as QEMU's `reims-graphics-pci` does. |
 | D29 | QEMU's `reims-graphics-pci` is C on the C API, and links the library statically through pkg-config (12). | |
 | D32 | arm64 only, for every Rust binary built for macOS (`aarch64-apple-darwin`); on Linux, `x86_64-unknown-linux-gnu`. | rustc's arm64e target has no pointer authentication, and its binaries crash before `main` (`rust-toolchain.toml` has the measurement). |
@@ -112,9 +113,9 @@ D26, D28, D40 and D48.
 Cargo.toml Cargo.lock rust-toolchain.toml clippy.toml .cargo/config.toml
 crates/
   reims-vgpu-vulkan/    core (src/core.rs, src/core/), what the platform and the device share,
-                        generic over P: Platform; Platform over metal2vulkan-runtime, the
-                        library's only one: on Linux, and over MoltenVK on macOS; its OS
-                        services; the library's shaders
+                        generic over P: Platform; RtPlatform over metal2vulkan-runtime, the
+                        library's only one: on Linux and Windows, and on KosmicKrisp on
+                        macOS; its OS services; the library's shaders
   reims-vgpu-window/    the device's own window: AppKit or SDL3, input, the host's screens,
                         and features.md, the register of what the window does
   reims-vgpu-graphics/  the device's wire, its rings and control, and the C header the guest
@@ -123,12 +124,13 @@ crates/
   reims-vgpu-c/         the C API (cdylib, staticlib, rlib) and include/reims_vgpu.h
   reims-vgpu-video-*/   the host's video decoders and encoders (docs/video)
   reims-ctl/            the VM manager, a workspace of its own
-xtask/                  testkit, header, dist, metallibs, check
+xtask/                  paths, testkit, header, dist, metallibs, check
 firmware/               the device's option ROM: its UEFI driver, in C, and the prebuilt ROM (11.4);
                         firmware/ambrosia, its driver module for Ambrosia, the arm64 guests' firmware (11.5)
 guest/                  the guest's kexts, loader and Metal bundle, and the prebuilt kext set
 tests/shaders/          the tests' metallibs and their sources
-scripts/                install-ctl.sh: installs reims-ctl and its QEMU
+scripts/                install-ctl.sh: installs reims-ctl and its QEMU; install.ps1: what Windows
+                        lacks for it (MSYS2, Git, the hypervisor platform), then install-ctl.sh
 scripts/internal/       the developer's scripts (development.md)
 vendor/qemu             QEMU, whose reims-graphics-pci is C on the C API
 ```
@@ -140,23 +142,28 @@ preferences domain and no entitlement: the device's options are its config's fie
 ### 2.2 Crate graph
 
 ```
-metal2vulkan-runtime  <-  reims-vgpu-vulkan  <-  reims-vgpu-window  <-  reims-vgpu
+metal2vulkan-runtime, metal2vulkan  <-  reims-vgpu-vulkan  <-  reims-vgpu-window  <-  reims-vgpu
 reims-vgpu-graphics, reims-vgpu-video-*  <-  reims-vgpu  <-  reims-vgpu-c  <-  QEMU
 ```
 
-- **The Vulkan platform** (`reims-vgpu-vulkan`) is the library's `Platform`, over
-  `metal2vulkan-runtime`, the Metal-shaped API on Vulkan of metal2vulkan, at the commit of its
-  public repository `Cargo.toml` names, on the host's Vulkan driver, or MoltenVK on a Mac (a build
-  for development and tests). Its OS services are its own: on macOS over the system's (`os/macos/`:
-  Mach VM, the clock, threads, the autorelease pool, and the message layer, 4.6); on Linux
-  `os/linux/` (a host VM over `mmap` of the guest RAM's files, and the GPU's copies of a video
-  driver's planes in dma-bufs into a runtime buffer). It compiles the library's shaders (4.7). Where its answer differs from Metal's it logs the difference and goes on, and dies
-  where Metal would or where the runtime cannot run the call ([accuracy-ledger.md](accuracy-ledger.md)).
+- **The Vulkan platform** (`reims-vgpu-vulkan`) is the library's `Platform`, `RtPlatform`
+  (`rt_platform`), over `metal2vulkan-runtime`, the Metal-shaped API on Vulkan of metal2vulkan (with
+  `metal2vulkan`'s Metal types), at the commit of its public repository `Cargo.toml` names. It
+  picks one GPU of the host's (`device_choice`) and makes one rt device on it for the process. On
+  a Mac it runs on Mesa's KosmicKrisp, `libvulkan_kosmickrisp.dylib` beside the executable or in
+  its `../lib` (`os/macos/rt_driver.rs`), since rt's floor refuses MoltenVK. Its OS services are
+  its own: on macOS over the system's (`os/macos/`: Mach VM, the clock, threads, the
+  autorelease pool, and the message layer, 4.6); on Linux `os/linux/` (a host VM over `mmap` of
+  the guest RAM's files, and dma-bufs of host memory lent to the device); on Windows
+  `os/windows/` (a host VM over views of pagefile-backed sections). It compiles the library's
+  shaders (4.7). Pieces are built one by one: a call that reaches one not built yet, or that rt
+  refuses, answers as Metal's call answers where it fails, counted, and is never a death
+  (`rt_platform/unbuilt.rs`, [accuracy-ledger.md](accuracy-ledger.md)). It dies where Metal
+  would.
 - **Core** (`reims_vgpu_vulkan::core`) uses `parking_lot`, `zerocopy` and `log`, and nothing else
   of the Vulkan crate: the crate's platform implements core's traits, and core is generic over
   them. The crate's `testkit` feature exposes `core::testkit` outside the crate's own unit tests;
-  only dev-dependencies enable it (the crate's own, for its integration tests), and `cargo xtask
-  testkit` checks that (D50).
+  only dev-dependencies enable it, and `cargo xtask testkit` checks that (D50).
 - **The window** (`reims-vgpu-window`) is the device's own window (D51), and knows nothing of
   devices. Its pure logic is unit-tested with no AppKit or SDL: `geometry` (the image's rectangle
   in the window, the pointer's position in the guest's mode, the buttons), `keymap` (key codes to
@@ -165,7 +172,7 @@ reims-vgpu-graphics, reims-vgpu-video-*  <-  reims-vgpu  <-  reims-vgpu-c  <-  Q
   gestures' phases), `policy` (the modes and density offered for a host screen) and `env` (the
   `REIMS_VGPU_WINDOW_*` variables). `handle.rs` is the `Window` the device holds, `Send` and `Sync`
   with no AppKit object in it; `present.rs` is `FrameSink`, the trait it draws through, and the
-  presenter both OSes' render threads draw through.
+  presenter every OS's render threads draw through.
   - **On macOS** (`native/macos/`) the AppKit side runs on the main thread (7.3), its state in
     statics only that thread reaches (`main_thread::MainOnly`): `main_thread.rs` posts work to the
     main run loop in order, and the application's start, alone; `app.rs` is the application, its
@@ -180,7 +187,7 @@ reims-vgpu-graphics, reims-vgpu-video-*  <-  reims-vgpu  <-  reims-vgpu-c  <-  Q
   - **On Linux** the window is SDL3's (`native/sdl_thread/`, with SDL's shared shell and cursor in
     `sdl/` and what only Linux has in `native/linux.rs`), on Wayland or X11, built from SDL's
     pinned source release with its video subsystem alone and linked statically (`sdl3-sys`), and
-    drawn through Vulkan on the runtime's own device. SDL runs on the library's thread
+    drawn through Vulkan on rt's device, the process's one. SDL runs on the library's thread
     `reims-vgpu.ui` (7.3).
   - It holds two `#[link]`s of its own: Carbon's (`KBGetLayoutType` and `LMGetKbdType`, for the
     ISO keyboard check) and AppKit's (the `NSApp` global). SkyLight's hot-key functions are looked
@@ -247,7 +254,7 @@ reaches them directly.
 `platform.rs` defines `Platform`, with one associated type per Metal object kind the library
 touches (device, queues, command buffers, the three encoders, buffers, textures, heaps, state
 objects, pipelines, libraries, events, ICBs and their commands, rate maps, descriptors) and the OS
-services (4.5). Two implementations: `reims_vgpu_vulkan::VulkanPlatform` and the testkit's
+services (4.5). Two implementations: `reims_vgpu_vulkan::RtPlatform` and the testkit's
 `FakePlatform`. There is no table of ops
 between them and their callers: each Metal method the library calls is a typed method (4.3).
 
@@ -283,7 +290,7 @@ calls it.
 - **A descriptor the library only fills in** is a value (`platform/values.rs`: buffer, heap,
   sampler, depth-stencil, ICB, compute pass, the render and compute pipelines, and the texture and
   rate map values a made descriptor starts from). Each type's doc states the order its setters are
-  sent in, which the Vulkan platform (`gpu/desc.rs`) and the fake follow. The
+  sent in, which the Vulkan platform (`rt_platform`) and the fake follow. The
   storage properties that alias one another (`resourceOptions`, `storageMode`,
   `hazardTrackingMode`) are an ordered `OptionSet` list, applied in the order they were recorded.
 - **A descriptor the library keeps** is a Metal object (`platform/descriptor.rs`, D5): the texture
@@ -316,10 +323,14 @@ each over the system: macOS's on macOS, Linux's on Linux; the testkit models eac
 
 ### 4.6 The answer layer and the macOS message layer
 
-Every runtime call the Vulkan platform makes for core runs in its answer layer (`answer.rs`),
-named by the Metal selector it stands for, which a raise and a death name: the call's `Policy`
-decides what the runtime's typed error becomes, an `Err(Raise)` for the caller to catch, a nil, or
-a death at the call, where Metal raises, answers nil or ends the process
+The Vulkan platform answers each of core's calls as Metal's call answers. Where rt refuses a call,
+or the call reaches a piece not built yet, the answer is Metal's where its call fails (a nil, an
+`NSError`, zeros), counted under `rt-refused-<kind>` or `rt-unbuilt-<piece>`, its kind's first
+logged (`rt_platform/unbuilt.rs`). Where Metal raises, the platform raises (`Raise::platform`) for
+the caller to catch. The answer layer (`answer.rs`) holds what the platform's pieces share: the
+counts by code that the degradation counts line carries, the answers where the host runs out of
+memory (a death in strict mode, `REIMS_VGPU_STRICT=1`), and the deaths that name a selector, where
+Metal ends the process or the platform has no form for a raw value the guest sends
 ([accuracy-ledger.md](accuracy-ledger.md)).
 
 On macOS the Objective-C sends the library makes itself (the window's AppKit side) run in the
@@ -339,9 +350,10 @@ Language: the display's present functions (`displayPresentVertex`, `displayPrese
 
 `cargo xtask metallibs` compiles it, and the Vulkan crate's other `.metal` sources, with Apple's
 tools on a Mac into `crates/reims-vgpu-vulkan/metallibs`, which a build off a Mac copies
-(development.md); a build on a Mac compiles its own. `gpu/shaders.rs` loads the metallib with the
-runtime's `new_library_with_data` once per device, the first time it is asked for, by registry ID,
-and every later ask answers the same library.
+(development.md); a build on a Mac compiles its own (`build.rs`). `gpu/shaders.rs` holds the
+metallib (`METALLIB`), which the platform's libraries (`rt_platform/library.rs`) read as the
+library core asks for with `newLibraryWithSource:options:error:`, once per device, and every
+later ask answers the same library.
 
 ---
 
@@ -389,7 +401,7 @@ Never converted into one another, with no `From` between them (D8):
 
 ### 6.3 Raises inside Metal
 
-Decided at the call by the answer layer (4.6), by the op's policy; an Objective-C send of the
+Decided at the call by the platform (4.6), where Metal's call raises; an Objective-C send of the
 library's own is caught at the send by the macOS message layer. No Objective-C raise of the
 library's crosses foreign frames (D34).
 
@@ -404,7 +416,7 @@ signal are diagnostics.
 
 `DeathId` (`raise/death.rs`) names what died: one variant per area, wrapping the area's
 `DeathKind`; `Raised` (a raise nothing may catch); `Platform` (a platform call that ends the
-process, among them the Vulkan platform's passing on of a refusal of the runtime's); and
+process, among them the answer layer's deaths that name a selector, 4.6); and
 `HostRaised` (6.7).
 
 In tests (`cfg(any(test, feature = "testkit"))`) with capture on, `fatal` records the death's
@@ -479,10 +491,18 @@ so a block that takes a recursive lock its caller holds would re-enter it.
   thread and lane threads per command queue (`reims-vgpu.graphics-queue-<id>`,
   `reims-vgpu.graphics-lane-<id>`), and its pools: pipeline compiles
   (`reims-vgpu.graphics-compile-<n>`), surface and pages-block views
-  (`reims-vgpu.graphics-surfaces-<i>`), ICB creation (`reims-vgpu.icb-create-<i>`), a closed
-  process's releases (`reims-vgpu.graphics-closes-<i>`), video (`reims-vgpu.graphics-video-<i>`)
-  and event waits (`reims-vgpu.graphics-event-waits`). How long a pool keeps an idle thread is
-  `reims-vgpu-graphics`'s `keep`.
+  (`reims-vgpu.graphics-surfaces-<i>`), surfaces' device caches let go of
+  (`reims-vgpu.graphics-let-go-<i>`), ICB creation (`reims-vgpu.icb-create-<i>`), a closed
+  process's releases (`reims-vgpu.graphics-closes-<i>`), staged copies of surfaces' caches into
+  their pages (`reims-vgpu.graphics-into-pages-<i>`), the video caches' spare surfaces made
+  ahead on Windows (`reims-vgpu.graphics-drawn-spares-<i>`), video
+  (`reims-vgpu.graphics-video-<i>`) and event waits (`reims-vgpu.graphics-event-waits`), and
+  the thread a decoder's state is let go of on where the walk of its tables at the device's loss
+  held it last (`reims-vgpu.graphics-tables-let-go`, `graphics::decode`'s `TableWalk::each`). How
+  long a pool keeps an idle thread is `reims-vgpu-graphics`'s `keep`. The guest's Shared pool
+  has two threads of its own (15.1): its taker (`reims-vgpu.graphics-pool-ahead`), which takes
+  the blocks of its own asks for more pool, and its thread (`reims-vgpu.graphics-pool`), which
+  places the blocks, has the host map them and gives them back.
 - A worker per serial queue while it has work (it ends after 5 s idle), the process's display
   thread among them.
 - Metal's completion threads, and the host's own threads inside a call that may call back (both
@@ -505,6 +525,10 @@ so a block that takes a recursive lock its caller holds would re-enter it.
   end, its input and the host's window callbacks, one at a time. The process's main thread is never
   used or waited for. The render thread presents on a queue made for presenting, which the runtime
   keeps apart from the guest's queues where the device has one to spare.
+- On Linux with glibc, the heap's trim thread (`reims-vgpu.heap-trim`, 256 KiB, started by the
+  platform). It starts at the first pipeline make of 250 ms or more, and never ends. After such a
+  make it hands back to Linux the heap that the make's translation left free, one trim at a time
+  (`vulkan/src/os/linux/heap_trim.rs`).
 
 No thread of the library's that runs Rust code sending Objective-C messages has a Rust unwind
 handler at its base (D35): the platform starts them as pthreads (`vulkan/src/os/macos/threads.rs`).
@@ -593,7 +617,7 @@ The Rust API is owned Rust types over the device, which the C API wraps one to o
   whose host takes the cursor.
 - **The process's platform.** `singleton.rs` makes the one platform on first use: it installs the
   panic hook (6.5), then the stderr logger if `REIMS_VGPU_LOG` asks for it (14). The platform is
-  `VulkanPlatform`, an `ApiPlatform`.
+  `RtPlatform`, an `ApiPlatform` (`platform/rt.rs`).
 - **Entries.** Every public method, and every release of a handle, runs inside `entry::run`: the
   thread is marked as the library's (6.5), and a real pool and a holder are open (7.4), so what the
   call held or Metal autoreleased on the thread is released before it returns.
@@ -601,10 +625,10 @@ The Rust API is owned Rust types over the device, which the C API wraps one to o
   crate's), which keeps its size: the device offers the guest the window's size in pixels, its
   width rounded down to a multiple of 16 and its height to even, as its one mode, and tells the
   guest when the person resizes it. Once the device exists the window gets
-  its sink. `graphics/vulkan`'s sink makes a
-  presenter over a swapchain of the window's surface (on macOS one of its `CAMetalLayer`), which
-  draws into the swapchain's next image, commits, and presents the image on the swapchain's
-  presenting queue once the runtime has scheduled the command buffer. Neither waits for the GPU.
+  its sink. `graphics/rt_window.rs`'s sink (`RtScanoutSink`) makes a presenter over a swapchain
+  of the window's surface (on macOS one of its `CAMetalLayer`) on rt's device
+  (`rt_platform/swapchain.rs`), which draws into the swapchain's next image, commits, and presents
+  the image on rt's presenting queue once the command buffer is scheduled.
   The guest's cursor is the host's cursor over the image, shown while the guest shows its cursor.
 - There is no host-object layer: no Metal device, dispatch queue or Objective-C type crosses the
   API as a config, handle or callback a host passes.
@@ -627,13 +651,13 @@ docs/api.md is the C API's specification; the header repeats each rule where it 
   held beside the device's and let go of first: its `destroy` runs when the release closes the
   window.
 - The release of the process's last device lets go of the GPU devices the platform keeps
-  (`GraphicsDevice::let_go_of_gpu`, `reims_vgpu_vulkan::let_go`), after a wait of at most 5 s
+  (`GraphicsDevice::let_go_of_gpu`, `RtPlatform::let_go_of_device`), after a wait of at most 5 s
   for that device's threads, objects and GPU work, so that no runtime device is live as the
   process exits ([api.md](api.md), "The process's exit").
 - A call that can fail answers an `RvgStatus` (`status.rs`), a plain `u32`, and
   `rvg_status_message` describes each.
 - Every call of a host function runs in `ffi::host_call` (6.7).
-- The exports are written over `Plat`: `VulkanPlatform`, and the testkit's `FakePlatform` in the
+- The exports are written over `Plat`: `RtPlatform`, and the testkit's `FakePlatform` in the
   crate's unit tests, which then run the product's code. The crate's `vulkan` feature changes
   nothing, and stays for the builds that name it.
 
@@ -735,16 +759,18 @@ guests on QEMU's `vmapple` machine: what the option ROM is to an x86-64 guest's 
 loads the module from its configuration bundle, whose `config.plist` names it (`Graphics` >
 `Driver`), and calls its entry point once, before it reads the guest's disks. It draws its log on
 the framebuffer the module returns, as an early console, and hands the framebuffer to the kernel in
-the boot arguments, whose console draws there in turn. The interface is revision 1 of Ambrosia's
+the boot arguments, whose console draws there in turn. The interface is revision 2 of Ambrosia's
 graphics driver interface, which `AmbrosiaGraphics.h` declares; Ambrosia's own repository
-documents it.
+documents it. Revision 2 adds only the framebuffer's `Displays`, how many displays the device
+drives, which revision 1 kept zero; the module runs on Ambrosia's revision 1 too, as before, and
+sets the word only where Ambrosia gives revision 2 or later.
 
 ```
 Makefile                 clang and lld: the module, build/ReimsGraphics.elf, and a bundle that starts it,
                          build/ReimsGraphics.cpio (make bundle); our configuration's bundle,
                          build/Config.cpio (make config-bundle); the guest probes (make guest-tools)
 ReimsGraphicsModule.c    the entry point: the device's BARs, its control ring and its mode
-AmbrosiaGraphics.h       Ambrosia's graphics driver interface, revision 1
+AmbrosiaGraphics.h       Ambrosia's graphics driver interface, revision 2
 config.plist             the bundle's configuration: the module, and the vtables of IOMobileFramebufferLegacy
                          and its superclasses, IOMobileFramebufferService and IOMobileFramebuffer, whose
                          slots' pointer-authentication discriminators Ambrosia reads from the Boot KC and
@@ -752,7 +778,7 @@ config.plist             the bundle's configuration: the module, and the vtables
                          (Kernel > ExportVtableDiscriminators)
 tools/stage-config.py    our configuration: config.plist with a Kernel > Add entry for Graft and each
                          of our two kexts, after checking each is an arm64e kext with its identifier,
-                         and display 0's node in the device tree (Graphics > DisplayNode)
+                         and the displays' nodes in the device tree (Graphics > DisplayNode)
 check-boot.sh            boots an arm64 guest with a bundle and checks the boot (docs/qemu.md,
                          "arm64 guests: the boot check of our configuration")
 ```
@@ -768,14 +794,23 @@ returns. It turns on neither bus mastering nor MSI-X, and leaves the scanout set
 It returns 1 where bus 0 has no device, and 2, saying why in Ambrosia's log, where the device can't
 be driven; Ambrosia then boots with no console but the UART.
 
+**Its displays.** Where Ambrosia gives revision 2 or later and the device offers `MULTI_DISPLAY`
+(a device of two displays or more), the module takes the feature between the reset and
+`DRIVER_READY`, as the kexts write their features, so the `DISPLAYS` answer lists every display.
+It returns their count, at most four, in the framebuffer's `Displays`, and fits its mode to display
+0's scanout room, the span's share of each display rounded down to `RGFX_SCANOUT_ROOM_ALIGN`, as
+the host splits it; its log line ends `, N displays`. The console stays display 0's. Under
+revision 1, or on a device of one display, it takes no feature and sets no count, as before.
+
 **The display's node.** IOMobileFramebuffer.framework finds an arm64 guest's displays by counting
 the children of `IODeviceTree:/arm-io` whose `device_type` is `display-subsystem`, once in a process,
 and waits up to 30 seconds for as many IOMobileFramebuffer services as it counted; a count of 0
 leaves the process with no display. Our kexts load from the auxiliary kernel collection, after
 WindowServer has counted, so the node must be in the device tree before the kernel starts. Our
-configuration's `Graphics` > `DisplayNode`, `reims-display0`, has Ambrosia add
-`/arm-io/reims-display0` with only a `name` and that `device_type` where the module drives a
-display, and ReimsGraphics uses that node as display 0's, attaching one of its own only where
+configuration's `Graphics` > `DisplayNode`, the list `reims-display0` to `reims-display3`, has
+Ambrosia 0.1.3 or later add `/arm-io/reims-display<i>` with only a `name` and that `device_type`
+for each display the module reports (one, display 0's, under Ambrosia's interface revision 1), and
+ReimsGraphics uses each node as its display's, attaching one of its own for display 0 only where
 none was placed. No personality matches the node: ReimsGraphics matches the PCI device, as
 Graft's activation gate requires. The module's bundle alone (`make bundle`) gives no node, since
 nothing would publish the service a process waits for.
@@ -814,26 +849,30 @@ everything its predecessor passed. [testing.md](testing.md) says how the code is
 
 ### 13.1 `cargo xtask check`
 
-Before a branch merges: the testkit manifest check (D50), `header --check` (11.2), the prebuilt
-records' checks (the option ROM's and the guest's kext set's), `cargo fmt --check`,
+Before a branch merges: the paths' check (`cargo xtask paths`: every path `git ls-files` lists, the
+reims-ctl and reims-restore workspaces' among them, checks out on Windows, with no device name
+Windows keeps, such as `aux.rs`, no character it refuses, no name ending in a dot or a space and no
+two paths that differ only by case), the testkit manifest check (D50), `header --check` (11.2),
+the prebuilt records' checks (the option ROM's and the guest's kext set's), `cargo fmt --check`,
 `clippy -D warnings` over every target, once with every feature and once with the tested features
 without the default ones, `cargo nextest run --workspace --no-fail-fast` (each test in its own
-process, in the order `.config/nextest.toml` sets on a Mac: the tests that act on the whole GPU
-first and alone) with the tested features, and the doc-tests (`cargo test --workspace --doc`). The
-tested features are every feature but the C API's `vulkan` (`TESTED_FEATURES` in
-`xtask/src/main.rs`), which makes the C API's platform the Vulkan one (11.1); on Linux, where the
-Vulkan platform is the only one, it is among them. On a Mac the check also runs clippy for
+process, in the order `.config/nextest.toml` sets) with the tested features, and the doc-tests
+(`cargo test --workspace --doc`). The tested features are the testkits' and the `vulkan` features
+of the API and the C API (`TESTED_FEATURES` in `xtask/src/main.rs`), which change nothing (11.1).
+On a Mac the check also runs clippy for
 `x86_64-unknown-linux-gnu`, which type-checks every Linux file with SDL left unbuilt, and, where
 Rosetta runs x86-64 code, core's tests (the Vulkan crate's unit tests below `core::`) as
-`x86_64-apple-darwin`.
+`x86_64-apple-darwin`. On the Mac and on Linux it runs clippy for `x86_64-pc-windows-gnullvm` too,
+the Windows the library is being brought up on, which type-checks every Windows file the same way.
 
 ### 13.2 The testkit
 
 `core::testkit`, under `cfg(any(test, feature = "testkit"))`:
 - **`FakePlatform`**: every platform trait over small object models, logging each call whose
   position is observable (4.3) and scripted by `Faults` (nil, error, raise or crash at the nth call
-  of a selector on a class). A scripted raise is decided as the platform's answer layer decides
-  the same call (4.6), by a `Policy` with the same labels. A free call answers from the model and is not logged.
+  of a selector on a class). A scripted raise is decided by the send's `Policy`
+  (`testkit/script.rs`), as the platform decides the same call (4.6). A free call answers from
+  the model and is not logged.
   Its models keep what the contract sees: fresh numbering, and command buffers retaining what they
   reference until completion.
 - **Memory**: `GuestRam`, a VM model with remap aliasing and maximum protection, `VirtualClock`
@@ -850,10 +889,12 @@ line is the point of the test (14).
 
 ### 13.3 The real platform
 
-The Vulkan crate's tests run its platform on the host's device, strict. On a Mac they compare its
-answers with Metal's for the same calls, recorded from Metal on the M3 Max under macOS 27.0.1 into
-text files beside each test (`metal_answers/`, read by core's `testkit::metal_answers`), never
-rewritten from the library's own output.
+The Vulkan crate's tests run its platform on an rt device of the host's GPU, strict
+(`answer::strict`): the platform's tests on the device the platform picks (`device_choice`), and
+the seam's on the one `seam::test_device` makes on the platform's instance. On a Mac both are
+over Mesa's KosmicKrisp (`os/macos/rt_driver.rs`), which `cargo xtask check` links in `../lib`
+of each test binary's directory, as rt's floor refuses MoltenVK. No test reads answers recorded
+from Metal.
 
 ### 13.5 The C API's harness
 
@@ -879,11 +920,18 @@ Apple's paravirtualized device.
   library's, to stderr.
 - **Once per kind.** The library's logger writes a warn or error line, and an info line that names
   a `kind`, once per kind: its call site and the class of the cause it names
-  (`kind:% = error`), the later ones at debug and counted. Its count of them, and the runtime's
-  degradation counts (`answer::write_counts`), are written at each device reset and at the exit
+  (`kind:% = error`), the later ones at debug and counted. Its count of them, and the degradation
+  counts (`answer::write_counts`), are written at each device reset and at the exit
   (docs/conventions.md). A line on a per-event path is debug or trace.
 - **Tests** that are about a line read it through `testkit::logs::capture`, which relies on
   nextest's one process per test.
+- **A fault on Windows** (an access violation, an illegal instruction, a stack overflow, and the
+  other exceptions that end a process no handler takes them in) writes its lines on stderr before
+  any frame's handler sees it: `reims-vgpu: exception <code> at <module>+0x<offset> (…)`, the
+  callers the modules' unwind tables name, and the thread's name (`reims-vgpu/src/faults.rs`, a
+  vectored exception handler the panic hook's install adds, 6.5). It takes nothing, so the process
+  goes on or ends as it would have, and each site writes its lines once per process. Where
+  Windows Error Reporting writes nothing, the exit status is otherwise all a fault leaves.
 
 Kept: every read a line's arguments did, before the line. Free (diagnostics): the text, targets and
 levels of lines.
@@ -900,6 +948,35 @@ and through the platform's imports of it (on Linux, views of the guest's pages m
 files, and dma-bufs of them, `reims-vgpu-vulkan/src/os/linux`), never through a Rust reference
 (D18). The device's own memory is its region, BAR 2, which the library maps and the guest maps
 write-back.
+
+The guest's Shared pool (`pool.rs`, api.md "The guest's Shared pool") is a range of guest physical
+addresses with no RAM under it. The host names the addresses it can give in the config, and the
+device takes as many as its GPU device's memory heaps hold, every heap summed (`pool_range` in
+`graphics.rs`, `PoolConfig::sized`, the sum from `GpuDevice::memory_heaps_total`), which the host
+then reserves (`rvg_graphics_device_pool_range`). The pool's taker takes Shared blocks from its
+block source for the pool's own asks, and a take that fits no piece takes a block of its own length
+on its context's take worker, so only that take waits for the source's allocation. The pool's thread
+places each block, the takes' first, at the range's lowest free 2 MiB-aligned address, carves a
+take's block for it at its piece's first byte, and has the host map it there (`pool_add`), while the
+take's worker zeroes the carve; a piece is found only once the host says it is in (`pool_added`).
+The source is rt's blocks (`pool::RtBlocks`, the platform's `ApiPlatform::block_source`), each known
+to its device while handed out; where a platform gives none (the testkit's), it is `HostBlocks`, the
+process's own memory, in the same shape (`take_block`, `release_block`). A piece the pool asks for
+itself is one of metal2vulkan-runtime's units, 16 MiB (`BLOCK_LEN`, read from rt), and a take longer
+than a unit has a piece of its own length. A piece's length is its block's, the source's rounding of
+the length asked (rt's 64 KiB, or the GPU's `bufferImageGranularity` where larger; `HostBlocks`'
+unit, or 2 MiB past one), and need not be whole 2 MiB: pieces start 2 MiB-aligned (`PIECE_ALIGN`),
+and carves stay on 64 KiB. The pool keeps 64 MiB of empty pieces as headroom
+(`HEADROOM`), from the guest driver's take of `POOL` on (`Host::pool_taken`), so the guest's first
+takes find them, and gives a piece above them that stays empty past `RELEASE_DELAY` back to the
+source, which keeps it ready or frees it. Before a block goes back the pool takes its piece out of
+the lookups, asks the host to remove it (`pool_remove`) once the device's holds on it are gone, and
+gives the block back once the host says it is out (`pool_removed`), its thread waiting for neither
+meanwhile, so the source may free any block it gets back at once: no guest access and no thread
+touches it. A block taken again is placed and mapped anew. The device's drop closes the pool after
+its windows: the pool's threads end, the pool waits for every hold, gives every block back and lets
+go of the source, which frees them; the host has removed every piece before the release (QEMU at its
+teardown), so the pool asks it nothing then.
 
 ### 15.3 Drop order is explicit
 
@@ -924,7 +1001,7 @@ crosses the API, or the platform under it, forces them.
 | named release points for a drop that crosses the API (`Held`, `Hold::keep`) | `rt/held.rs` | the order of host callbacks against the rest of the API (7.4) |
 | a label at each raise site: `Err`, a death at the raise, or the caller's `OnFault` | `raise.rs`, `raise/on_fault.rs` | where a run dies: a raise no frame handles ends the process at the raise, before any drop (6.2) |
 | every Objective-C call inside a catch: the message layer around AppKit, `host_call` around every host call | `vulkan/src/os/macos/msg.rs`, `reims-vgpu-c/src/ffi.rs` | an exception out of Metal, Foundation or host code ends the process at the call (D35, 6.7) |
-| one typed call per Metal method, each ordered call where its caller makes it, with raw guest values; descriptor values applied to real descriptors in a stated order | `platform/`, `vulkan/src/answer.rs`, `vulkan/src/gpu/` | Metal's results, aborts and numbering (resource indices, GPU addresses) follow the calls a process makes (D4, D5) |
+| one typed call per Metal method, each ordered call where its caller makes it, with raw guest values; descriptor values applied to real descriptors in a stated order | `platform/`, `vulkan/src/rt_platform/` | Metal's results, aborts and numbering (resource indices, GPU addresses) follow the calls a process makes (D4, D5) |
 | one display thread per process for the cursor callbacks | `reims-vgpu/src/platform.rs` | the order of the cursor callbacks across devices (D49) |
 | a window that closes at the device's release first, and waits for nothing, the main thread included | `reims-vgpu/src/window.rs`, `reims-vgpu-window/src/handle.rs` | where the tables' `destroy`s land, and a host whose main thread creates the device before it runs its run loop (D51) |
 | `extern "C"` exports, each inside `ffi::export`, and the library's panic hook | `reims-vgpu-c/src/ffi.rs`, `singleton.rs` | the header: nothing unwinds into the caller, and a panic of the library's ends the process before any drop (6.5) |

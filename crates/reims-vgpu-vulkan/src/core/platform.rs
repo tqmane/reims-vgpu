@@ -2,7 +2,7 @@
 //!
 //! Core is generic over one `P: Platform` (D3). Its associated types name every Metal object kind
 //! core touches, so a handle flows into another Metal call with its kind checked at compile time.
-//! Two implementations: `reims_vgpu_vulkan::VulkanPlatform` and
+//! Two implementations: `reims_vgpu_vulkan::rt_platform::RtPlatform` and
 //! `core::testkit::platform::FakePlatform`.
 
 pub mod blit;
@@ -19,6 +19,7 @@ pub mod os;
 pub mod rate_map;
 pub mod render;
 pub mod resource;
+pub mod stage;
 pub mod types;
 pub mod values;
 
@@ -131,6 +132,12 @@ pub trait Platform: Sized + Send + Sync + 'static {
     // Non-Metal handles.
     /// Time and timed waits (not object safe: its waits are generic).
     type Clock: Clock;
+    /// No Metal counterpart: the key of what a compute dispatch runs, as its compute state
+    /// answers it ([`resource::ComputePipeline::dispatch_variant`]). Two keys a device's states
+    /// answer are equal exactly where their dispatches run one pipeline the device made, whichever
+    /// of its states they are of; a key once answered names no other pipeline later, even once
+    /// its own is gone, so one memo of keys serves every state of a device.
+    type DispatchVariant: Copy + Eq + std::hash::Hash + std::fmt::Debug + Send + Sync + 'static;
 
     // Class methods, one per class core instantiates.
     /// sel: new — (`[MTLRenderPassDescriptor new]`, +1).
@@ -183,6 +190,18 @@ pub trait Platform: Sized + Send + Sync + 'static {
     fn clock(&self) -> &Self::Clock;
     /// Every OS thread core creates (D35).
     fn threads(&self) -> &dyn Threads;
+
+    // The process's exit.
+    /// No Metal counterpart: stops what the platform runs on its GPU devices, its threads and
+    /// their GPU work, for a process about to exit, and answers whether it may then call `exit`.
+    /// Every wait is bounded by `bound`, and nothing is freed. Called on the thread that then
+    /// exits the process, as the last of the platform's calls but those of that exit. True where
+    /// the exit's handlers may run: everything stopped in time, and no GPU device of a runtime
+    /// that supports no `exit` with a device live is live. False otherwise, so the process ends
+    /// with `_exit`, running no exit handler, the driver's included (on NVIDIA's driver an exit
+    /// with a device live can end in `SIGSEGV` in the driver's exit handler). The caller keeps
+    /// the first answer, and makes no later call.
+    fn quiesce(&self, bound: std::time::Duration) -> bool;
 }
 
 /// A send to nil does nothing and returns zero (Objective-C). Used exactly where core sends to a

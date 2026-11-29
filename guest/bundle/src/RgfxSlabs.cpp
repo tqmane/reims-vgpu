@@ -62,14 +62,18 @@ bool RgfxRegionSlabSource::overCopy(uint32_t options) const
 }
 
 bool RgfxRegionSlabSource::makeOverCopy(const Made &copy, uint64_t length, uint32_t options,
-                                        Made *out)
+                                        uint64_t zeroFrom, Made *out)
 {
-	RgfxCreated created = m_serializer.createManagedBuffer(copy.objId, length, options);
+	// At the copy's address where the host makes Managed buffers there (managedAtCopy).
+	RgfxCreated created = m_serializer.createManagedBuffer(
+	    copy.objId, length, options, zeroFrom, RgfxSerializer::kDefaultAddressAlign, 0,
+	    copy.gpuAddress);
 	if (created.obj_id == 0 || m_serializer.refused(created))
 		return false; // no address left, or the device never got it
 	out->objId = created.obj_id;
 	out->gpuAddress = created.gpu_address;
-	out->ownsAddress = true;
+	// An address shared with the copy goes back with the copy (dropCopy).
+	out->ownsAddress = !created.sharesAddress;
 	return true;
 }
 
@@ -97,7 +101,7 @@ bool RgfxRegionSlabSource::heaped(uint32_t options) const
 	return storage == kStorageShared || (storage == kStorageManaged && m_managedAtOffset);
 }
 
-bool RgfxRegionSlabSource::take(uint64_t size, Memory *out)
+bool RgfxRegionSlabSource::take(uint64_t size, bool heap, Memory *out)
 {
 	RgfxRegion::Block block = m_region.allocate(size, kUnit);
 	if (!block.ok)
@@ -105,7 +109,8 @@ bool RgfxRegionSlabSource::take(uint64_t size, Memory *out)
 	out->bytes = const_cast<uint8_t *>(block.ptr);
 	out->size = size;
 	out->regionOffset = block.offset;
-	out->zeroed = false; // whatever the block's last holder left in it
+	// Zeros where the kext zeroes the blocks it gives, else whatever the block's last holder left.
+	out->zeroed = m_zeroedBlocks;
 	return true;
 }
 
@@ -129,7 +134,12 @@ bool RgfxRegionSlabSource::makeHeap(const Memory &memory, uint32_t options, Heap
 
 void RgfxRegionSlabSource::dropHeap(const Heap &heap)
 {
-	// Its address goes back once the destroy is on the ring (RgfxSerializer::destroy).
+	// Its address goes back once the destroy is on the ring (RgfxSerializer::destroy), where the
+	// process picked it.
+	if (!heap.ownsAddress) {
+		m_serializer.destroy(heap.objId);
+		return;
+	}
 	RgfxSerializer &serializer = m_serializer;
 	const uint64_t address = heap.gpuAddress;
 	m_serializer.destroy(heap.objId, [&serializer, address] { serializer.releaseAddress(address); });
@@ -180,20 +190,34 @@ RgfxPagesSlabSource::RgfxPagesSlabSource(RgfxRegion &region, RgfxSerializer &ser
 {
 }
 
-bool RgfxPagesSlabSource::serves(uint32_t options, uint64_t size) const
+bool RgfxPagesSlabSource::serves(uint32_t options, uint64_t size, bool dedicated) const
 {
-	// A 2 MiB slab for any heaped class; a larger one only for a Shared buffer of its own, which
-	// BUFFER_OVER_PAGES makes over the view.
+	// A class's slab of any heaped class, up to slabMax(); a buffer's own of 2 MiB, or a larger
+	// one only for a Shared buffer, which BUFFER_OVER_PAGES makes over the view.
 	const bool shared = ((options & kStorageMask) >> kStorageShift) == kStorageShared;
-	return heaped(options) && (size == kUnit || shared);
+	if (!heaped(options) || size == 0 || size % kUnit != 0)
+		return false;
+	return dedicated ? size == kUnit || shared : size <= slabMax();
 }
 
-bool RgfxPagesSlabSource::heapedSlab(const Memory &memory, uint32_t options) const
+uint64_t RgfxPagesSlabSource::smallMax() const
 {
-	return memory.size == kUnit && heaped(options);
+	return m_region.hasChunkedPages() ? kChunkedSmallMax : RgfxSlabSource::kSmallMax;
 }
 
-bool RgfxPagesSlabSource::take(uint64_t size, Memory *out)
+uint64_t RgfxPagesSlabSource::slabMax() const
+{
+	return m_region.hasChunkedPages() ? kChunkedSlabMax : kUnit;
+}
+
+bool RgfxPagesSlabSource::heapedSlab(uint64_t size, uint32_t options, bool dedicated) const
+{
+	// A class's slabs, and a buffer's own of 2 MiB, are heaps; a larger buffer's own is the
+	// buffer over the block's view.
+	return heaped(options) && (!dedicated || size == kUnit);
+}
+
+bool RgfxPagesSlabSource::take(uint64_t size, bool heap, Memory *out)
 {
 	if (size == 0 || size % kUnit != 0)
 		return false;
@@ -210,6 +234,10 @@ bool RgfxPagesSlabSource::take(uint64_t size, Memory *out)
 		out->chunked = true;
 		return true;
 	}
+	// A heap of plain pages is 2 MiB at most, 512 runs of the guest's RAM, which one dma-buf of
+	// the host's holds; a larger class's slab is chunks or nothing (CHUNKED SLABS GROW).
+	if (heap && size > kUnit)
+		return false;
 	uint8_t *bytes = nullptr;
 	if (m_memory.pages == nullptr ||
 	    m_memory.pages(m_memory.context, size, &bytes) != KERN_SUCCESS)
@@ -264,6 +292,110 @@ bool RgfxPagesSlabSource::makeBuffer(const Memory &memory, const Heap &heap, uin
 	out->gpuAddress = created.gpu_address + offset;
 	out->ownsAddress = true;
 	return true;
+}
+
+// --- the Shared pool's blocks ----------------------------------------------------------------
+
+static_assert(RgfxPoolSlabSource::kUnit == RGFX_POOL_BLOCK_ALIGN, "a pool slab is whole blocks");
+static_assert(RgfxPoolSlabSource::kTakeMax == RGFX_POOL_TAKE_MAX, "the longest take");
+
+RgfxPoolSlabSource::RgfxPoolSlabSource(RgfxRegion &region, RgfxSerializer &serializer,
+                                       const RgfxPoolMemory &memory, uint64_t capacity,
+                                       bool managedAtOffset, bool managedOverCopy)
+    : RgfxRegionSlabSource(region, serializer, managedAtOffset, managedOverCopy), m_memory(memory),
+      m_capacity(capacity)
+{
+}
+
+bool RgfxPoolSlabSource::serves(uint32_t options, uint64_t size, bool dedicated) const
+{
+	// A heaped class's slab, or a buffer's own, in one block: a class's up to slabMax().
+	if (!heaped(options) || size == 0 || size % kUnit != 0 || size > kTakeMax)
+		return false;
+	return dedicated || size <= kSlabMax;
+}
+
+bool RgfxPoolSlabSource::heapedSlab(uint64_t size, uint32_t options, bool dedicated) const
+{
+	// Every slab is a heap over its block, a large buffer's own included.
+	return heaped(options);
+}
+
+bool RgfxPoolSlabSource::take(uint64_t size, bool heap, Memory *out)
+{
+	if (m_memory.take == nullptr || size == 0 || size % kUnit != 0 || size > kTakeMax)
+		return false;
+	uint8_t *bytes = nullptr;
+	uint64_t offset = 0;
+	uint64_t gpuAddress = 0;
+	const auto from = std::chrono::steady_clock::now();
+	const int kr = m_memory.take(m_memory.context, size, &bytes, &offset, &gpuAddress);
+	const uint64_t us = static_cast<uint64_t>(
+	    std::chrono::duration_cast<std::chrono::microseconds>(std::chrono::steady_clock::now() -
+	                                                          from)
+	        .count());
+	m_waitUs.fetch_add(us, std::memory_order_relaxed);
+	uint64_t longest = m_longestUs.load(std::memory_order_relaxed);
+	while (us > longest &&
+	       !m_longestUs.compare_exchange_weak(longest, us, std::memory_order_relaxed)) {
+	}
+	if (kr != KERN_SUCCESS || bytes == nullptr) {
+		m_refused.fetch_add(1, std::memory_order_relaxed);
+		return false;
+	}
+	m_taken.fetch_add(1, std::memory_order_relaxed);
+	m_takenBytes.fetch_add(size, std::memory_order_relaxed);
+	out->bytes = bytes;
+	out->size = size;
+	out->regionOffset = offset; // its offset in the pool, which HEAP_OVER_POOL names
+	out->zeroed = true;         // the host zeroes a block as it gives it
+	out->gpuAddress = gpuAddress;
+	return true;
+}
+
+void RgfxPoolSlabSource::give(const Memory &memory)
+{
+	// After the heap's destroy, which every call into the kext follows (rgfxKextConn): the host
+	// refuses the give of a block a heap still lies over.
+	if (m_memory.give == nullptr)
+		return;
+	m_memory.give(m_memory.context, memory.regionOffset);
+	m_given.fetch_add(1, std::memory_order_relaxed);
+}
+
+bool RgfxPoolSlabSource::makeHeap(const Memory &memory, uint32_t options, Heap *out)
+{
+	// As a region slab's: Shared, of the class's cache mode and hazard tracking; at the block's
+	// GPU address where the host gave one, whose release at the heap's drop gives nothing back
+	// (no pick of the process's starts there), else at the process's pick.
+	const uint32_t heapOptions = options & ~kStorageMask;
+	RgfxCreated created =
+	    memory.gpuAddress != 0
+	        ? m_serializer.createHeapOverPoolAt(memory.size, heapOptions, kHeapTypePlacement,
+	                                            memory.regionOffset, memory.gpuAddress)
+	        : m_serializer.createHeapOverPool(memory.size, heapOptions, kHeapTypePlacement,
+	                                          memory.regionOffset);
+	if (created.obj_id == 0 || m_serializer.refused(created))
+		return false; // no address left, or the device never got it
+	if (memory.gpuAddress != 0)
+		m_addressed.fetch_add(1, std::memory_order_relaxed);
+	out->objId = created.obj_id;
+	out->gpuAddress = created.gpu_address;
+	out->ownsAddress = memory.gpuAddress == 0;
+	return true;
+}
+
+RgfxPoolSlabSource::Takes RgfxPoolSlabSource::takes() const
+{
+	Takes t;
+	t.taken = m_taken.load(std::memory_order_relaxed);
+	t.takenBytes = m_takenBytes.load(std::memory_order_relaxed);
+	t.refused = m_refused.load(std::memory_order_relaxed);
+	t.waitUs = m_waitUs.load(std::memory_order_relaxed);
+	t.longestUs = m_longestUs.load(std::memory_order_relaxed);
+	t.given = m_given.load(std::memory_order_relaxed);
+	t.addressed = m_addressed.load(std::memory_order_relaxed);
+	return t;
 }
 
 // --- runs ----------------------------------------------------------------------------------
@@ -410,10 +542,11 @@ RgfxSlabs::Slab *RgfxSlabs::makeSlab(RgfxSlabSource &source, uint64_t size, uint
                                      bool dedicated, bool *refused)
 {
 	RgfxSlabSource::Memory memory;
-	if (!source.take(size, &memory))
+	const bool heaped = source.heapedSlab(size, options, dedicated);
+	if (!source.take(size, heaped, &memory))
 		return nullptr;
 	RgfxSlabSource::Heap heap;
-	if (source.heapedSlab(memory, options) && !source.makeHeap(memory, options, &heap)) {
+	if (heaped && !source.makeHeap(memory, options, &heap)) {
 		source.give(memory);
 		*refused = true; // the device never got the heap: no smaller slab gets one either
 		return nullptr;
@@ -469,7 +602,13 @@ bool RgfxSlabs::take(uint64_t length, uint32_t options, uint64_t keep, Range *ou
 		return false;
 	const uint64_t size = roundUp(length, kGranule);
 	keep = std::min(keep, size);
-	const bool dedicated = size > kSmallMax;
+	// The limits of the source a new slab is asked of first, where it says larger (CHUNKED SLABS
+	// GROW): the first source's where one is set, else the slabs' own source's (the Shared pool's,
+	// where it is the one source); the region's slabs keep theirs.
+	const RgfxSlabSource &leading = first != nullptr ? *first : m_source;
+	const uint64_t smallMax = std::max(kSmallMax, leading.smallMax());
+	const uint64_t slabMax = std::max(kSlabMax, leading.slabMax());
+	const bool dedicated = size > smallMax;
 	const uint64_t unit = m_source.unit();
 	std::vector<std::pair<uint64_t, uint64_t>> zero;
 	Slab *in = nullptr;
@@ -492,14 +631,21 @@ bool RgfxSlabs::take(uint64_t length, uint32_t options, uint64_t keep, Range *ou
 				uncache(best);
 				in = best;
 				wake = best->dirty.bytes != 0;
+				m_churn.dedicatedReused++;
+				m_churn.dedicatedReusedBytes += best->memory.size;
+				wake = churned() || wake;
 			}
 		} else {
 			Class &cls = classOf(options);
 			for (Slab *slab : cls.open) {
 				const bool wasEmpty = slab->used == 0;
 				if (slab->free.bytes >= size && takeIn(slab, size, keep, &zero, &at)) {
-					if (wasEmpty)
+					if (wasEmpty) {
 						cls.empty--;
+						m_churn.refilled++;
+						m_churn.refilledBytes += slab->memory.size;
+						wake = churned() || wake;
+					}
 					if (slab->free.bytes == 0)
 						cls.open.erase(slab);
 					in = slab;
@@ -508,38 +654,56 @@ bool RgfxSlabs::take(uint64_t length, uint32_t options, uint64_t keep, Range *ou
 			}
 			if (in == nullptr) {
 				want = std::max(cls.nextSize, powerOfTwoAtLeast(2 * size));
-				want = std::max(std::min(want, kSlabMax), roundUp(size, unit));
+				want = std::max(std::min(want, slabMax), roundUp(size, unit));
 				want = roundUp(want, unit);
 			}
 		}
 	}
 	if (in == nullptr) {
-		// A new slab, from the first source at its unit, else the region's; once both refused
-		// one, the process's own room given back and the slab asked again; then, for a small
-		// buffer, region slabs half as large down to the buffer's size.
+		// A new slab, from the first source at its unit, else the slabs' own source's; once both
+		// refused one, the process's own room given back and the slab asked again; then, for a
+		// small buffer, slabs of the own source half as large down to the buffer's size. Where
+		// the own source serves no slab of the class or size (the Shared pool's, where it is the
+		// one source, for a class with no heap or a buffer past its longest block), there is
+		// none: nothing falls back to the region (THE SOURCES).
 		const uint64_t least = roundUp(size, unit);
-		uint64_t ask = dedicated ? least : want;
+		// The own source's slab of a class is its slabMax() at most (the region's kSlabMax),
+		// however large the first source's.
+		uint64_t ask = dedicated ? least : std::max(std::min(want, m_source.slabMax()), least);
 		bool refused = false;
+		auto fromOwn = [&]() -> Slab * {
+			if (!m_source.serves(options, ask, dedicated)) {
+				refused = true; // no smaller slab is served either
+				return nullptr;
+			}
+			return makeSlab(m_source, ask, options, dedicated, &refused);
+		};
 		auto fromEither = [&]() -> Slab * {
 			const uint64_t firstSize =
-			    first != nullptr ? roundUp(dedicated ? size : ask, first->unit()) : 0;
-			if (first != nullptr && first->serves(options, firstSize)) {
+			    first != nullptr ? roundUp(dedicated ? size : want, first->unit()) : 0;
+			if (first != nullptr && first->serves(options, firstSize, dedicated)) {
 				bool firstRefused = false; // the region's slab is asked all the same
 				Slab *slab = makeSlab(*first, firstSize, options, dedicated, &firstRefused);
 				if (slab != nullptr)
 					return slab;
 			}
-			return makeSlab(m_source, ask, options, dedicated, &refused);
+			return fromOwn();
 		};
 		Slab *made = fromEither();
-		if (made == nullptr && !refused) {
-			dropDoomed(true);
-			waitForDrops();
+		// The process's own room given back (reclaim) and the slab asked again, and again after each
+		// later round that gave some back: a round waits only for the slabs on their way back as
+		// it began, and those let go while it waited, which a background thread behind on its
+		// drops leaves doomed with their memory out of the sources, go in the next.
+		for (bool first = true; made == nullptr && !refused; first = false) {
+			if (!reclaim() && !first)
+				break;
 			made = fromEither();
 		}
+		bool halved = false;
 		while (made == nullptr && !refused && !dedicated && ask > least) {
 			ask = std::max(roundUp(ask / 2, unit), least);
-			made = makeSlab(m_source, ask, options, dedicated, &refused);
+			halved = true;
+			made = fromOwn();
 		}
 		if (made == nullptr)
 			return false; // the source has no room for it
@@ -551,13 +715,20 @@ bool RgfxSlabs::take(uint64_t length, uint32_t options, uint64_t keep, Range *ou
 			m_dirtySlabs.insert(made);
 			wake = true;
 		}
+		if (dedicated) {
+			m_churn.dedicatedMade++;
+		} else {
+			m_churn.classMade++;
+			m_churn.classMadeBytes += made->memory.size;
+		}
+		wake = churned() || wake;
 		if (!dedicated) {
 			Class &cls = classOf(options);
 			cls.slabs.push_back(made);
 			if (made->free.bytes != 0)
 				cls.open.insert(made);
-			if (ask == want)
-				cls.nextSize = std::min(want * 2, kSlabMax);
+			if (!halved)
+				cls.nextSize = std::min(want * 2, slabMax);
 		}
 		in = made;
 	}
@@ -569,6 +740,7 @@ bool RgfxSlabs::take(uint64_t length, uint32_t options, uint64_t keep, Range *ou
 	out->offset = at;
 	out->size = size;
 	out->contents = in->memory.bytes + at;
+	out->zeroFrom = keep;
 	return true;
 }
 
@@ -584,7 +756,7 @@ bool RgfxSlabs::makeBuffer(const Range &range, uint64_t length, uint32_t options
 	if (!source.makeBuffer(slab->memory, slab->heap, range.offset, length, slab->options, &copy))
 		return false;
 	// Where the Managed buffer is not made, the caller's give() destroys the copy all the same.
-	const bool made = source.makeOverCopy(copy, length, options, out);
+	const bool made = source.makeOverCopy(copy, length, options, range.zeroFrom, out);
 	std::lock_guard<std::mutex> hold(m_lock);
 	slab->copies[range.offset] = copy;
 	return made;
@@ -612,8 +784,15 @@ void RgfxSlabs::doom(Slab *slab)
 		auto it = std::find(cls.slabs.begin(), cls.slabs.end(), slab);
 		if (it != cls.slabs.end())
 			cls.slabs.erase(it);
-		if (slab->used == 0 && cls.empty > 0)
-			cls.empty--;
+		// A class with no slab left, live or kept, grows from its first size again (THE SIZES).
+		if (cls.slabs.empty())
+			cls.nextSize = kSlabFirst;
+		if (slab->used == 0) {
+			if (cls.empty > 0)
+				cls.empty--;
+			m_churn.emptyLetGo++;
+			churned();
+		}
 	}
 	m_dirtySlabs.erase(slab);
 	m_doomed.push_back(slab);
@@ -663,6 +842,11 @@ void RgfxSlabs::giveBack(const Range &range)
 		} else {
 			Class &cls = classOf(slab->options);
 			cls.open.insert(slab);
+			if (slab->used == 0) {
+				m_churn.emptied++;
+				churned();
+			}
+			// Counted empty first: doom() counts it out again.
 			if (slab->used == 0 && ++cls.empty > kEmptyKept) {
 				doom(slab);
 			} else if (slab->used == 0) {
@@ -768,6 +952,7 @@ size_t RgfxSlabs::dropDoomed(bool evict)
 
 bool RgfxSlabs::step()
 {
+	logChurn();
 	Slab *drops = nullptr;
 	Slab *zeroIn = nullptr;
 	uint64_t at = 0, length = 0;
@@ -844,7 +1029,11 @@ void RgfxSlabs::run()
 		const bool work = !m_doomed.empty() || !m_dirtySlabs.empty();
 		if (work)
 			continue;
-		const int64_t left = idleWait(nowMs());
+		const uint64_t now = nowMs();
+		int64_t left = idleWait(now);
+		const int64_t logLeft = churnWait(now);
+		if (logLeft >= 0 && (left < 0 || logLeft < left))
+			left = logLeft;
 		if (left < 0)
 			m_wake.wait(hold);
 		else
@@ -885,6 +1074,58 @@ int64_t RgfxSlabs::idleWait(uint64_t now) const
 	if (due == 0)
 		return -1;
 	return due > now ? static_cast<int64_t>(due - now) : 0;
+}
+
+int64_t RgfxSlabs::churnWait(uint64_t now) const
+{
+	if (m_churnLog == nullptr || !m_churnChanged)
+		return -1;
+	if (!m_churnLogged)
+		return 0;
+	const uint64_t due = m_churnLoggedAt + kChurnLogMs;
+	return due > now ? static_cast<int64_t>(due - now) : 0;
+}
+
+bool RgfxSlabs::churned()
+{
+	const bool first = !m_churnChanged;
+	m_churnChanged = true;
+	return first && m_churnLog != nullptr;
+}
+
+void RgfxSlabs::logChurn()
+{
+	Churn counts;
+	ChurnLog log = nullptr;
+	void *context = nullptr;
+	{
+		std::lock_guard<std::mutex> hold(m_lock);
+		if (m_churnLog == nullptr || !m_churnChanged)
+			return;
+		const uint64_t now = nowMs();
+		if (m_churnLogged && now < m_churnLoggedAt + kChurnLogMs)
+			return;
+		m_churnChanged = false;
+		m_churnLogged = true;
+		m_churnLoggedAt = now;
+		counts = m_churn;
+		log = m_churnLog;
+		context = m_churnLogContext;
+	}
+	log(context, counts);
+}
+
+RgfxSlabs::Churn RgfxSlabs::churn()
+{
+	std::lock_guard<std::mutex> hold(m_lock);
+	return m_churn;
+}
+
+void RgfxSlabs::setChurnLog(ChurnLog log, void *context)
+{
+	std::lock_guard<std::mutex> hold(m_lock);
+	m_churnLog = log;
+	m_churnLogContext = context;
 }
 
 RgfxSlabs::Stats RgfxSlabs::stats()

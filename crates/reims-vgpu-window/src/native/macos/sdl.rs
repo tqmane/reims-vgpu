@@ -41,8 +41,11 @@ use sdl3_sys::everything::*;
 
 pub(crate) use self::input::{Input, key_input_captured, quit_requested, release_key_input, takes};
 pub(crate) use self::ui::start;
+use super::alert;
+use super::main_thread::post_main;
 use super::render::{LayerRef, configure_layer};
 use super::shell as appkit;
+use crate::close::Answer;
 use crate::geometry::Insets;
 use crate::handle::Window;
 use crate::screens;
@@ -255,6 +258,12 @@ pub(crate) fn metrics(shell: &Shell) -> Option<((f64, f64), f64)> {
         .then_some(((size.width, size.height), scale))
 }
 
+/// The pixels a host point of the screen the window is on, which its guest is told: its backing
+/// scale, `density` ([`metrics`]), as AppKit's sizes are points.
+pub(crate) fn screen_scale(_shell: &Shell, density: f64) -> f64 {
+    density
+}
+
 /// The room the window keeps clear around the image: a borderless window's screen's safe area.
 pub(crate) fn insets(shell: &Shell) -> Insets {
     if !shell.os.borderless {
@@ -284,6 +293,15 @@ pub(crate) fn screens_changed(shell: &mut Shell) {
     }
 }
 
+/// The window was laid out again: nothing more, as its question is a sheet ([`ask`]).
+pub(crate) fn laid_out(_shell: &mut Shell) {}
+
+/// Whether a question is open in the window, over which the host's arrow shows: none, as its
+/// question is a sheet ([`ask`]).
+pub(crate) fn asks(_shell: &Shell) -> bool {
+    false
+}
+
 /// SDL's input events are not taken: AppKit's events are, before the application dispatches
 /// them (`input`).
 pub(crate) fn input_event(_shell: &mut Shell, _kind: u32, _event: &SDL_Event) -> bool {
@@ -293,6 +311,16 @@ pub(crate) fn input_event(_shell: &mut Shell, _kind: u32, _event: &SDL_Event) ->
 /// Capture changed: the input holds the system's hot keys off while captured (`super::hotkeys`),
 /// and nothing more is grabbed.
 pub(crate) fn grab_keyboard(_shell: &Shell, _captured: bool) {}
+
+/// Nothing: AppKit's input holds the captured pointer at the image's edges, and never takes it
+/// past them (`crate::beyond` is the SDL window's on Linux and Windows).
+pub(crate) fn apply_hold(_shell: &mut Shell) {}
+
+/// The guest showed or hid its cursor: AppKit's window's input follows it
+/// ([`input::cursor_changed`]).
+pub(crate) fn cursor_changed(shell: &mut Shell) {
+    input::cursor_changed(shell);
+}
 
 /// Makes a windowed window not resizable while its input is captured, and resizable again when
 /// not, as AppKit's window does (`super::shell::resizable_change`): SDL's resizable flag, which
@@ -323,9 +351,32 @@ pub(crate) fn hold_size(shell: &Shell) {
     }
 }
 
-/// The display ended: the window hides, and the surface's reference to the layer goes, on the
-/// main thread. SDL's window may go at once.
+/// Asks the person whether to turn the VM off, for windows `ids` (`crate::close`), in a sheet on
+/// SDL's `NSWindow`, as AppKit's window asks (`super::alert`), rather than in SDL's message box,
+/// which on macOS runs a modal loop of its own on the main thread. It begins from posted work,
+/// outside the event at hand, with no window borrowed; the answer goes to [`shell::answered`]. A
+/// window whose display ended before then asks nothing.
+pub(crate) fn ask(shell: &Shell, ids: Vec<u64>) {
+    let id = shell.window.id();
+    post_main(move |mtm| {
+        let window = shell::with_shell(id, |s| (!s.closed).then(|| s.os.ns_window.clone()));
+        match window.flatten() {
+            Some(window) => alert::ask(
+                &window,
+                ids,
+                |ids, answer, _| shell::answered(ids, answer),
+                mtm,
+            ),
+            None => shell::answered(&ids, Answer::Cancel),
+        }
+    });
+}
+
+/// The display ended: an open question's sheet comes off (`super::alert::end`), the window
+/// hides, and the surface's reference to the layer goes, on the main thread. SDL's window may go
+/// at once.
 pub(crate) fn close(shell: &mut Shell) -> bool {
+    alert::end(&shell.os.ns_window);
     // SAFETY: SDL's window, on the main thread.
     unsafe { SDL_HideWindow(shell.sdl) };
     drop(shell.window.surface().take_layer());

@@ -47,11 +47,18 @@ pub struct VmConfig {
     pub logs: Logs,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub q35: Option<Q35>,
+    /// An arm64 VM's own settings ([`crate::host::Profile::VmappleArm64`]).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub vmapple: Option<Vmapple>,
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub extra_env: BTreeMap<String, String>,
-    /// The host's USB devices the guest is given while the VM runs (usb.rs), x86-64 VMs'.
+    /// The host's USB devices the guest is given while the VM runs (usb.rs), on Linux hosts.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub usb: Vec<UsbDevice>,
+    /// The host's whole disks the guest is given while the VM runs (disks.rs), x86-64 VMs' on
+    /// Linux hosts: `[[host_disk]]` tables.
+    #[serde(default, rename = "host_disk", skip_serializing_if = "Vec::is_empty")]
+    pub host_disks: Vec<HostDiskChoice>,
 }
 
 fn default_stop_timeout() -> u64 {
@@ -90,6 +97,27 @@ impl ImageFormat {
             ImageFormat::Raw
         })
     }
+
+    /// The bytes the guest's disk of the image at `path`, in this format, holds: a qcow2 image's
+    /// virtual size, from its header, or a raw image's length.
+    pub fn guest_bytes(self, path: &Path) -> Result<u64> {
+        match self {
+            ImageFormat::Qcow2 => {
+                use std::io::Read;
+                let mut h = [0u8; 32];
+                std::fs::File::open(path)
+                    .and_then(|mut f| f.read_exact(&mut h))
+                    .with_context(|| format!("read {}", path.display()))?;
+                if h[..4] != *b"QFI\xfb" {
+                    bail!("{} is not a qcow2 image", path.display());
+                }
+                Ok(u64::from_be_bytes(h[24..32].try_into()?))
+            }
+            ImageFormat::Raw => Ok(std::fs::metadata(path)
+                .with_context(|| format!("read {}", path.display()))?
+                .len()),
+        }
+    }
 }
 
 /// The guest's graphics device.
@@ -98,9 +126,10 @@ impl ImageFormat {
 pub enum Graphics {
     /// reims-vgpu's own GPU device, QEMU's `reims-graphics-pci`: the guest drives it with
     /// reims-vgpu's kexts, which reims-ctl puts in the VM's OpenCore image
-    /// ([`crate::prebuilt`]), on one display in a window of the library's. The default. Settings
-    /// an older reims-ctl saved for apple-gfx, Apple's paravirtualized GPU, which reims-vgpu no
-    /// longer has, read as it ([`crate::migrate`] makes their OpenCore image again for it).
+    /// ([`crate::prebuilt`]), on the VM's displays ([`Display`]), each in a window of the
+    /// library's. The default. Settings an older reims-ctl saved for apple-gfx, Apple's
+    /// paravirtualized GPU, which reims-vgpu no longer has, read as it ([`crate::migrate`] makes
+    /// their OpenCore image again for it).
     #[default]
     #[serde(alias = "apple-gfx")]
     ReimsVgpu,
@@ -142,7 +171,7 @@ impl Graphics {
             .with_context(|| format!("graphics is reims-vgpu or vmware-svga, not {s:?}"))
     }
 
-    /// Whether the library runs the device, and draws its display in its window.
+    /// Whether the library runs the device, and draws its displays in their windows.
     pub fn library(self) -> bool {
         self != Graphics::VmwareSvga
     }
@@ -159,15 +188,25 @@ pub enum DiskController {
     /// An NVMe controller of its own, at slot 10. macOS's Recovery and installer find a new disk
     /// on it as on SATA, and an installed macOS finds its APFS container on either controller.
     Nvme,
+    /// A virtio-blk device of its own, at slot 6, which macOS's AppleVirtIO drives. An installed
+    /// macOS 26 starts from its APFS container there (docs/qemu.md, "x86-64 macOS guests: the
+    /// disk on virtio"); whether macOS 11 to 15 do, and whether macOS's Recovery and installer
+    /// find a new disk on it, was not checked.
+    Virtio,
 }
 
 impl DiskController {
-    pub const ALL: [DiskController; 2] = [DiskController::Ahci, DiskController::Nvme];
+    pub const ALL: [DiskController; 3] = [
+        DiskController::Ahci,
+        DiskController::Nvme,
+        DiskController::Virtio,
+    ];
 
     pub fn id(self) -> &'static str {
         match self {
             DiskController::Ahci => "ahci",
             DiskController::Nvme => "nvme",
+            DiskController::Virtio => "virtio",
         }
     }
 
@@ -175,6 +214,7 @@ impl DiskController {
         match self {
             DiskController::Ahci => "SATA",
             DiskController::Nvme => "NVMe",
+            DiskController::Virtio => "virtio",
         }
     }
 
@@ -182,7 +222,7 @@ impl DiskController {
         DiskController::ALL
             .into_iter()
             .find(|d| d.id() == s.trim())
-            .with_context(|| format!("the disk controller is ahci or nvme, not {s:?}"))
+            .with_context(|| format!("the disk controller is ahci, nvme or virtio, not {s:?}"))
     }
 
     fn is_ahci(&self) -> bool {
@@ -190,34 +230,85 @@ impl DiskController {
     }
 }
 
-/// reims-vgpu's one display: its window opens at the resolution's size
-/// ([`Display::window_size`]) and keeps the size the person gives it, which the guest follows, at
-/// the refresh rate of the host screen it is on. The guest starts a HiDPI desktop by itself in a
-/// window at least 3840 pixels wide, and offers one in its Displays settings from 2880 (the
-/// kext's HiDPI modes, whose pixels halve exactly: the guest is offered the window's pixels, the
-/// width rounded down to a multiple of 16 and the height to even). Settings an older reims-ctl saved for apple-gfx's displays (their
-/// count, HiDPI and refresh rate) are read past, and left out of the next save.
+/// reims-vgpu's displays, one by default and up to [`DISPLAYS_MAX`], each in a window of its own:
+/// every window opens at the resolution's size ([`Display::window_size`]) and keeps the size the
+/// person gives it, which its display follows, at the refresh rate of the host screen it is on.
+/// The guest starts a HiDPI desktop by itself on a display whose window is at least 3840 pixels
+/// wide, and offers one in its Displays settings from 2880 (the kext's HiDPI modes, whose pixels
+/// halve exactly: the guest is offered the window's pixels, the width rounded down to a multiple
+/// of 16 and the height to even). The count an older reims-ctl saved for apple-gfx's displays
+/// comes back as reims-vgpu's ([`saved_display_count`]); its HiDPI and refresh rate are read
+/// past, and left out of the next save.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct Display {
-    /// The size the window opens at, `<width>x<height>`.
+    /// The displays, 1 to [`DISPLAYS_MAX`], each in a window of its own; saved only above 1, so
+    /// a VM of one display saves as one before the setting did.
+    #[serde(
+        skip_serializing_if = "Display::is_one",
+        deserialize_with = "saved_display_count"
+    )]
+    pub count: u32,
+    /// The size every window opens at, `<width>x<height>`.
     pub resolution: String,
-    /// A borderless window that fills its screen.
+    /// Borderless windows that fill their screens: every display's.
     pub borderless: bool,
+    /// Whether a click into a window captures the mouse and the keyboard, until the keys its
+    /// title names or the window losing the keyboard let them go; off, the windows never
+    /// capture them (`REIMS_VGPU_WINDOW_CAPTURE=0`, [`crate::qemu`]). Saved only where it is not
+    /// [`DEFAULT_CAPTURE`], so a VM that never chose follows the default.
+    #[serde(skip_serializing_if = "Display::is_default_capture")]
+    pub capture: bool,
+}
+
+/// Whether a VM's windows capture the mouse and the keyboard where its settings do not say.
+pub const DEFAULT_CAPTURE: bool = true;
+
+/// The most displays reims-vgpu's device takes (the device's `RGFX_DISPLAYS_MAX`, QEMU's
+/// `displays` property's top).
+pub const DISPLAYS_MAX: u32 = 4;
+
+/// The display count a VM's settings saved: an older reims-ctl saved apple-gfx's, 1 to 8, which
+/// comes back as reims-vgpu's, one above [`DISPLAYS_MAX`] as its most.
+fn saved_display_count<'de, D: serde::Deserializer<'de>>(
+    d: D,
+) -> std::result::Result<u32, D::Error> {
+    let n = u32::deserialize(d)?;
+    Ok(if (DISPLAYS_MAX + 1..=8).contains(&n) {
+        DISPLAYS_MAX
+    } else {
+        n
+    })
 }
 
 impl Default for Display {
     fn default() -> Display {
         Display {
+            count: 1,
             resolution: "1920x1080".into(),
             borderless: false,
+            capture: DEFAULT_CAPTURE,
         }
     }
 }
 
 impl Display {
-    /// The size reims-vgpu's window opens at, the resolution's, in the host's points (a guest
-    /// point per host point), shrunk to fit the screen, which its guest takes in pixels and
+    fn is_one(count: &u32) -> bool {
+        *count == 1
+    }
+
+    fn is_default_capture(capture: &bool) -> bool {
+        *capture == DEFAULT_CAPTURE
+    }
+
+    /// The `displays` reims-vgpu's device is given: none for one, the device's own, which a
+    /// QEMU built before the property takes.
+    pub fn qemu_displays(&self) -> Option<u32> {
+        (self.count != 1).then_some(self.count)
+    }
+
+    /// The size each of reims-vgpu's windows opens at, the resolution's, in the host's points (a
+    /// guest point per host point), shrunk to fit the screen, which its guest takes in pixels and
     /// follows: measured on a Linux desktop at 2.1x, 1280x720 opened 1280x720 points and the
     /// guest ran 2688x1512. None for the device's own, 1920x1080.
     pub fn window_size(&self) -> Option<(u32, u32)> {
@@ -226,7 +317,24 @@ impl Display {
             .filter(|&size| size != (1920, 1080))
     }
 
+    /// [`Display::check`], and more than one display refused on VMware SVGA, which has one. A
+    /// count kept from reims-vgpu waits unused on VMware SVGA, as the resolution does, so only
+    /// a count given with it is checked so.
+    pub fn check_on(&self, graphics: Graphics) -> Result<()> {
+        self.check()?;
+        if graphics == Graphics::VmwareSvga && self.count > 1 {
+            bail!(
+                "VMware SVGA has one display; more displays take reims-vgpu's own device \
+                 (--graphics reims-vgpu)"
+            );
+        }
+        Ok(())
+    }
+
     pub fn check(&self) -> Result<()> {
+        if !(1..=DISPLAYS_MAX).contains(&self.count) {
+            bail!("a VM has 1 to {DISPLAYS_MAX} displays, not {}", self.count);
+        }
         parse_resolution(self.resolution.trim()).map(|_| ())
     }
 }
@@ -385,14 +493,83 @@ pub struct Q35 {
     #[serde(default = "default_cpu_flags")]
     pub cpu_flags: String,
     /// The system disk's controller: SATA for every VM reims-ctl makes, which its settings may
-    /// move to NVMe, before macOS is installed or after. OpenCore's saved boot entry names the
-    /// controller and the port, so after an installed VM's move an attached installer may boot
-    /// instead.
+    /// move to NVMe, before macOS is installed or after, or to virtio. OpenCore's saved boot
+    /// entry names the controller and the port, so after an installed VM's move an attached
+    /// installer may boot instead.
     #[serde(default, skip_serializing_if = "DiskController::is_ahci")]
     pub disk_controller: DiskController,
     /// The system disk's AHCI port, on [`DiskController::Ahci`]: 3, after OpenCore's 2.
     #[serde(default = "default_disk_port")]
     pub disk_port: u32,
+}
+
+impl Q35 {
+    /// The AHCI port the installer is attached at: 4, past OpenCore's 2 and the system disk's
+    /// 3, or 5 past an AHCI system disk on 4.
+    pub fn installer_port(&self) -> u32 {
+        if self.disk_controller == DiskController::Ahci && self.disk_port == 4 {
+            5
+        } else {
+            4
+        }
+    }
+
+    /// The AHCI ports the host's disks a VM is given take, in their order (disks.rs): ICH9's
+    /// six, less OpenCore's, 2, the system disk's where it is on AHCI, and the installer's,
+    /// whether one is attached or not, so a disk keeps its port as installers come and go.
+    pub fn host_disk_ports(&self) -> Vec<u32> {
+        (0..6)
+            .filter(|&p| {
+                p != 2
+                    && p != self.installer_port()
+                    && !(self.disk_controller == DiskController::Ahci && p == self.disk_port)
+            })
+            .collect()
+    }
+}
+
+/// An arm64 VM's own settings: what its restore left beside its disk (restore.rs).
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct Vmapple {
+    /// The auxiliary storage, in the VM's directory: iBoot's NVRAM and the boot's records, with
+    /// Virtualization.framework's 16 KiB header; `aux.img.trimmed` beside it is the same without
+    /// the header, which QEMU attaches ([`Vm::aux_trimmed`]): a start makes it where it is
+    /// missing, and the guest keeps its NVRAM there from then on.
+    pub aux: PathBuf,
+    /// The VM's ECID, which every ticket of its macOS is bound to, and QEMU's `vmapple,uuid`.
+    /// Saved as text, `0x` and 16 hex digits: TOML's integers stop at 2^63, below many ECIDs.
+    #[serde(with = "ecid")]
+    pub ecid: u64,
+}
+
+/// An ECID in settings: written as `"0x…"`, and read from that, from decimal text, or from an
+/// integer, as settings of an earlier reims-ctl hold it.
+mod ecid {
+    use serde::{Deserialize, Deserializer, Serializer, de::Error};
+
+    pub fn serialize<S: Serializer>(v: &u64, s: S) -> Result<S::Ok, S::Error> {
+        s.serialize_str(&format!("{v:#018x}"))
+    }
+
+    pub fn deserialize<'de, D: Deserializer<'de>>(d: D) -> Result<u64, D::Error> {
+        #[derive(Deserialize)]
+        #[serde(untagged)]
+        enum Ecid {
+            Int(i64),
+            Text(String),
+        }
+        match Ecid::deserialize(d)? {
+            Ecid::Int(i) => u64::try_from(i).map_err(D::Error::custom),
+            Ecid::Text(t) => {
+                let t = t.trim();
+                match t.strip_prefix("0x").or_else(|| t.strip_prefix("0X")) {
+                    Some(hex) => u64::from_str_radix(hex, 16),
+                    None => t.parse(),
+                }
+                .map_err(|e| D::Error::custom(format!("ecid {t:?}: {e}")))
+            }
+        }
+    }
 }
 
 /// Skylake-Client without TSX: macOS boots on it without an OpenCore CPUID spoof, and it has no
@@ -469,6 +646,18 @@ impl UsbDevice {
     }
 }
 
+/// A whole disk of the host's that the guest is given while the VM runs (disks.rs): one
+/// `[[host_disk]]` table of the settings.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct HostDiskChoice {
+    /// Its file: its link in `/dev/disk/by-id`, which follows the disk across reboots and
+    /// ports, or a loop device's file in `/dev`.
+    pub path: PathBuf,
+    /// Its name and size when it was chosen, shown while it is not attached.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub name: String,
+}
+
 /// A USB port's name as Linux gives it (`3-2.1`): its bus, and the port numbers from the bus's
 /// root hub, at most 7 (USB's tiers).
 pub fn parse_usb_port(p: &str) -> Option<(u32, &str)> {
@@ -498,8 +687,15 @@ impl VmConfig {
         }
         check_mac(&self.network.mac)?;
         self.check_usb()?;
-        if self.q35.is_none() {
-            bail!("{}: no [q35] settings", self.name);
+        self.check_host_disks()?;
+        match self.profile {
+            Profile::Q35X86_64 if self.q35.is_none() => {
+                bail!("{}: no [q35] settings", self.name)
+            }
+            Profile::VmappleArm64 if self.vmapple.is_none() => {
+                bail!("{}: no [vmapple] settings", self.name)
+            }
+            _ => {}
         }
         Ok(())
     }
@@ -521,6 +717,39 @@ impl VmConfig {
                 .any(|o| crate::usb::qemu_id(o) == crate::usb::qemu_id(u))
             {
                 bail!("{}: USB device {} is chosen twice", self.name, u.id);
+            }
+        }
+        Ok(())
+    }
+
+    /// Refuses host disks the VM cannot be given: more than the SATA ports its own disks leave
+    /// free ([`Q35::host_disk_ports`]), one chosen twice, and a file outside `/dev`.
+    fn check_host_disks(&self) -> Result<()> {
+        if let Some(q) = &self.q35 {
+            let n = q.host_disk_ports().len();
+            if self.host_disks.len() > n {
+                bail!(
+                    "{}: a VM takes {n} of the host's disks at most, on the SATA ports its own \
+                     disks leave free, not {}",
+                    self.name,
+                    self.host_disks.len()
+                );
+            }
+        }
+        for (i, d) in self.host_disks.iter().enumerate() {
+            if !d.path.starts_with("/dev") {
+                bail!(
+                    "{}: a disk of the host's is a file in /dev, not {}",
+                    self.name,
+                    d.path.display()
+                );
+            }
+            if self.host_disks[..i].iter().any(|o| o.path == d.path) {
+                bail!(
+                    "{}: the disk {} is chosen twice",
+                    self.name,
+                    d.path.display()
+                );
             }
         }
         Ok(())
@@ -699,13 +928,16 @@ impl Vm {
         &self.config.name
     }
 
-    /// `p` against the VM's directory, unless absolute.
+    /// `p` against the VM's directory, unless absolute, in the host's own form
+    /// ([`paths::native`]): on Windows the settings of a VM made before reims-ctl wrote its paths
+    /// there with `\` alone can name a file with `/` inside its path, as an installer reims-util
+    /// downloaded into `~\.local/share\reims-ctl\installers`.
     pub fn path(&self, p: &Path) -> PathBuf {
-        if p.is_absolute() {
+        paths::native(if p.is_absolute() {
             p.to_path_buf()
         } else {
             self.dir.join(p)
-        }
+        })
     }
 
     pub fn disk(&self) -> PathBuf {
@@ -736,7 +968,33 @@ impl Vm {
             v.extend([&q.opencore, &q.firmware_code, &q.firmware_vars].map(|p| self.path(p)));
             v.extend(q.installer.as_deref().map(|p| self.path(p)));
         }
+        if let Some(a) = &self.config.vmapple {
+            v.push(self.path(&a.aux));
+            v.push(self.aux_trimmed());
+            v.push(self.ambrosia_config());
+        }
         v
+    }
+
+    /// An arm64 VM's own configuration for Ambrosia, `config.cpio` beside its [`Vmapple::aux`]:
+    /// reims-restore writes it for a VM it restores, the patches that swap the guest's
+    /// LocalPolicy anchors for the project's, which reims-ctl adds to the bundle the VM boots with
+    /// ([`crate::prebuilt::ambrosia_bundle`]). A VM Virtualization.framework installed has none.
+    pub fn ambrosia_config(&self) -> PathBuf {
+        self.aux_trimmed().with_file_name("config.cpio")
+    }
+
+    /// An arm64 VM's auxiliary storage as QEMU attaches it: `<aux>.trimmed`, beside its
+    /// [`Vmapple::aux`], without its header ([`crate::runtime::trim_aux`]).
+    pub fn aux_trimmed(&self) -> PathBuf {
+        let aux = self
+            .config
+            .vmapple
+            .as_ref()
+            .map_or_else(|| PathBuf::from("aux.img"), |a| a.aux.clone());
+        let mut name = self.path(&aux).into_os_string();
+        name.push(".trimmed");
+        PathBuf::from(name)
     }
 
     /// The QMP socket ([`qmp_socket_in`] the runtime directory).
@@ -800,13 +1058,23 @@ pub struct Entry {
 }
 
 impl Registry {
+    /// The registry, each VM's directory in the host's own form ([`paths::native`]): on Windows a
+    /// reims-ctl from before it wrote its paths there with `\` alone recorded a new VM's directory
+    /// with `/` inside it (`C:\Users\me\.local/share\reims-ctl\vms\mac`), which every message
+    /// naming the directory or a file in it would show. The next save writes it in that form.
     pub fn load() -> Result<Registry> {
         let file = paths::registry_file();
-        match std::fs::read_to_string(&file) {
-            Ok(text) => toml::from_str(&text).with_context(|| format!("parse {}", file.display())),
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(Registry::default()),
-            Err(e) => Err(e).with_context(|| format!("read {}", file.display())),
+        let mut reg: Registry = match std::fs::read_to_string(&file) {
+            Ok(text) => {
+                toml::from_str(&text).with_context(|| format!("parse {}", file.display()))?
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Registry::default(),
+            Err(e) => return Err(e).with_context(|| format!("read {}", file.display())),
+        };
+        for e in &mut reg.vms {
+            e.dir = paths::native(std::mem::take(&mut e.dir));
         }
+        Ok(reg)
     }
 
     pub fn save(&self) -> Result<()> {
@@ -849,7 +1117,7 @@ impl Registry {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
 
     /// A resolution is the window's first size, `<width>x<height>`; reims-vgpu's window opens
@@ -1000,7 +1268,7 @@ mod tests {
         );
     }
 
-    fn x86_64_config() -> VmConfig {
+    pub(crate) fn x86_64_config() -> VmConfig {
         VmConfig {
             name: "t".into(),
             profile: Profile::Q35X86_64,
@@ -1036,9 +1304,69 @@ mod tests {
                 disk_controller: DiskController::Nvme,
                 disk_port: 3,
             }),
+            vmapple: None,
             extra_env: BTreeMap::from([("A".into(), "b".into())]),
             usb: vec![],
+            host_disks: vec![],
         }
+    }
+
+    /// The host's disks a VM is given are kept as `[[host_disk]]` tables, each once, by a file
+    /// in /dev, and no more than the SATA ports the VM's own disks leave free: OpenCore's 2, an
+    /// AHCI system disk's, and the installer's, attached or not.
+    #[test]
+    fn host_disks_are_checked_against_the_free_sata_ports() {
+        let mut c = x86_64_config();
+        let d = |p: &str| HostDiskChoice {
+            path: p.into(),
+            name: String::new(),
+        };
+        c.host_disks = vec![HostDiskChoice {
+            path: "/dev/disk/by-id/ata-WDC_WD40EFRX_1".into(),
+            name: "WDC WD40EFRX, 4 TB".into(),
+        }];
+        assert!(c.check().is_ok());
+        let text = toml::to_string_pretty(&c).unwrap();
+        assert_eq!(toml::from_str::<VmConfig>(&text).unwrap(), c);
+        assert!(
+            text.ends_with(
+                "\n[[host_disk]]\npath = \"/dev/disk/by-id/ata-WDC_WD40EFRX_1\"\n\
+                 name = \"WDC WD40EFRX, 4 TB\"\n"
+            ),
+            "{text}"
+        );
+        let refused = |c: &VmConfig| format!("{:#}", c.check().unwrap_err());
+        // On NVMe, with the installer on 4: ports 0, 1, 3 and 5.
+        let q = c.q35.clone().unwrap();
+        assert_eq!(q.host_disk_ports(), [0, 1, 3, 5]);
+        c.host_disks = (1..=5)
+            .map(|i| d(&format!("/dev/disk/by-id/ata-D_{i}")))
+            .collect();
+        assert!(
+            refused(&c).contains("4 of the host's disks at most"),
+            "{}",
+            refused(&c)
+        );
+        c.host_disks.pop();
+        assert!(c.check().is_ok());
+        // On SATA at 3: 0, 1 and 5; at 4, the installer goes to 5: 0, 1 and 3.
+        let sata = |port| Q35 {
+            disk_controller: DiskController::Ahci,
+            disk_port: port,
+            ..q.clone()
+        };
+        assert_eq!(sata(3).host_disk_ports(), [0, 1, 5]);
+        assert_eq!(sata(4).host_disk_ports(), [0, 1, 3]);
+        c.q35 = Some(sata(3));
+        assert!(
+            refused(&c).contains("3 of the host's disks at most"),
+            "{}",
+            refused(&c)
+        );
+        c.host_disks = vec![d("/dev/sdb"), d("/dev/sdb")];
+        assert!(refused(&c).contains("chosen twice"), "{}", refused(&c));
+        c.host_disks = vec![d("/home/u/disk.img")];
+        assert!(refused(&c).contains("a file in /dev"), "{}", refused(&c));
     }
 
     /// The USB devices a VM is given are kept as `[[usb]]` tables, checked as QEMU takes them:
@@ -1173,22 +1501,101 @@ mod tests {
             let q = toml::from_str::<VmConfig>(&named).unwrap().q35.unwrap();
             assert_eq!(q.disk_controller, d);
         }
+        let e = DiskController::parse("sata").unwrap_err().to_string();
+        assert!(e.contains("ahci, nvme or virtio"), "{e}");
     }
 
-    /// What an older reims-ctl saved for apple-gfx alone (video acceleration, the displays'
-    /// count, HiDPI and refresh rate) is read past, and left out of the next save.
+    /// What an older reims-ctl saved for apple-gfx alone (video acceleration, HiDPI and the
+    /// refresh rate) is read past, and left out of the next save. The displays' count it saved
+    /// (1 to 8) comes back as reims-vgpu's, one above 4 as 4, and is saved only above 1.
     #[test]
     fn apple_gfx_s_settings_are_read_past() {
         let c = x86_64_config();
         let text = toml::to_string_pretty(&c).unwrap();
-        let old = text.replace(
-            "[display]\n",
-            "video_acceleration = false\n\n[display]\ncount = 2\nhidpi = true\nrefresh = 120\n",
+        assert!(!text.contains("count"), "{text}");
+        for (saved, count) in [(1, 1), (2, 2), (3, 3), (4, 4), (5, 4), (8, 4)] {
+            let old = text.replace(
+                "[display]\n",
+                &format!(
+                    "video_acceleration = false\n\n[display]\ncount = {saved}\nhidpi = true\n\
+                     refresh = 120\n"
+                ),
+            );
+            assert_ne!(old, text);
+            let loaded = toml::from_str::<VmConfig>(&old).unwrap();
+            let mut want = c.clone();
+            want.display.count = count;
+            assert_eq!(loaded, want, "{saved}");
+            assert!(loaded.check().is_ok(), "{saved}");
+            let saved_again = toml::to_string_pretty(&loaded).unwrap();
+            if count == 1 {
+                assert_eq!(saved_again, text);
+            } else {
+                assert_eq!(
+                    saved_again,
+                    text.replace("[display]\n", &format!("[display]\ncount = {count}\n"))
+                );
+            }
+        }
+    }
+
+    /// A VM has 1 to 4 displays, the device's most; any other count saved by hand is refused.
+    #[test]
+    fn a_vm_has_1_to_4_displays() {
+        let mut c = x86_64_config();
+        for n in 1..=DISPLAYS_MAX {
+            c.display.count = n;
+            assert!(c.check().is_ok(), "{n}");
+            assert_eq!(c.display.qemu_displays(), (n > 1).then_some(n));
+            let text = toml::to_string_pretty(&c).unwrap();
+            assert_eq!(toml::from_str::<VmConfig>(&text).unwrap(), c);
+        }
+        let text = toml::to_string_pretty(&c).unwrap();
+        for bad in [0, 9, 100] {
+            let hand = text.replace("count = 4", &format!("count = {bad}"));
+            let loaded = toml::from_str::<VmConfig>(&hand).unwrap();
+            let e = format!("{:#}", loaded.check().unwrap_err());
+            assert!(e.contains("1 to 4 displays"), "{bad}: {e}");
+        }
+    }
+
+    /// VMware SVGA has one display: more are refused where they are given with it, and a count
+    /// kept from reims-vgpu waits unused there, as the resolution does.
+    #[test]
+    fn vmware_svga_has_one_display() {
+        let mut d = Display::default();
+        for g in Graphics::ALL {
+            assert!(d.check_on(g).is_ok(), "{g:?}");
+        }
+        d.count = 2;
+        assert!(d.check_on(Graphics::ReimsVgpu).is_ok());
+        let e = format!("{:#}", d.check_on(Graphics::VmwareSvga).unwrap_err());
+        assert!(e.contains("VMware SVGA has one display"), "{e}");
+        d.count = 0;
+        let e = format!("{:#}", d.check_on(Graphics::ReimsVgpu).unwrap_err());
+        assert!(e.contains("1 to 4 displays"), "{e}");
+        let mut c = x86_64_config();
+        c.display.count = 2;
+        c.graphics = Some(Graphics::VmwareSvga);
+        assert!(c.check().is_ok());
+    }
+
+    /// Capture input is saved only where it is not [`DEFAULT_CAPTURE`], so a VM whose settings
+    /// never chose follows the default, and the other value is saved and read back.
+    #[test]
+    fn capture_is_saved_only_off_the_default() {
+        let mut c = x86_64_config();
+        assert_eq!(c.display.capture, DEFAULT_CAPTURE);
+        let text = toml::to_string_pretty(&c).unwrap();
+        assert!(!text.contains("capture"), "{text}");
+        assert_eq!(toml::from_str::<VmConfig>(&text).unwrap(), c);
+        c.display.capture = !DEFAULT_CAPTURE;
+        let text = toml::to_string_pretty(&c).unwrap();
+        assert!(
+            text.contains(&format!("capture = {}", !DEFAULT_CAPTURE)),
+            "{text}"
         );
-        assert_ne!(old, text);
-        let loaded = toml::from_str::<VmConfig>(&old).unwrap();
-        assert_eq!(loaded, c);
-        assert_eq!(toml::to_string_pretty(&loaded).unwrap(), text);
+        assert_eq!(toml::from_str::<VmConfig>(&text).unwrap(), c);
     }
 
     /// A VM an earlier create saved with an SSH port of 0 has no forward, as `set --ssh-port 0`
@@ -1206,6 +1613,65 @@ mod tests {
         c.network.ssh_port = None;
         let none = toml::to_string_pretty(&c).unwrap();
         assert_eq!(toml::from_str::<VmConfig>(&none).unwrap(), c);
+    }
+
+    /// A VM a reims-ctl from before its paths on Windows had `\` alone made there: the registry
+    /// names its directory, and its settings its installer, with `/` inside the path, as that
+    /// reims-ctl joined `.local/share` in one part (`C:\Users\me\.local/share\reims-ctl\vms\old`).
+    /// On Windows both are read in Windows' own form, so the messages and QEMU's command that
+    /// name them, or a file in the directory, show `\` alone, and the registry's next save
+    /// writes the directory so; a QEMU started from the recorded directory still runs the VM.
+    /// Elsewhere a path is kept as recorded.
+    #[test]
+    fn a_vm_recorded_with_slashes_inside_is_named_in_the_host_s_form() {
+        use std::path::MAIN_SEPARATOR_STR as SEP;
+        let env = crate::testenv::Env::new("mixed-dir");
+        let data = format!("{}{SEP}.local/share{SEP}reims-ctl", env.root.display());
+        let dir = PathBuf::from(format!("{data}{SEP}vms{SEP}old"));
+        let installer = PathBuf::from(format!("{data}{SEP}installers{SEP}BaseSystem.img"));
+        std::fs::create_dir_all(&dir).unwrap();
+        let mut c = x86_64_config();
+        c.name = "old".into();
+        c.q35.as_mut().unwrap().installer = Some(installer.clone());
+        let old = Vm {
+            dir: dir.clone(),
+            config: c,
+        };
+        old.save().unwrap();
+        std::fs::create_dir_all(paths::config_dir()).unwrap();
+        std::fs::write(
+            paths::registry_file(),
+            format!(
+                "[[vm]]\nname = \"old\"\ndir = \"{}\"\n",
+                crate::testenv::toml_path(&dir)
+            ),
+        )
+        .unwrap();
+
+        // A QEMU that reims-ctl started from the recorded directory, which names its pid file so.
+        let mut qemu = crate::runtime::test_qemu(&pidfile_in(&dir), 30);
+        let reg = Registry::load().unwrap();
+        let vm = reg.open("old").unwrap();
+        let running = crate::runtime::running(&vm);
+        let _ = qemu.kill();
+        let _ = qemu.wait();
+        assert!(running, "{}", vm.pidfile().display());
+        let shown = |p: &Path| p.display().to_string();
+        if cfg!(windows) {
+            assert_eq!(shown(&vm.dir), shown(&dir).replace('/', "\\"));
+            let named = [reg.find("old").unwrap().dir.clone(), vm.qemu_log()];
+            for p in named.iter().chain(&vm.files()) {
+                assert!(!shown(p).contains('/'), "{}", shown(p));
+            }
+            let want = shown(&installer).replace('/', "\\");
+            assert!(vm.files().iter().any(|p| shown(p) == want), "{want}");
+            reg.save().unwrap();
+            let text = std::fs::read_to_string(paths::registry_file()).unwrap();
+            assert!(!text.contains('/'), "{text}");
+        } else {
+            assert_eq!(vm.dir, dir);
+            assert!(vm.files().contains(&installer));
+        }
     }
 
     /// A VM is an x86-64 one, with its [q35] settings; VMware SVGA is one of its devices.
@@ -1259,5 +1725,27 @@ mod tests {
             w[0].contains("reims-ctl set t --audio-backend none"),
             "{w:?}"
         );
+    }
+
+    /// An arm64 VM's ECID is saved as hex text, which TOML holds whole where its integers stop at
+    /// 2^63, and read from that, decimal text, or the integer earlier settings hold.
+    #[test]
+    fn an_ecid_past_tomls_integers_is_saved_as_text() {
+        let a = Vmapple {
+            aux: "aux.img".into(),
+            ecid: 13_981_697_631_839_962_497,
+        };
+        let text = toml::to_string(&a).unwrap();
+        assert_eq!(text, "aux = \"aux.img\"\necid = \"0xc208f7eafebdc581\"\n");
+        assert_eq!(toml::from_str::<Vmapple>(&text).unwrap(), a);
+        for ecid in ["\"13981697631839962497\"", "\"0xC208F7EAFEBDC581\""] {
+            let read: Vmapple =
+                toml::from_str(&format!("aux = \"aux.img\"\necid = {ecid}")).unwrap();
+            assert_eq!(read, a, "{ecid}");
+        }
+        let small: Vmapple =
+            toml::from_str("aux = \"aux.img\"\necid = 7075345111536996972").unwrap();
+        assert_eq!(small.ecid, 7_075_345_111_536_996_972);
+        assert!(toml::from_str::<Vmapple>("aux = \"a\"\necid = \"0xzz\"").is_err());
     }
 }

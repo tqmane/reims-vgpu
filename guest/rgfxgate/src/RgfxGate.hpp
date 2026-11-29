@@ -31,6 +31,12 @@ extern t_csfg_get_cdhash gCsfgGetCdhash;
 // the vnode write hooks admit only that write to the bundle path.
 extern volatile bool gInstalling;
 extern thread_t gInstallThread;
+// Cleared at the start of each install pass and set once the pass has
+// confirmed it is running on arm64's BaseSystem (RgfxGateInstall.cpp). The
+// Sandbox policy_syscall hook answers the rootless trust query for our bundle
+// only while this holds, so a full system, booted directly or reached by
+// FileVault's unlock, keeps the Sandbox policy's own answer (RgfxGateHooks.cpp).
+extern volatile bool gBaseSystemRoot;
 
 // True when the fileglob's cdhash is the embedded bundle executable's.
 bool cdhashIsOurs(void *fg, uint64_t offset);
@@ -38,9 +44,19 @@ bool cdhashIsOurs(void *fg, uint64_t offset);
 // Install all six kernel hooks atomically, or leave the gate disabled.
 bool installHooks();
 
+#if !defined(__arm64e__)
+// Where XNU took AVX-512 state from CPUID leaf 0xD while leaf 7 says the CPU
+// has none, promote every user thread to AVX-512 state at its first FP use,
+// and copy that state at CPUID's offsets where they are not Intel's
+// (RgfxGateXstate.cpp). Logs what it installed, or why nothing, to Graft's log.
+void installXstate();
+#endif
+
 // Run once at boot: wait for the Data volume, then install/replace the bundle
-// in kernel context if missing or different. No-op in the installer/Recovery.
-// It publishes the pass on IOResources as kInstallDoneKey: false from its start,
+// in kernel context if missing or different. No-op in x86-64's installer and
+// Recovery; in arm64's BaseSystem it installs into the temporary Data volume and
+// passes again on each Data volume the boot moves to (rgfx_pass.h).
+// It publishes each pass on IOResources as kInstallDoneKey: false from its start,
 // true once the pass has ended, on every path, so the accelerator registers
 // only for a bundle the pass has finished with (RgfxAccelerator.cpp, "the
 // bundle").
@@ -50,6 +66,14 @@ void startInstaller();
 // accelerator's kRgfxGateInstallDoneKey (RgfxBundlePaths.hpp), kept in step by
 // hand.
 static constexpr const char *kInstallDoneKey = "RgfxGateInstallDone";
+
+// The IOResources property arm64's watch publishes (rgfx_pass.h): from the end
+// of the BaseSystem's pass until the watch ends, the id of the root file system
+// the last pass ended under; false once the watch has ended. A boot that starts
+// in its full system has none. The accelerator holds a process's read of its
+// MetalPluginName while the property names a root other than the reader's
+// (RgfxBundlePaths.hpp, kRgfxGatePassRootKey, kept in step by hand).
+static constexpr const char *kPassRootKey = "RgfxGatePassRoot";
 
 // Rename `from` onto `to` below the vn_* MAC layer (RgfxGateInstall.cpp). With
 // swap, both must exist and are exchanged atomically (VFS_RENAME_SWAP);

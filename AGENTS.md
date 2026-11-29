@@ -22,8 +22,13 @@ drivers drive in x86-64 macOS guests:
 
 The guest's Metal bundle serialises its Metal calls onto the device's rings,
 and the library carries them out on the host's GPU, on the Vulkan platform
-(`crates/reims-vgpu-vulkan`), over metal2vulkan's Metal-shaped runtime: on
-Linux, and on a Mac over MoltenVK, a build for development and tests.
+(`crates/reims-vgpu-vulkan`), over metal2vulkan's Metal-shaped runtime,
+metal2vulkan-runtime, on Vulkan on Linux, Windows and macOS hosts: on a Mac over
+Mesa's KosmicKrisp from Homebrew's `mesa`, Vulkan rather than Metal, and
+not MoltenVK, which rt's floor refuses. x86-64 VMs run on Linux and Windows
+hosts, and arm64 VMs on Ambrosia
+under HVF on arm64 Macs, KVM on arm64 Linux and TCG on other hosts. Windows
+is tested on homelab-mac-mini-2018.
 The device's video decodes run on the host's VA-API or NVDEC.
 
 [README.md](README.md) says what the project is, and
@@ -36,7 +41,8 @@ conventions the code follows.
 
 **The codebase is its own reference.** Its unit tests record what it does.
 Every merge ends green: the merged tree passes what the tree before it
-passed. A change meant to alter behaviour changes the tests that hold the
+passed, except the Windows tests on the mini, which never hold a merge
+("Landing work"). A change meant to alter behaviour changes the tests that hold the
 old behaviour in the same commit, and the diff is reviewed with the change.
 
 ## Start here
@@ -55,16 +61,16 @@ The Makefile's header lists every target. README.md lists the requirements.
 | what | where |
 |---|---|
 | the Cargo workspace: seven crates and `xtask` | `Cargo.toml`, `crates/`, `xtask/` |
-| `reims-ctl`, the VM manager users run, and its installer | `crates/reims-ctl` (a workspace of its own, linking nothing of the library), `scripts/install-ctl.sh`; reims-util, which it runs to make an x86-64 VM's OpenCore image and download its installer, is pinned in `crates/reims-ctl/src/reims_util.rs` |
+| `reims-ctl`, the VM manager users run, and its installer | `crates/reims-ctl` (a workspace of its own, linking nothing of the library), `scripts/install-ctl.sh`, and on Windows `scripts/install.ps1`, which runs it in MSYS2's CLANG64 shell; reims-util, which it runs to make an x86-64 VM's OpenCore image and download its installer, is pinned in `crates/reims-ctl/src/reims_util.rs` |
 | the C API | `crates/reims-vgpu-c/include/reims_vgpu.h`, specified in [docs/api.md](docs/api.md) |
 | the device: its wire, rings and transport | `crates/reims-vgpu-graphics`, whose `include/reims_graphics_wire.h` the guest's kexts and the option ROM compile; its design and protocol are [docs/graphics-kext](docs/graphics-kext) |
 | the device over the platform: the Metal-call decoder, the display and its window, the host's read-back | `crates/reims-vgpu/src/graphics.rs` and `graphics/` |
 | the display's shaders | `crates/reims-vgpu-vulkan/src/gpu/shaders.metal` |
-| the Vulkan platform | `crates/reims-vgpu-vulkan`, over metal2vulkan's runtime, at the commit of its public repository `Cargo.toml` names; what its defaults trade against Metal's answers is [docs/accuracy-ledger.md](docs/accuracy-ledger.md) |
+| the Vulkan platform | `crates/reims-vgpu-vulkan`'s `RtPlatform` (`src/rt_platform.rs`, `src/rt_platform/`), over metal2vulkan's runtime, metal2vulkan-runtime, at the commit of its public repository `Cargo.toml` names; where its answers can differ from Metal's, and what it has not built or rt refuses, is [docs/accuracy-ledger.md](docs/accuracy-ledger.md) |
 | core: the platform traits, the runtime, raises and deaths, the guest's RAM, the testkit | `crates/reims-vgpu-vulkan/src/core.rs` and `core/`, the Vulkan crate's module `core`; the testkit is its `testkit` feature |
 | the Vulkan platform's metallibs, which a build off a Mac copies | `crates/reims-vgpu-vulkan/metallibs`, written on a Mac by `cargo xtask metallibs` (README.md, Building) |
 | a display's own window, and the register of what it does | `crates/reims-vgpu-window`, its `features.md` and its manual walk on macOS, `scripts/internal/walk_window_macos.sh`; the wiring is `crates/reims-vgpu/src/window.rs` |
-| the reims-graphics device's video on the host, on NVDEC or VA-API | `crates/reims-vgpu-video`, in modules: `core` (what the arms share: their runtime, locks, a guest surface's memory and bounded waits), `codec` (the codecs above the hardware), and on Linux `vaapi` and `nvidia` (the hardware's); its subcrate `conformance` is the test streams' readers and writers; the arms are reims-vgpu's `crates/reims-vgpu/src/graphics/{nvidia,vaapi,video_choice,video_host}.rs`, on the runtime in `crates/reims-vgpu/src/video/runtime.rs` |
+| the reims-graphics device's video on the host, on NVDEC or VA-API | `crates/reims-vgpu-video`, in modules: `core` (what the arms share: their runtime, locks, a guest surface's memory and bounded waits), `codec` (the codecs above the hardware), and on Linux `vaapi` and `nvidia` and on Windows `vaapi` (the hardware's); its subcrate `conformance` is the test streams' readers and writers; the arms are reims-vgpu's `crates/reims-vgpu/src/graphics/{nvidia,vaapi,video_choice,video_host}.rs`, on the runtime in `crates/reims-vgpu/src/video/runtime.rs` |
 | the video docs | [docs/video](docs/video): `devices.md` is what the device answers and what a decode does, `backends.md` the arms, the crate and the conformance suite (`crates/reims-vgpu-video/tools/h264-check.sh` and `hevc-check.sh`), `core.md`, `vaapi.md` and `nvidia.md` its modules, `bugs.md` what is wrong or put off |
 | the guest's kexts, loader and Metal bundle | `guest/`, the prebuilt set reims-ctl carries, `guest/prebuilt`, and the arm64e set Ambrosia's config bundle takes, `guest/prebuilt-arm64e` |
 | the dist tree QEMU links | `xtask/src/dist.rs` (`cargo xtask dist`) |
@@ -90,8 +96,14 @@ does. What the guest and the host observe is the contract, in its order:
   its rings' messages and events;
 - interrupts, and their order relative to guest-visible writes;
 - the display's frames, pixels, modes and the cursor;
-- GPU results: what the guest's Metal calls produce, Metal's answer the
-  reference;
+- GPU results: what documented Metal lets the guest observe, with Metal's
+  answer the reference. Arithmetic and value answers (float/half maths, NaN
+  bits, rounding, texel and colour conversion, filtering) are the device's
+  own, and an operation whose answer can differ from Metal's carries a
+  static note. Undocumented or undefined Metal behaviour is not emulated,
+  with one exception: behaviour that the guest's own frameworks
+  demonstrably rely on, shown by a guest-visible failure, counts as
+  observable. It is kept, with a replay snippet or test that pins it;
 - every value that reaches the guest: object IDs, GPU addresses, resource
   indices and numbering;
 - where a run dies or hangs.
@@ -114,14 +126,9 @@ header --check` keeps the committed header equal to cbindgen's output.
 ## Checking a change
 
 Run the checks a change can reach, and no others. Measured on the M3 Max on
-2026-11-07, the workspace's tests take 29 s of GPU time after their build
-(`cargo nextest run --workspace` with the tested features, 2415 tests).
-The test that faults a Mac's GPU on purpose and the one that holds the
-most of its memory are opt-in (`#[ignore]`): they fail the work of every
-process on the Mac, the desktop's included, so they run only for a change
-to what they test (`--run-ignored only`), and then first and alone
-(`.config/nextest.toml`, [docs/lessons.md](docs/lessons.md)). A GPU test
-can still fail beside GPU work or heavy load elsewhere on the host, and
+2026-11-20, the workspace's tests take 13 s of GPU time after their build
+(`cargo nextest run --workspace` with the tested features, 2260 tests). A
+GPU test can fail beside GPU work or heavy load elsewhere on the host, and
 passes run again alone.
 
 | the change touches | check it with |
@@ -130,9 +137,10 @@ passes run again alone.
 | what the Vulkan platform ends the process on, or what device info, GPU families or feature queries answer | the library's checks, and a cold boot of each guest the change can reach before it merges ("A boot is the only check", below) |
 | a `.metal` source of the Vulkan crate, `shaders.metal` among them | `cargo xtask metallibs` on a Mac, committing the metallibs it writes with the change; then the library's checks |
 | the video crate (`crates/reims-vgpu-video`), or its arms in `reims-vgpu` | `cargo xtask check` on a Mac; the Linux tests on a VA-API host and on an NVIDIA host; and, where the `vaapi` module's decoders change, the conformance suite on a VA-API host ("The video crates' checks", below) |
+| Windows-only code (`cfg(windows)` files) | `cargo xtask check` on the Mac or Linux, which clippy-checks the Windows target; and the crate's tests on homelab-mac-mini-2018, `scripts/internal/windows-tests.sh -p <crate>`: two potluck jobs there, the build, which starts from the mini's kept base build (`MINIBASE=0` builds from nothing), then the tests holding its UHD 630 (`--gpu 8086:3e9b`; the tests' job peaked at 14.7 to 20.7 GiB of commit charge, and reserves 26 GiB) |
 | `xtask/` | `cargo test -p xtask`, rustfmt and clippy on it |
-| `crates/reims-ctl` | `cargo test`, `cargo fmt --check` and `cargo clippy --all-targets` in it (`cargo xtask check` does not reach it); a change to the QEMU command it builds, or to `scripts/install-ctl.sh`, also needs an install and a VM boot on each host it touches |
-| `guest/` (kext, bundle, rgfxgate, loader) | `make -C guest test` on a Mac; a change to a source the sets are built from also needs `make -C guest prebuilt KDK=<KDK Extensions dir>` and `make -C guest prebuilt-arm64e`, committing `guest/prebuilt` and `guest/prebuilt-arm64e` with it (`make -C guest prebuilt-check`, which checks both, fails otherwise) |
+| `crates/reims-ctl` | `cargo test`, `cargo fmt --check`, `cargo clippy --all-targets`, and `cargo clippy --all-targets --target x86_64-pc-windows-gnullvm` on the Mac, in it (`cargo xtask check` does not reach it; the last is the one check that sees a break of its Windows build, and needs a MinGW C compiler for ring's build script: on the Mac, Homebrew's `mingw-w64`, with `CC_x86_64_pc_windows_gnullvm=x86_64-w64-mingw32-gcc` and `AR_x86_64_pc_windows_gnullvm=x86_64-w64-mingw32-ar`; a Linux host without that toolchain fails it); a change to the QEMU command it builds, or to `scripts/install-ctl.sh` or `scripts/install.ps1`, also needs an install and a VM boot on each host it touches |
+| `guest/` (kext, bundle, rgfxgate, loader) | `make -C guest test` on a Mac; a change to a source the sets are built from also needs `make -C guest prebuilt` and `make -C guest prebuilt-arm64e`, committing `guest/prebuilt` and `guest/prebuilt-arm64e` with it (`make -C guest prebuilt-check`, which checks both, fails otherwise) |
 | `firmware/`, the option ROM | build it (`make -C firmware`); a change not meant to alter what the guest's firmware sees keeps the ROM's bytes; a change to what `ReimsGraphics.rom` is built from (its sources, the Makefile, `crates/reims-vgpu-graphics/include/reims_graphics_wire.h`) also runs `make -C firmware prebuilt` on a Mac, committing the ROM and record it writes |
 | `firmware/ambrosia` | build it (`make -C firmware/ambrosia bundle`); a change to what it does with the device also needs an arm64 guest's boot on Ambrosia with the device and the module ([docs/qemu.md](docs/qemu.md), "arm64 guests") |
 | `vendor/qemu` | build it (`make qemu`) and realize the device paused (`-S`); a change to `hw/display/reims-graphics-pci.c`, or to what QEMU calls, also needs a VM boot ([docs/lessons.md](docs/lessons.md), [docs/qemu.md](docs/qemu.md)) |
@@ -239,9 +247,8 @@ Three tiers:
   - kache is a tool on the PATH, never Cargo's configured wrapper, so a host
     without it builds as before. Its host configuration is in
     [docs/development.md](docs/development.md), "Building through kache".
-- **Two full checks at once can exceed RAM** (one test holds 16 GiB of a
-  Mac's GPU memory), and their GPU tests compete for the GPU: run one at a
-  time on the host.
+- **Two full checks at once can exceed RAM**, and their GPU tests compete
+  for the GPU: run one at a time on the host.
 - **Set work aside with a WIP commit or a patch**, never `git stash`, whose
   list every worktree shares.
 - **Never initialise `vendor/qemu` inside a worktree** that shares the main
@@ -258,10 +265,21 @@ Three tiers:
   diff first) and its target directory. When a VM round ends, remove its
   disk clones and keep its logs. Never remove a worktree or cache someone
   else made.
-- **The metal2vulkan pin in `Cargo.toml` moves in batches**: to a newer
-  runtime commit once a set of changes has landed, or one the work waits
-  on, with one merge's checks for the move and what rides with it, never a
-  check per runtime commit.
+- **The metal2vulkan pin in `Cargo.toml` is an exact commit on
+  metal2vulkan's `development` branch**: never a branch name, a side
+  branch or a bundle of chosen commits. The commit is on the remote's
+  `development` before reims-vgpu's `development` is pushed. The pin moves
+  forward to a newer development commit in a merge batch of its own, with
+  one merge's checks for the move, never a check per runtime commit. A
+  regression a move brings is fixed forward on development, in metal2vulkan
+  or here. Holding, dropping or rolling back the pin never routes around it.
+- **The runtime's form is a rule**: GPU memory is the runtime's, with one
+  VkDevice per VM (the host process) and no page logs, and every byte on the
+  device is guest-writable, so the host trusts none it keeps there
+  ([docs/conventions.md](docs/conventions.md), "GPU memory is the
+  runtime's").
+  - lanes split by feature, never by vendor, and a check fans out one leg
+    per GPU kind at once.
 - **Decide what the rules decide.** A routine trade-off (a residual, an
   interim difference, where a death goes, the order of work) is decided from
   these rules and the docs, and reported with its reason. The owner decides
@@ -278,6 +296,11 @@ Three tiers:
   branch's merges.
 - When a batch fails, take the failing lane out and run the rest as the next
   batch; the lane rejoins once fixed.
+- **The Windows tests never hold a merge.** homelab-mac-mini-2018's UHD 630
+  is the one Windows GPU, so a batch whose other checks pass merges without
+  waiting for its Windows tests there. They run after the merge, and what
+  they find is fixed forward on the integration branch. No lane holds other
+  work for a slot on the mini.
 - Log each lane's finish and merge times in the checklist file. If a finished
   lane waits more than one pipeline run for its own run to start, fix the
   pipeline before starting more lanes.
@@ -309,8 +332,10 @@ Three tiers:
   test, which `features_md_guards_exist` keeps, or a manual check on a VM
   boot. Dropping or changing an entry is a deliberate change, made in its
   own commit that updates the file and says why.
-- **The Vulkan platform's rules** (guest memory in place, where stalls are
-  fixed, what is the runtime's, dependencies as released) are in
+- **The Vulkan platform's rules** (GPU memory is the runtime's, stalls are
+  fixed on the Vulkan side, speed comes from what every run gets, a
+  workaround for the OS or a driver lives in the runtime, what Metal does
+  is the runtime's to build, dependencies are used as released) are in
   [docs/conventions.md](docs/conventions.md).
 - **Never guess a name.** A field of a guest record or of a copy of a Metal
   struct whose meaning nothing states is `field_xx`, `xx` its byte offset in
@@ -320,17 +345,20 @@ Three tiers:
   the guest or host observes. They do not cite the earlier ports, which
   stay at their tags (`byte-exact-parity`, `rust-port-parity`,
   `native-parity`).
-- **Linux ships; the Mac builds arm64.** The library ships for Linux
-  alone, as `x86_64-unknown-linux-gnu`, built there. On a Mac it builds
-  over MoltenVK for development and tests, and every Rust binary built for
-  macOS is arm64 (`aarch64-apple-darwin`): rustc's arm64e target has no
-  pointer authentication, and its binaries crash before `main`
+- **Linux, Windows and macOS hosts; the Mac builds arm64.** The library
+  runs on Linux as `x86_64-unknown-linux-gnu` and on Windows as
+  `x86_64-pc-windows-gnullvm`, each built on its own host, Windows' under
+  MSYS2 CLANG64. On a Mac it runs over Mesa's KosmicKrisp from Homebrew's
+  `mesa`, not MoltenVK, and every Rust binary built for macOS is arm64
+  (`aarch64-apple-darwin`): rustc's arm64e target has no pointer
+  authentication, and its binaries crash before `main`
   (`rust-toolchain.toml`).
   `cargo xtask check` on a Mac also clippy-checks the Linux target, and, where
   Rosetta is installed, runs core's tests (the Vulkan crate's unit tests
   below `core::`) as `x86_64-apple-darwin`, for the x86-64 guest's 4 KiB
   pages and instructions; it skips them, saying so, where Rosetta is not.
-  No x86-64 macOS binary ships.
+  No x86-64 macOS binary ships. On the Mac and on Linux the check also
+  clippy-checks `x86_64-pc-windows-gnullvm`, the Windows target.
 - **Run `cargo xtask check` once before a branch that changes the library
   merges**, not before each commit (Checking a change).
 - **Stage explicit paths, and never commit build output.** Before each
@@ -404,8 +432,8 @@ Three tiers:
 
 ## GPU and VM discipline
 
-Some tests fault the GPU and crash processes on purpose, and the GPU
-watchdog corrupts concurrent work.
+Some tests crash processes on purpose, and the GPU watchdog corrupts
+concurrent work.
 
 - **A VM boot never overlaps GPU work.** No test boots a VM. A boot's
   potluck job holds the GPU it boots on ([docs/qemu.md](docs/qemu.md),

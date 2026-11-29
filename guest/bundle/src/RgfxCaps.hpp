@@ -101,6 +101,8 @@ enum RgfxSize {
 	kRgfxSizeArgumentBuffersSupport,
 	kRgfxSizeReadWriteTextureSupport,
 	kRgfxSizeSparseTileSizeInBytes,
+	// The host's compile threads: the device answers the guest's own count instead
+	// (rgfxConcurrentCompilationTaskCount), and reads nothing here.
 	kRgfxSizeMaximumConcurrentCompilationTaskCount,
 	kRgfxSizeLargestVertexAmplificationCount,
 	kRgfxSizeLargestRasterizationRateMapLayerCount,
@@ -209,6 +211,43 @@ std::string rgfxFamilyNameOf(const char *name);
 /// with the others (tools/gl_cases.m, measured: macOS 26.6.1 on an RTX 5080 host).
 std::string rgfxVendorNameOf(const char *name);
 
+/// The `name` an x86-64 guest's Metal device answers where the host names its GPU `hostName`
+/// (the device info's name, NUL-terminated): the kext's x86-64 name (rgfxX86Name,
+/// guest/kext/src/RgfxDeviceName.hpp), which the kext states as the GPU's `model` too. That is
+/// "AMD - " and the host's name with the vendor words "Intel" and "NVIDIA" taken out, in any
+/// case, each with a mark directly after it ("(R)", "(TM)", "®", "™") and then one space, on
+/// every type of GPU (integrated, discrete, virtual, CPU, other): "AMD - Iris(R) Xe Graphics
+/// (RPL-P)", "AMD - GeForce RTX 3090", "AMD - AMD Radeon 780M Graphics (RADV PHOENIX)". Every
+/// other byte of the host's name is kept, its spaces too. Where the host gave no name (an empty
+/// one, or no caps), or its name holds nothing else, "AMD - reims-graphics".
+///
+/// Apps' rules for a GPU's vendor read the name: a 3D modelling app's (read from its source)
+/// looks for "Intel", then "AMD", then "Apple" anywhere in it, and with none of them found takes
+/// the GPU as unknown. Under the host's own name, an RTX 3090 host's guest passed that app's
+/// minimum requirements and still listed only the CPU (walk m3-max-61607). The prefix gives every
+/// GPU the vendor of the x86 Macs' discrete GPUs, AMD's. Why no vendor word stays in the name
+/// (WindowServer's compositor and Intel's video pixel processor) is in RgfxDeviceName.hpp.
+std::string rgfxMetalNameOf(const char *hostName);
+
+/// The MTLDeviceSPI `vendorName` an x86-64 guest's Metal device answers where the host names its
+/// GPU `hostName`: the vendor of the name it answers (rgfxVendorNameOf of rgfxMetalNameOf), "AMD"
+/// on every host, so no answer of the device's names Intel or NVIDIA.
+std::string rgfxMetalVendorNameOf(const char *hostName);
+
+/// `maximumConcurrentCompilationTaskCount`: the guest's own logical processor count, its kernel's
+/// `hw.logicalcpu`, whatever `shouldMaximizeConcurrentCompilation` answers, in an x86-64 and an
+/// arm64 guest alike. A Mac answers by its own processors, so nothing of the host's (its cores,
+/// its compile threads, the blob's kRgfxSizeMaximumConcurrentCompilationTaskCount) reaches it.
+/// With `shouldMaximizeConcurrentCompilation` YES, both Macs measured answer their
+/// `hw.logicalcpu`: the M3 Max 16 (macOS 27.0.1, m3-max-64461), the 2019 MacBook Pro 12 on its AMD
+/// Radeon Pro 5300M and on its Intel UHD 630 (macOS 26.7.1, m3-max-64462). At NO, the one state
+/// where the two differ, the M3 Max answers its 16 and the MacBook Pro's GPUs answer 2. Nothing
+/// documented promises a smaller count at NO, so the device answers the wider count at both. Apps
+/// size their compile threads by it: a 3D modelling app's renderer starts max(2, count - 1)
+/// (read from its source), 7 in a guest of 8 processors, where the host's 4 held it to 3. 1 where
+/// the guest's kernel answers no count.
+uint64_t rgfxConcurrentCompilationTaskCount();
+
 /// `iosurfaceTextureAlignmentBytes` and `iosurfaceReadOnlyTextureAlignmentBytes`: 16, as Metal's
 /// devices answer the first (measured: the AMD 5300M, the Intel 630 and the M3 Max,
 /// docs/graphics-kext/dgpu-oracle.md) and the IOGPU base answered both, whatever the host's GPU
@@ -289,6 +328,11 @@ public:
 	uint64_t registryId() const { return m_info.registry_id; }
 	/// FEATURES_LO's low byte (RGFX_FEATURE_*), as the host wrote it; 0 from an older host.
 	uint8_t featuresLo() const { return m_valid ? m_info.features_lo : 0; }
+	/// Whether the host's GPU is an integrated one (the device info's `integrated`: its Vulkan
+	/// driver reports the device type INTEGRATED_GPU), as the host wrote it; no from an older
+	/// host, which wrote it as zero, and with no caps. Nothing in the bundle reads it: the Metal
+	/// name is the same for every type (rgfxMetalNameOf).
+	bool hostIntegrated() const { return m_valid && m_info.integrated != 0; }
 	/// Takes the kext's answer to the features call (kRgfxAccelMethodFeatures): `kr` its return,
 	/// 0 for success, and the `count` words it gave: the device's feature word, the kext's own and
 	/// the kext's selector map. True where it gave all three and the map is this bundle's

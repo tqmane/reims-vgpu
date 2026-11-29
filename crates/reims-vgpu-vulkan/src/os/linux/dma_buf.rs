@@ -1,4 +1,4 @@
-//! Dma-bufs of the pages behind a range the backing table resolves ([`super::files`]), for a
+//! Dma-bufs of the pages behind a range the backing table resolves ([`crate::os::files`]), for a
 //! device that imports no shared memory as host memory.
 //!
 //! RADV imports host memory as an amdgpu userptr, which Mesa asks for with
@@ -22,8 +22,8 @@
 //! (64) in one dma-buf, parameters of the `udmabuf` module only root can raise, and the library
 //! asks no one to. An import of a macOS 26 guest's boot took up to 16,201 runs of file pages
 //! (`docs/qemu.md`, "Linux hosts: AMD GPUs and udmabuf"), so a window is cut into chunks, each a
-//! dma-buf within the limits the host has now ([`limits`]), cut only where the runtime can bind
-//! the next ([`chunks`]); the runtime binds them in order behind one buffer.
+//! dma-buf within the limits the host has now ([`within_limits`]), cut only where the runtime can
+//! bind the next ([`chunks`]); the runtime binds them in order behind one buffer.
 //!
 //! **Costs** (measured on the same host, 2026-10-12): a udmabuf pins every page it takes,
 //! allocating those never touched (64 MiB of untouched memory in 18 ms), and keeps showing a page
@@ -31,20 +31,10 @@
 //! (RADV passes each in a list on every submit): 1,024 live imports cost 642 µs a submit, 4,096
 //! about 2.5 ms. So the fewest chunks are made, and an import goes with its buffer.
 //!
-//! **Groups.** Views of guest pages that no-copy buffers lie over are imported one each, so a
-//! process with many of them pays for each at every submission. The graphics device's surface
-//! worker gathers the views a process makes at once and hands them to [`group_views`]
-//! (`crate::core::platform::os::vm::HostVm::group_views`): their pages go into group dma-bufs
-//! ([`of_group`]), each as many views back to back as fit udmabuf's limits, and each view's place
-//! is registered ([`GROUPED`]) while its membership lives. The import source then answers a
-//! buffer's or a heap's request over a registered view's pages with that piece of the group's
-//! file ([`piece_of`], `super::import`'s `host_memory`), the file shared by its `Arc`, and the
-//! runtime imports the file once for all of them. A member's place goes as its view does, before
-//! the view is unmapped, so a view mapped later at its address is never answered with its pages;
-//! a request after it, or once the group's file is gone (a device's recovery asking again), is
-//! answered with a dma-buf of its own, as before. While any member's import lives, every member's
-//! pages stay pinned in the file and mapped in the device's import: a group holds at most
-//! [`GROUP_BYTES`], 64 MiB, whatever udmabuf takes.
+//! **Several pieces.** RADV binds each chunk of a sparse buffer as a GPU VA operation of its own,
+//! and amdgpu updates its page tables for each, at the bind and again at the release, besides
+//! the import's place in every submission's list ("Costs", above): another reason the fewest
+//! chunks are made.
 //!
 //! **The pages' size** (**measured** 2026-10-26, RADV of Mesa 26.2.4, raw Vulkan with no runtime
 //! between, kernels of our own reading 64 MiB and writing 64 MiB, the median GPU time of five in
@@ -60,26 +50,32 @@
 //!   pages by pointer did (3.1), against 5.3 over 4 KiB pages.
 //!
 //! So a dma-buf of huge pages helps the RX 7900 XTX as the pages themselves would, and the Radeon
-//! 780M only within a window of a few MiB. Whether guest RAM's memfd pages are huge is the
-//! host's: QEMU advises it on every RAM block (`MADV_HUGEPAGE`, `vendor/qemu/system/physmem.c`),
-//! which the kernel takes for shared memory only where
-//! `/sys/kernel/mm/transparent_hugepage/shmem_enabled` allows it (`advise` where these were
-//! measured), and the library sets nothing of the host's.
+//! 780M only within a window of a few MiB. QEMU puts guest RAM's memfd on huge pages (its advice
+//! and a collapse after the prealloc, `vendor/qemu/backends/hostmem.c`), and a udmabuf of them
+//! binds right on the Linux a VM on the device needs, 7.2 or later (reims-ctl's start check and
+//! the device's realize refuse an older one): 7.2 builds a udmabuf's table from its pages
+//! themselves (`sg_alloc_table_from_pages` in `get_sg_table`, upstream 5bf888673e0d, read from
+//! code). Linux 6.11 to 7.1 built it with an entry a base page that names a large folio's head
+//! page and the page's offset in it, past `PAGE_SIZE` (`sg_set_folio`), and amdgpu's import
+//! (`drm_prime_sg_to_dma_addr_array`, under dma-direct, as an AMD integrated GPU runs by default)
+//! binds an entry at a folio's page k to k + 1 pages, so the buffer's pages after the first lie
+//! on other pages: a macOS guest's kernel memory was overwritten so on a Radeon 890M with Linux
+//! 6.18.59 (issue 185).
 //!
 //! What udmabuf takes besides ([`Refusal`]): memfds sealed against shrinking (`F_SEAL_SHRINK`,
 //! which QEMU's `seal=on`, its default, sets, and [`super::vm::memfd`] sets on the library's own),
 //! at page offsets. The device node is the `kvm` group's on Ubuntu.
 
-use std::collections::BTreeMap;
 use std::fmt;
 use std::io;
 use std::os::fd::{AsRawFd as _, FromRawFd as _, OwnedFd};
+#[cfg(test)]
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Arc, OnceLock, Weak};
+use std::sync::{Arc, OnceLock};
 
+use crate::core::num::ToU64 as _;
 use crate::core::platform::os::vm::VmProt;
 use crate::core::sync::Mutex;
-use metal2vulkan_runtime::DmaBufChunk;
 
 use super::vm;
 use crate::os::files;
@@ -93,6 +89,13 @@ const CREATE_LIST: u64 = (1 << 30) | (8 << 16) | ((b'u' as u64) << 8) | 0x43;
 /// udmabuf's defaults, taken where the system shows no parameters.
 const DEFAULT_LIST_LIMIT: u64 = 1024;
 const DEFAULT_SIZE_LIMIT_MB: u64 = 64;
+
+/// A dma-buf of pages ([`of_pages`]): `length` bytes of `file`.
+#[derive(Debug)]
+pub(crate) struct DmaBufChunk {
+    pub(crate) file: Arc<OwnedFd>,
+    pub(crate) length: u64,
+}
 
 /// Why no dma-bufs were made of a range.
 #[derive(Debug)]
@@ -162,8 +165,91 @@ pub(crate) struct Limits {
     pub(crate) bytes: u64,
 }
 
+/// udmabuf's limits as the host has them, its defaults where it shows none: read from the module's
+/// parameters at most once a second ([`LIMITS`]), so they are the host's within a second of now,
+/// and read again at a refusal they may have caused ([`within_limits`]). Each read of the two
+/// parameters cost a texture over a no-copy buffer's pages about 9% of its making's CPU on a
+/// Radeon 780M (**measured** 2026-11-15, Geekbench 7.1.0's compute pass, 606 such textures). The
+/// tests read them so; the library reads them through [`within_limits`].
+#[cfg(test)]
+fn limits() -> Limits {
+    LIMITS.at(mono_now())
+}
+
+/// How long a read of udmabuf's limits stands, in nanoseconds (`limits`).
+const LIMITS_STAND_NS: u64 = 1_000_000_000;
+
+/// udmabuf's limits as last read from the host (`limits`).
+static LIMITS: KeptLimits = KeptLimits::new(host_limits);
+
+/// Limits read by `read` and kept for [`LIMITS_STAND_NS`] ([`within_limits`]).
+struct KeptLimits {
+    read: fn() -> Limits,
+    /// The limits last read, and when, on the monotonic clock ([`mono_now`]).
+    kept: Mutex<Option<(u64, Limits)>>,
+}
+
+impl KeptLimits {
+    const fn new(read: fn() -> Limits) -> KeptLimits {
+        KeptLimits {
+            read,
+            kept: Mutex::new(None),
+        }
+    }
+
+    /// The limits read less than [`LIMITS_STAND_NS`] before `now`, else read now.
+    fn at(&self, now: u64) -> Limits {
+        if let Some((read, limits)) = *self.kept.lock()
+            && now.saturating_sub(read) < LIMITS_STAND_NS
+        {
+            return limits;
+        }
+        self.read_now(now)
+    }
+
+    /// The limits read now, kept from `now`.
+    fn read_now(&self, now: u64) -> Limits {
+        let limits = (self.read)();
+        *self.kept.lock() = Some((now, limits));
+        limits
+    }
+}
+
+/// The monotonic clock now, in nanoseconds.
+fn mono_now() -> u64 {
+    use crate::core::platform::os::Clock as _;
+    super::clock::LinuxClock::new().now_mono().as_nanos()
+}
+
+/// `attempt` within udmabuf's limits, read through [`LIMITS`]; where they refuse it
+/// ([`Refusal::Limit`]), or the kernel does (it refuses a list past limits lowered since they were
+/// read), once more within the limits read from the host now, where those differ from the ones it
+/// was refused at: a limit raised or lowered while the process runs is taken at the first refusal
+/// it would change, as when every call read the host's limits.
+fn within_limits<T>(attempt: impl FnMut(Limits) -> Result<T, Refusal>) -> Result<T, Refusal> {
+    within(&LIMITS, mono_now(), attempt)
+}
+
+/// [`within_limits`] at `now`, of the limits `kept`.
+fn within<T>(
+    kept: &KeptLimits,
+    now: u64,
+    mut attempt: impl FnMut(Limits) -> Result<T, Refusal>,
+) -> Result<T, Refusal> {
+    let limits = kept.at(now);
+    let refused = match attempt(limits) {
+        Err(refused @ (Refusal::Limit { .. } | Refusal::Kernel(_))) => refused,
+        answered => return answered,
+    };
+    let host = kept.read_now(now);
+    if host == limits {
+        return Err(refused);
+    }
+    attempt(host)
+}
+
 /// udmabuf's limits as the host has them now, its defaults where it shows none.
-pub(super) fn limits() -> Limits {
+fn host_limits() -> Limits {
     let parameter = |name: &str, default: u64| {
         let path = format!("/sys/module/udmabuf/parameters/{name}");
         (std::fs::read_to_string(path).ok())
@@ -282,26 +368,37 @@ fn padded<F: Clone>(
 
 /// The runs of file pages behind the `length` bytes from `first`, whole pages, each resolved
 /// through the backing table, added to `runs` in order: one for each run of a file's pages that
-/// follow on, the one before included.
+/// follow on, the one before included. Refused with `runs` as they were where a byte has no file
+/// behind it.
+///
+/// The table's stretches are joined here as they are walked ([`files::each_stretch`]), a file's
+/// `Arc` cloned only for a run that starts: resolved as pieces first, each holding a clone, and
+/// joined after, the runs took 42% of the CPU of a texture's making over a no-copy buffer's pages
+/// on a Radeon 780M (**measured** 2026-11-15, Geekbench 7.1.0's compute pass).
 fn add_runs(runs: &mut Vec<Run<Arc<OwnedFd>>>, first: u64, length: u64) -> Result<(), Refusal> {
     let page = vm::page_size();
     debug_assert!(first.is_multiple_of(page) && length.is_multiple_of(page));
-    let resolved = files::pieces(first, length).ok_or(Refusal::Unresolved)?;
-    for piece in resolved {
-        let (backing, bytes) = (piece.backing, piece.length);
-        match runs.last_mut() {
-            Some(last)
-                if Arc::ptr_eq(&last.file, &backing.file)
-                    && last.offset + last.length == backing.offset =>
-            {
-                last.length += bytes;
-            }
-            _ => runs.push(Run {
-                file: backing.file,
-                offset: backing.offset,
-                length: bytes,
-            }),
+    let (count, last_length) = (runs.len(), runs.last().map(|r| r.length));
+    let resolved = files::each_stretch(first, length, |file, offset, bytes| {
+        if let Some(last) = runs.last_mut()
+            && Arc::ptr_eq(&last.file, file)
+            && last.offset + last.length == offset
+        {
+            last.length += bytes;
+            return;
         }
+        runs.push(Run {
+            file: Arc::clone(file),
+            offset,
+            length: bytes,
+        });
+    });
+    if !resolved {
+        runs.truncate(count);
+        if let (Some(run), Some(length)) = (runs.last_mut(), last_length) {
+            run.length = length;
+        }
+        return Err(Refusal::Unresolved);
     }
     Ok(())
 }
@@ -315,361 +412,123 @@ pub(crate) fn of_ranges(ranges: &[(u64, u64)]) -> Result<OwnedFd, Refusal> {
         add_runs(&mut runs, first, length)?;
     }
     let device = device()?;
-    let limits = limits();
     let bytes: u64 = ranges.iter().map(|&(_, length)| length).sum();
-    if runs.len() as u64 > limits.pieces || bytes > limits.bytes {
-        return Err(Refusal::Limit {
-            pieces: runs.len() as u64,
-            bytes,
-            granule: bytes,
-            limits,
-        });
-    }
-    create(device, &runs)
-}
-
-/// Whether one dma-buf takes the whole pages of the `length` bytes from `first`, as the runtime
-/// asks an import's source for a texture's own pages, at a granule of their length
-/// (`super::import`'s `host_memory`): refused, with udmabuf's limits named, where they are more
-/// runs of file pages, or more bytes, than one takes, and where the backing table resolves a byte
-/// to no file. It counts the runs as [`add_runs`] makes them, and makes nothing.
-pub(crate) fn fits_one(first: u64, length: u64) -> Result<(), Refusal> {
-    let page = vm::page_size();
-    let start = first & !(page - 1);
-    let end = first.saturating_add(length).next_multiple_of(page);
-    fits_one_of(std::slice::from_ref(&(start..end)))
-}
-
-/// Whether one dma-buf takes the pages of `ranges`, host addresses of whole pages, in order: the
-/// pages a texture over a view of them binds, as [`fits_one`] counts a view's, asked before the
-/// view is made. Refused as [`fits_one`] is; a run of file pages that goes on from one range into
-/// the next counts once, as [`add_runs`] makes it one.
-pub(crate) fn fits_one_of(ranges: &[std::ops::Range<u64>]) -> Result<(), Refusal> {
-    let mut pieces: u64 = 0;
-    let mut bytes: u64 = 0;
-    // The file and the offset past the last run's end.
-    let mut last: Option<(Arc<OwnedFd>, u64)> = None;
-    for range in ranges {
-        let length = range.end.saturating_sub(range.start);
-        let resolved = files::pieces(range.start, length).ok_or(Refusal::Unresolved)?;
-        for piece in resolved {
-            let follows = matches!(
-                &last,
-                Some((fd, end)) if Arc::ptr_eq(fd, &piece.backing.file)
-                    && *end == piece.backing.offset
-            );
-            if !follows {
-                pieces += 1;
-            }
-            let end = piece.backing.offset + piece.length;
-            last = Some((piece.backing.file, end));
+    within_limits(|limits| {
+        if runs.len() as u64 > limits.pieces || bytes > limits.bytes {
+            return Err(Refusal::Limit {
+                pieces: runs.len() as u64,
+                bytes,
+                granule: bytes,
+                limits,
+            });
         }
-        bytes = bytes.saturating_add(length);
+        create(device, &runs)
+    })
+}
+
+/// Whether one dma-buf takes the pages `pieces` show, in order, a view's: refused, with udmabuf's
+/// limits named, where they are more runs of file pages, or more bytes, than one takes. A run of
+/// file pages that goes on from one piece into the next counts once, as [`add_runs`] makes it
+/// one. Asked as the view is made (`super::vm`'s `map_view`).
+pub(crate) fn fits_view(pieces: &[files::Piece]) -> Result<(), Refusal> {
+    let mut runs: u64 = 0;
+    let mut bytes: u64 = 0;
+    // The last piece's file and the offset past its end.
+    let mut last: Option<(&Arc<OwnedFd>, u64)> = None;
+    for piece in pieces {
+        let follows = matches!(
+            last,
+            Some((fd, end)) if Arc::ptr_eq(fd, &piece.backing.file) && end == piece.backing.offset
+        );
+        if !follows {
+            runs += 1;
+        }
+        last = Some((&piece.backing.file, piece.backing.offset + piece.length));
+        bytes = bytes.saturating_add(piece.length);
     }
-    fits_pieces(pieces, bytes)
+    fits_pieces(runs, bytes)
 }
 
 /// Whether one dma-buf takes `pieces` pieces of `bytes` bytes in all, within udmabuf's limits as
-/// the host has them now, asked of pages that do not exist yet: refused as [`fits_one_of`] refuses
-/// pages past the limits.
-pub(crate) fn fits_pieces(pieces: u64, bytes: u64) -> Result<(), Refusal> {
-    let limits = limits();
-    if pieces > limits.pieces || bytes > limits.bytes {
-        return Err(Refusal::Limit {
-            pieces,
-            bytes,
-            granule: bytes,
-            limits,
-        });
-    }
-    Ok(())
+/// the host has them now: refused, with the limits named, past them.
+fn fits_pieces(pieces: u64, bytes: u64) -> Result<(), Refusal> {
+    within_limits(|limits| {
+        if pieces > limits.pieces || bytes > limits.bytes {
+            return Err(Refusal::Limit {
+                pieces,
+                bytes,
+                granule: bytes,
+                limits,
+            });
+        }
+        Ok(())
+    })
 }
 
 /// Dma-bufs of the `length` bytes from `first`, whole pages, each resolved through the backing
 /// table, which in order are those bytes ([`add_runs`]), cut into chunks within udmabuf's limits
 /// at multiples of `granule` from `first` (module docs).
 pub(crate) fn of_pages(first: u64, length: u64, granule: u64) -> Result<Vec<DmaBufChunk>, Refusal> {
+    of_pages_counted(first, length, granule).map(|(chunks, _)| chunks)
+}
+
+/// [`of_pages`], and the runs of file pages the chunks hold, the pad's among them.
+fn of_pages_counted(
+    first: u64,
+    length: u64,
+    granule: u64,
+) -> Result<(Vec<DmaBufChunk>, u64), Refusal> {
     let page = vm::page_size();
     let mut runs: Vec<Run<Arc<OwnedFd>>> = Vec::new();
     add_runs(&mut runs, first, length)?;
     let device = device()?;
-    let limits = limits();
     let granule = granule.max(page);
-    let refused = |runs: &[Run<Arc<OwnedFd>>]| Refusal::Limit {
-        pieces: runs.len() as u64,
-        bytes: length,
-        granule,
-        limits,
-    };
-    // The kernel's refusal of the pad's file, where it gave none ([`vm::memfd`]).
-    let no_file = std::cell::Cell::new(None);
-    let pad = |pad| match vm::memfd(pad) {
-        Ok(file) => Some(Run {
-            file,
-            offset: 0,
-            length: pad,
-        }),
-        Err(e) => {
-            no_file.set(Some(e));
-            None
-        }
-    };
-    let cut = padded(&mut runs, granule, limits, pad).ok_or_else(|| {
-        no_file
-            .take()
-            .map_or_else(|| refused(&runs), Refusal::NoFile)
-    })?;
-    let made = cut.iter().map(|chunk| {
-        let fd = create(device, chunk)?;
-        Ok(DmaBufChunk {
-            file: Arc::new(fd),
-            offset: 0,
-            length: chunk.iter().map(|r| r.length).sum(),
-        })
-    });
-    made.collect()
-}
-
-/// A group dma-buf ([`of_group`]): several members' pages back to back in one file, and where
-/// each member starts in it.
-#[derive(Debug)]
-pub(crate) struct Group {
-    /// The file every member's piece is of.
-    pub(crate) file: Arc<OwnedFd>,
-    /// The first byte of each member taken, in the order given, each a multiple of the group's
-    /// alignment: `offsets.len()` members were taken, the first that fit.
-    pub(crate) offsets: Vec<u64>,
-    /// The file's bytes.
-    pub(crate) length: u64,
-}
-
-/// One dma-buf of the pages of the first of `members` that fit in it, each member a first byte
-/// and a length (whole pages, resolved through the backing table as [`add_runs`] resolves them),
-/// in order: each member starts at a multiple of `align` (a multiple of the host page; the host
-/// page where less), and the bytes between two members are a file of zeros of the group's own,
-/// so the file holds no page of other memory. A group takes members while they fit `limits`
-/// (within udmabuf's as the host has them, [`limits`]), counting each member's runs apart (two
-/// members whose pages follow on in a file are two runs), and stops at the first member that
-/// does not fit or whose
-/// pages resolve to no file, leaving it and those after it to another group. Refused where the
-/// first member alone does not fit, where its pages resolve to no file, where `/dev/udmabuf` does
-/// not open, or where the kernel refuses the list. A gap whose file of zeros the kernel does not
-/// give ends the group before the member after it.
-pub(crate) fn of_group(
-    members: &[(u64, u64)],
-    align: u64,
-    limits: Limits,
-) -> Result<Group, Refusal> {
-    let page = vm::page_size();
-    let align = align.max(page);
-    debug_assert!(align.is_multiple_of(page));
-    let device = device()?;
-    let mut runs: Vec<Run<Arc<OwnedFd>>> = Vec::new();
-    let mut offsets = Vec::new();
-    let mut length: u64 = 0;
-    // The file of zeros the gaps between members take, made at the first gap: a gap is less than
-    // `align`.
-    let mut gaps: Option<Arc<OwnedFd>> = None;
-    for &(first, bytes) in members {
-        let start = length.next_multiple_of(align);
-        let mut member = Vec::new();
-        if start > length {
-            let file = match &gaps {
-                Some(file) => Arc::clone(file),
-                // The first member starts the file, at no gap: where the kernel gives no file for
-                // a later one's, the group ends before that member.
-                None => match vm::memfd(align - page) {
-                    Ok(file) => Arc::clone(gaps.insert(file)),
-                    Err(_) => break,
-                },
+    let resolved = runs.len();
+    within_limits(|limits| {
+        // A pad an attempt before this one added goes.
+        runs.truncate(resolved);
+        // Runs one dma-buf takes are one chunk of them all, as `chunks` cuts them, made of the
+        // runs themselves: a texture's pages, at a granule of their length, always are.
+        if !runs.is_empty() && resolved.to_u64() <= limits.pieces && length <= limits.bytes {
+            let chunk = DmaBufChunk {
+                file: Arc::new(create(device, &runs)?),
+                length,
             };
-            member.push(Run {
+            return Ok((vec![chunk], resolved.to_u64()));
+        }
+        let refused = |runs: &[Run<Arc<OwnedFd>>]| Refusal::Limit {
+            pieces: runs.len() as u64,
+            bytes: length,
+            granule,
+            limits,
+        };
+        // The kernel's refusal of the pad's file, where it gave none ([`vm::memfd`]).
+        let no_file = std::cell::Cell::new(None);
+        let pad = |pad| match vm::memfd(pad) {
+            Ok(file) => Some(Run {
                 file,
                 offset: 0,
-                length: start - length,
-            });
-        }
-        if let Err(refusal) = add_runs(&mut member, first, bytes) {
-            if offsets.is_empty() {
-                return Err(refusal);
-            }
-            break;
-        }
-        let pieces = (runs.len() + member.len()) as u64;
-        let end = start.saturating_add(bytes);
-        if pieces > limits.pieces || end > limits.bytes {
-            if offsets.is_empty() {
-                return Err(Refusal::Limit {
-                    pieces,
-                    bytes: end,
-                    granule: end,
-                    limits,
-                });
-            }
-            break;
-        }
-        runs.append(&mut member);
-        offsets.push(start);
-        length = end;
-    }
-    let file = Arc::new(create(device, &runs)?);
-    Ok(Group {
-        file,
-        offsets,
-        length,
-    })
-}
-
-/// The views [`group_views`] put in group dma-bufs whose membership lives ([`Membership`]), by
-/// first byte: what the import source answers a request over their pages with
-/// ([`piece_of`]).
-static GROUPED: Mutex<BTreeMap<u64, Grouped>> = Mutex::new(BTreeMap::new());
-
-/// A view in [`GROUPED`].
-#[derive(Debug)]
-struct Grouped {
-    /// The view's bytes.
-    length: u64,
-    /// Its group's file: the runtime's imports of it, and the caller of [`group_views`] until it
-    /// has made each member's import, hold it.
-    file: Weak<OwnedFd>,
-    /// Where the view's pages start in the file.
-    offset: u64,
-    /// Its membership's number, so a membership drops its own entry alone.
-    number: u64,
-}
-
-/// The largest alignment a request of the runtime's has asked a shared piece's offset to be a
-/// multiple of ([`asked_alignment`]), which each group's members start at, at least the host page.
-static ALIGNMENT: AtomicU64 = AtomicU64::new(0);
-
-/// A request of the runtime's asked for pieces at offsets that are multiples of `alignment`: the
-/// groups made from now on start their members at a multiple of it, at least.
-pub(crate) fn asked_alignment(alignment: u64) {
-    ALIGNMENT.fetch_max(alignment, Ordering::Relaxed);
-}
-
-/// A view's place in its group dma-buf ([`GROUPED`]), until it drops: the view's owner drops it
-/// before the view is unmapped, so a view mapped later at the same address is never answered with
-/// the old view's pages.
-#[derive(Debug)]
-pub(crate) struct Membership {
-    first: u64,
-    number: u64,
-}
-
-impl Drop for Membership {
-    fn drop(&mut self) {
-        let mut grouped = GROUPED.lock();
-        if grouped
-            .get(&self.first)
-            .is_some_and(|g| g.number == self.number)
-        {
-            grouped.remove(&self.first);
-        }
-    }
-}
-
-/// The most bytes one group dma-buf holds, whatever udmabuf takes: a member whose buffers went
-/// keeps its pages pinned and mapped in the device's import while another member's import lives,
-/// so a group's bytes bound what such members hold (`super::dma_buf`'s module docs, "Groups").
-/// udmabuf's default `size_limit_mb`, which CachyOS's 7.3 kernels raise to 2147483647 as they boot
-/// (`super::host_ram`'s module docs), where `list_limit` alone would let a group of large views
-/// grow to gigabytes.
-pub(crate) const GROUP_BYTES: u64 = 64 << 20;
-
-/// What one group dma-buf holds at most: udmabuf's limits as the host has them ([`limits`]), its
-/// bytes at most [`GROUP_BYTES`].
-pub(crate) fn group_limits() -> Limits {
-    let limits = limits();
-    Limits {
-        pieces: limits.pieces,
-        bytes: limits.bytes.min(GROUP_BYTES),
-    }
-}
-
-/// What [`group_views`] made: the group dma-bufs, which the caller holds until it has made each
-/// member's import, and each view's membership, `None` for a view left alone.
-pub(crate) type Groups = (Vec<Arc<OwnedFd>>, Vec<Option<Membership>>);
-
-/// Puts `views`, each a first byte and a length (whole pages of the library's views, mapped),
-/// into group dma-bufs ([`of_group`]), in order, each as many as fit, the members starting at the
-/// alignment the runtime's requests have asked for ([`asked_alignment`]), and registers each
-/// member's place ([`GROUPED`]). A view a group refuses as its first member (its pages past the
-/// limits alone, or resolving to no file) is left alone and the next starts a group, and a group
-/// that would take only its first member is not made: its import is made as before, a dma-buf
-/// of its own.
-pub(crate) fn group_views(views: &[(u64, u64)]) -> Groups {
-    group_views_at(views, ALIGNMENT.load(Ordering::Relaxed))
-}
-
-/// [`group_views`], the members starting at multiples of `align`, at least the host page.
-fn group_views_at(views: &[(u64, u64)], align: u64) -> Groups {
-    static NUMBER: AtomicU64 = AtomicU64::new(0);
-    let limits = group_limits();
-    let mut files = Vec::new();
-    let mut members: Vec<Option<Membership>> = views.iter().map(|_| None).collect();
-    let align = align.max(vm::page_size());
-    let mut at = 0;
-    while views.len() - at > 1 {
-        let group = match of_group(&views[at..], align, limits) {
-            Ok(group) => group,
-            Err(refusal) => {
-                log::debug!(
-                    "a view of {:#x} bytes at {:#x} starts no group dma-buf: {refusal}",
-                    views[at].1,
-                    views[at].0
-                );
-                at += 1;
-                continue;
+                length: pad,
+            }),
+            Err(e) => {
+                no_file.set(Some(e));
+                None
             }
         };
-        let taken = group.offsets.len();
-        if taken > 1 {
-            let mut grouped = GROUPED.lock();
-            for (i, &offset) in group.offsets.iter().enumerate() {
-                let (first, length) = views[at + i];
-                let number = NUMBER.fetch_add(1, Ordering::Relaxed);
-                let file = Arc::downgrade(&group.file);
-                grouped.insert(
-                    first,
-                    Grouped {
-                        length,
-                        file,
-                        offset,
-                        number,
-                    },
-                );
-                members[at + i] = Some(Membership { first, number });
-            }
-            drop(grouped);
-            log::debug!(
-                "{taken} views in a group dma-buf of {:#x} bytes, from the view at {:#x}",
-                group.length,
-                views[at].0
-            );
-            files.push(group.file);
-        }
-        at += taken;
-    }
-    (files, members)
-}
-
-/// The piece of a group dma-buf that holds the `length` bytes from `first` ([`GROUPED`]): its
-/// file and the bytes' offset in it, where they lie in one view whose membership lives, its file
-/// held still, and that offset is a multiple of `alignment`.
-pub(crate) fn piece_of(first: u64, length: u64, alignment: u64) -> Option<(Arc<OwnedFd>, u64)> {
-    let grouped = GROUPED.lock();
-    let (&base, view) = grouped.range(..=first).next_back()?;
-    let end = first.checked_add(length)?;
-    if end > base.saturating_add(view.length) {
-        return None;
-    }
-    let offset = view.offset + (first - base);
-    if !offset.is_multiple_of(alignment.max(1)) {
-        return None;
-    }
-    Some((view.file.upgrade()?, offset))
+        let cut = padded(&mut runs, granule, limits, pad).ok_or_else(|| {
+            no_file
+                .take()
+                .map_or_else(|| refused(&runs), Refusal::NoFile)
+        })?;
+        let made = cut.iter().map(|chunk| {
+            let fd = create(device, chunk)?;
+            Ok(DmaBufChunk {
+                file: Arc::new(fd),
+                length: chunk.iter().map(|r| r.length).sum(),
+            })
+        });
+        Ok((made.collect::<Result<_, _>>()?, runs.len().to_u64()))
+    })
 }
 
 /// One dma-buf of a view's pages ([`of_view`]): `length` bytes of the view from `at`, to map with
@@ -707,44 +566,45 @@ pub(crate) fn of_view(pieces: &[files::Piece]) -> Result<Vec<ViewBuf>, Refusal> 
         }
         writable.push(fd);
     }
-    let limits = limits();
     let page = vm::page_size();
-    let mut made = Vec::new();
-    let mut from = 0;
-    while from < pieces.len() {
-        // The pieces from `from` of one protection.
-        let prot = pieces[from].prot;
-        let to = (from..pieces.len())
-            .find(|&i| pieces[i].prot != prot)
-            .unwrap_or(pieces.len());
-        let runs: Vec<Run<Arc<OwnedFd>>> = pieces[from..to]
-            .iter()
-            .map(|p| Run {
-                file: Arc::clone(&p.backing.file),
-                offset: p.backing.offset,
-                length: p.length,
-            })
-            .collect();
-        let mut at = pieces[from].at;
-        let cut = chunks(&runs, page, limits).ok_or(Refusal::Limit {
-            pieces: runs.len() as u64,
-            bytes: runs.iter().map(|r| r.length).sum(),
-            granule: page,
-            limits,
-        })?;
-        for chunk in cut {
-            let length = chunk.iter().map(|r| r.length).sum();
-            made.push(ViewBuf {
-                fd: create(device, &chunk)?,
-                at,
-                length,
-                prot,
-            });
-            at += length;
+    within_limits(|limits| {
+        let mut made = Vec::new();
+        let mut from = 0;
+        while from < pieces.len() {
+            // The pieces from `from` of one protection.
+            let prot = pieces[from].prot;
+            let to = (from..pieces.len())
+                .find(|&i| pieces[i].prot != prot)
+                .unwrap_or(pieces.len());
+            let runs: Vec<Run<Arc<OwnedFd>>> = pieces[from..to]
+                .iter()
+                .map(|p| Run {
+                    file: Arc::clone(&p.backing.file),
+                    offset: p.backing.offset,
+                    length: p.length,
+                })
+                .collect();
+            let mut at = pieces[from].at;
+            let cut = chunks(&runs, page, limits).ok_or(Refusal::Limit {
+                pieces: runs.len() as u64,
+                bytes: runs.iter().map(|r| r.length).sum(),
+                granule: page,
+                limits,
+            })?;
+            for chunk in cut {
+                let length = chunk.iter().map(|r| r.length).sum();
+                made.push(ViewBuf {
+                    fd: create(device, &chunk)?,
+                    at,
+                    length,
+                    prot,
+                });
+                at += length;
+            }
+            from = to;
         }
-        from = to;
-    }
-    Ok(made)
+        Ok(made)
+    })
 }
 
 /// One dma-buf of `runs`, in order (`UDMABUF_CREATE_LIST`).
@@ -753,7 +613,8 @@ fn create(device: &OwnedFd, runs: &[Run<Arc<OwnedFd>>]) -> Result<OwnedFd, Refus
     // words: `flags` and `count`, then each `struct udmabuf_create_item`'s `memfd` and its
     // padding, `offset` and `size`.
     let count = u32::try_from(runs.len()).unwrap_or(u32::MAX);
-    let mut call = vec![u64::from(FLAGS_CLOEXEC) | (u64::from(count) << 32)];
+    let mut call = Vec::with_capacity(1 + 3 * runs.len());
+    call.push(u64::from(FLAGS_CLOEXEC) | (u64::from(count) << 32));
     for run in runs {
         let memfd = u32::try_from(run.file.as_raw_fd()).unwrap_or(u32::MAX);
         call.extend([u64::from(memfd), run.offset, run.length]);
@@ -763,13 +624,19 @@ fn create(device: &OwnedFd, runs: &[Run<Arc<OwnedFd>>]) -> Result<OwnedFd, Refus
     if made < 0 {
         return Err(Refusal::Kernel(io::Error::last_os_error()));
     }
+    #[cfg(test)]
+    MADE.fetch_add(1, Ordering::Relaxed);
     // SAFETY: the dma-buf the call just made, owned from here on.
     Ok(unsafe { OwnedFd::from_raw_fd(made) })
 }
 
+/// How many dma-bufs the process made ([`create`]), for tests that count them.
+#[cfg(test)]
+pub(super) static MADE: AtomicU64 = AtomicU64::new(0);
+
 #[cfg(test)]
 mod tests {
-    use crate::core::num::{ToU64 as _, ToUsize as _};
+    use crate::core::num::ToUsize as _;
     use crate::core::platform::os::vm::{HostAddr, HostVm as _};
 
     use super::*;
@@ -805,28 +672,6 @@ mod tests {
                 .read_volatile();
             libc::munmap(at, length);
             byte
-        }
-    }
-
-    /// Writes `byte` at `offset` of the dma-buf, through a mapping of it, as the GPU writes
-    /// through its import.
-    fn write_through(chunk: &DmaBufChunk, offset: u64, byte: u8) {
-        let length = usize::try_from(chunk.length).unwrap();
-        // SAFETY: a fresh shared mapping of the dma-buf, written once and unmapped.
-        unsafe {
-            let at = libc::mmap(
-                std::ptr::null_mut(),
-                length,
-                libc::PROT_READ | libc::PROT_WRITE,
-                libc::MAP_SHARED,
-                chunk.file.as_raw_fd(),
-                0,
-            );
-            assert_ne!(at, libc::MAP_FAILED);
-            (at.cast::<u8>())
-                .add(usize::try_from(offset).unwrap())
-                .write_volatile(byte);
-            libc::munmap(at, length);
         }
     }
 
@@ -993,45 +838,29 @@ mod tests {
         ));
     }
 
-    /// One dma-buf takes the pages of a list of ranges where they are no more runs of file pages
-    /// than its limit, counted as a dma-buf of them makes them: ranges whose pages follow on in
-    /// the file are one run, however they are cut, and every other page of a file one run each;
-    /// one more than the limit is refused with the count, and pages no file is behind are refused
-    /// as unresolved. It needs no udmabuf: it makes nothing
+    /// The runs of a range's file pages join as the table is walked, a range's first to the run
+    /// before it where its pages follow on in the file; a range a byte of which has no file behind
+    /// it adds none, and leaves the run it would have joined as it was. It needs no udmabuf
     #[test]
-    fn a_list_of_ranges_fits_one_dma_buf_by_its_runs_of_file_pages() {
+    fn runs_join_as_the_table_is_walked_and_a_refusal_adds_none() {
         let page = vm::page_size();
-        let limits = limits();
-        let base = vm::allocate_aliasable(8 * page).unwrap().addr().to_u64();
-        let following = [base..base + page, base + page..base + 3 * page];
-        assert!(fits_one_of(&following).is_ok());
-        assert!(fits_one_of(std::slice::from_ref(&(base..base + 3 * page))).is_ok());
-        let private = vm::anonymous(None, page, "a test's private page").unwrap();
+        let at = vm::allocate_aliasable(3 * page).unwrap().addr().to_u64();
+        let shape = |runs: &[Run<Arc<OwnedFd>>]| -> Vec<(u64, u64)> {
+            runs.iter().map(|r| (r.offset, r.length)).collect()
+        };
+        let mut runs = Vec::new();
+        add_runs(&mut runs, at, page).unwrap();
+        assert_eq!(runs.len(), 1);
+        let offset = runs[0].offset;
+        // The table forgets the third page: no file is behind it from now on.
+        files::forget(at + 2 * page, page);
         assert!(matches!(
-            fits_one_of(&[base..base + page, private..private + page]),
+            add_runs(&mut runs, at + page, 2 * page),
             Err(Refusal::Unresolved)
         ));
-        if limits.pieces > 1 << 16 {
-            eprintln!(
-                "skipped the limit: udmabuf takes {} pieces here",
-                limits.pieces
-            );
-            return;
-        }
-        // Every other page of a range, so no two pieces follow on in the file.
-        let count = limits.pieces + 1;
-        let at = vm::allocate_aliasable(2 * count * page)
-            .unwrap()
-            .addr()
-            .to_u64();
-        let apart: Vec<std::ops::Range<u64>> = (0..count)
-            .map(|i| at + 2 * i * page..at + (2 * i + 1) * page)
-            .collect();
-        assert!(fits_one_of(&apart[1..]).is_ok(), "as many as the limit");
-        match fits_one_of(&apart) {
-            Err(Refusal::Limit { pieces, .. }) => assert_eq!(pieces, count),
-            other => panic!("one past the limit: {other:?}"),
-        }
+        assert_eq!(shape(&runs), [(offset, page)]);
+        add_runs(&mut runs, at + page, page).unwrap();
+        assert_eq!(shape(&runs), [(offset, 2 * page)]);
     }
 
     /// A view of more scattered pages than one dma-buf may hold is made of several, in order,
@@ -1074,150 +903,10 @@ mod tests {
         }
     }
 
-    /// The limits the group tests make their dma-bufs within: udmabuf's defaults, whatever the
-    /// host's.
-    const LIMITS: Limits = Limits {
-        pieces: DEFAULT_LIST_LIMIT,
-        bytes: DEFAULT_SIZE_LIMIT_MB << 20,
-    };
-
-    /// The byte at `offset` of the group's file, read through a mapping of it.
-    fn read_group(group: &Group, offset: u64) -> u8 {
-        let chunk = DmaBufChunk {
-            file: Arc::clone(&group.file),
-            offset: 0,
-            length: group.length,
-        };
-        read_through(&chunk, offset)
-    }
-
-    /// A range of `pages` pages of memory the backing table resolves, each page's first byte
-    /// `0x40 + its index`.
-    fn marked(pages: u64) -> u64 {
-        let page = vm::page_size();
-        let at = vm::allocate_aliasable(pages * page)
-            .unwrap()
-            .addr()
-            .to_u64();
-        for i in 0..pages {
-            // SAFETY: the range just allocated, read and write.
-            unsafe {
-                vm::ptr(at + i * page)
-                    .cast::<u8>()
-                    .write_volatile(0x40 + i as u8)
-            };
-        }
-        at
-    }
-
-    /// A group dma-buf holds its members' pages back to back, in the order given, each where its
-    /// offset says, and they are the members' pages, not a copy: a write through the file shows
-    /// in the member's memory
-    #[test]
-    fn a_group_dma_buf_holds_its_members_pages_back_to_back() {
-        if !udmabuf() {
-            return;
-        }
-        let page = vm::page_size();
-        let at = marked(6);
-        let members = [(at + page, 2 * page), (at + 4 * page, page), (at, page)];
-        let group = of_group(&members, page, LIMITS).unwrap();
-        assert_eq!(group.offsets, [0, 2 * page, 3 * page]);
-        assert_eq!(group.length, 4 * page);
-        let read: Vec<u8> = (0..4).map(|i| read_group(&group, i * page)).collect();
-        assert_eq!(read, [0x41, 0x42, 0x44, 0x40]);
-        let chunk = DmaBufChunk {
-            file: Arc::clone(&group.file),
-            offset: 0,
-            length: group.length,
-        };
-        write_through(&chunk, 2 * page + 7, 0x5a);
-        // SAFETY: the range `marked` allocated, readable.
-        let shown = unsafe { vm::ptr(at + 4 * page + 7).cast::<u8>().read_volatile() };
-        assert_eq!(shown, 0x5a, "the member's own page");
-    }
-
-    /// Each member of a group starts at a multiple of the group's alignment, and the bytes
-    /// between two members read zeros, of a file of the group's own
-    #[test]
-    fn a_groups_members_start_at_its_alignment() {
-        if !udmabuf() {
-            return;
-        }
-        let page = vm::page_size();
-        let at = marked(3);
-        let members = [(at, page), (at + page, 2 * page)];
-        let group = of_group(&members, 4 * page, LIMITS).unwrap();
-        assert_eq!(group.offsets, [0, 4 * page]);
-        assert_eq!(group.length, 6 * page);
-        assert_eq!(read_group(&group, 0), 0x40);
-        for gap in 1..4 {
-            assert_eq!(read_group(&group, gap * page), 0, "the gap's page {gap}");
-        }
-        assert_eq!(read_group(&group, 4 * page), 0x41);
-        assert_eq!(read_group(&group, 5 * page), 0x42);
-    }
-
-    /// A group takes members while they fit one dma-buf: the first member past the limits, its
-    /// bytes or its runs, or whose pages no file is behind, ends it, and is left with those after
-    /// it; a first member that does not fit alone, or resolves to no file, is refused. With limits
-    /// of the test's own, udmabuf's defaults, so it holds whatever the host's are
-    #[test]
-    fn a_group_ends_at_the_first_member_that_does_not_fit() {
-        if !udmabuf() {
-            return;
-        }
-        let page = vm::page_size();
-        let at = marked(4);
-        // The whole of the limit and a page, untouched: the backing table resolves it, and only a
-        // group made of it would pin its pages.
-        let large = vm::allocate_aliasable(LIMITS.bytes + page)
-            .unwrap()
-            .addr()
-            .to_u64();
-        let group = of_group(
-            &[(at, page), (large, LIMITS.bytes), (at + page, page)],
-            page,
-            LIMITS,
-        )
-        .unwrap();
-        assert_eq!(group.offsets, [0], "the second is past the bytes");
-        assert_eq!(group.length, page);
-        assert!(matches!(
-            of_group(&[(large, LIMITS.bytes + page)], page, LIMITS),
-            Err(Refusal::Limit { .. })
-        ));
-        // Three runs apart, at two runs a dma-buf.
-        let two = Limits {
-            pieces: 2,
-            ..LIMITS
-        };
-        let apart = [(at, page), (at + 2 * page, page), (at + 3 * page, page)];
-        let group = of_group(&apart, page, two).unwrap();
-        assert_eq!(group.offsets, [0, page], "the third is past the runs");
-        let private = vm::anonymous(None, page, "a test's private page").unwrap();
-        let group = of_group(
-            &[(at, page), (private, page), (at + page, page)],
-            page,
-            LIMITS,
-        )
-        .unwrap();
-        assert_eq!(
-            group.offsets,
-            [0],
-            "a member no file is behind ends the group"
-        );
-        assert!(matches!(
-            of_group(&[(private, page), (at, page)], page, LIMITS),
-            Err(Refusal::Unresolved)
-        ));
-    }
-
     /// udmabuf's limits are read from the module's parameters where the host shows them, and
-    /// are its defaults where it does not; a group dma-buf takes them, its bytes at most
-    /// [`GROUP_BYTES`]
+    /// are its defaults where it does not
     #[test]
-    fn the_limits_are_the_hosts_and_a_groups_bytes_at_most_64_mib() {
+    fn the_limits_are_the_hosts() {
         let read = |name: &str| {
             std::fs::read_to_string(format!("/sys/module/udmabuf/parameters/{name}"))
                 .ok()
@@ -1228,103 +917,308 @@ mod tests {
             bytes: read("size_limit_mb").unwrap_or(DEFAULT_SIZE_LIMIT_MB) << 20,
         };
         assert_eq!(limits(), expected);
-        let group = group_limits();
-        assert_eq!(group.pieces, expected.pieces);
-        assert_eq!(group.bytes, expected.bytes.min(64 << 20));
     }
 
-    /// Grouped views are answered with their pieces of one group dma-buf while their memberships
-    /// live and the file is held: the same file for each, each view at its offset, a part of a
-    /// view at its offset there, which holds the view's own pages, and none at an offset that is
-    /// not a multiple of the alignment asked, nor past a view's end. A view whose membership
-    /// went, and every view once the group's file is let go of (a device's recovery asking
-    /// again after the imports went), is answered by no piece, so its pages take a dma-buf of
-    /// their own, as before
+    /// The limits are read from the host at most once a second: a read less than a second after
+    /// the last answers the limits kept, one a second or more after it reads the host again
     #[test]
-    fn grouped_views_are_answered_with_their_pieces_while_their_group_lives() {
-        if !udmabuf() {
-            return;
+    fn the_limits_are_read_at_most_once_a_second() {
+        static READS: AtomicU64 = AtomicU64::new(0);
+        fn read() -> Limits {
+            let reads = READS.fetch_add(1, Ordering::Relaxed) + 1;
+            Limits {
+                pieces: reads,
+                bytes: 0x10000,
+            }
         }
-        let page = vm::page_size();
-        let at = marked(6);
-        let views = [(at, 2 * page), (at + 3 * page, page), (at + 5 * page, page)];
-        let (files, members) = group_views_at(&views, page);
-        assert_eq!(files.len(), 1, "one group");
-        assert!(members.iter().all(Option::is_some), "each view a member");
-        let pieces: Vec<(Arc<OwnedFd>, u64)> = (views.iter())
-            .map(|&(first, length)| piece_of(first, length, page).expect("a piece"))
-            .collect();
-        assert!(pieces.iter().all(|(f, _)| Arc::ptr_eq(f, &files[0])));
-        let offsets: Vec<u64> = pieces.iter().map(|p| p.1).collect();
-        assert_eq!(offsets, [0, 2 * page, 3 * page]);
-        let group = Group {
-            file: Arc::clone(&files[0]),
-            offsets: offsets.clone(),
-            length: 4 * page,
+        let kept = KeptLimits::new(read);
+        let t0 = 5_000_000_000;
+        assert_eq!(kept.at(t0).pieces, 1);
+        assert_eq!(kept.at(t0 + LIMITS_STAND_NS - 1).pieces, 1);
+        assert_eq!(READS.load(Ordering::Relaxed), 1);
+        assert_eq!(kept.at(t0 + LIMITS_STAND_NS).pieces, 2);
+        assert_eq!(kept.at(t0 + LIMITS_STAND_NS + 1).pieces, 2);
+        assert_eq!(READS.load(Ordering::Relaxed), 2);
+    }
+
+    /// A refusal at the limits kept tries once more at the host's limits read now, where they
+    /// changed since: a list limit raised within the second is taken at the first refusal it
+    /// changes, and so is one lowered, which the kernel refuses a list past. Where the host's
+    /// limits are those it was refused at, and for a refusal not of the limits, the refusal
+    /// stands after one attempt
+    #[test]
+    fn a_refusal_at_the_limits_kept_tries_again_at_the_hosts() {
+        static HOST: AtomicU64 = AtomicU64::new(2);
+        static READS: AtomicU64 = AtomicU64::new(0);
+        fn read() -> Limits {
+            READS.fetch_add(1, Ordering::Relaxed);
+            Limits {
+                pieces: HOST.load(Ordering::Relaxed),
+                bytes: 0x10_0000,
+            }
+        }
+        let kept = KeptLimits::new(read);
+        let now = 1;
+        let tries = std::cell::Cell::new(0);
+        // Three pieces, past a list limit of 2; a list the kernel refuses past the host's limit.
+        let three = |limits: Limits| {
+            tries.set(tries.get() + 1);
+            if limits.pieces > HOST.load(Ordering::Relaxed) {
+                return Err(Refusal::Kernel(io::Error::from_raw_os_error(libc::EINVAL)));
+            }
+            if limits.pieces < 3 {
+                return Err(Refusal::Limit {
+                    pieces: 3,
+                    bytes: 0x3000,
+                    granule: 0x3000,
+                    limits,
+                });
+            }
+            Ok(limits.pieces)
         };
-        assert_eq!(read_group(&group, 2 * page), 0x43, "the second view's page");
-        // A part of the first view, and its alignment.
-        let (file, offset) = piece_of(at + page, page, page).expect("a part's piece");
-        assert!(Arc::ptr_eq(&file, &files[0]));
-        assert_eq!(offset, page);
-        assert!(
-            piece_of(at + page, page, 2 * page).is_none(),
-            "not a multiple of 2 pages"
-        );
-        assert!(
-            piece_of(at + page, 2 * page, page).is_none(),
-            "past the view's end"
-        );
-        // Asked again, as at a recovery, while the group lives: the same piece.
-        let again = piece_of(views[1].0, views[1].1, page).expect("a piece again");
-        assert!(Arc::ptr_eq(&again.0, &files[0]));
-        assert_eq!(again.1, 2 * page);
-        drop(again);
-        // A membership gone: none for that view.
-        let mut members = members;
-        members[0] = None;
-        assert!(
-            piece_of(views[0].0, views[0].1, page).is_none(),
-            "its membership went"
-        );
-        assert!(piece_of(views[2].0, views[2].1, page).is_some());
-        // The group's file let go of: none for any, though their memberships live.
-        drop((pieces, file, group, files));
-        assert!(
-            piece_of(views[1].0, views[1].1, page).is_none(),
-            "the file went"
-        );
-        assert!(
-            piece_of(views[2].0, views[2].1, page).is_none(),
-            "the file went"
-        );
-        drop(members);
+        // The host's limits, read now, refuse it: one attempt.
+        assert!(matches!(
+            within(&kept, now, three),
+            Err(Refusal::Limit { .. })
+        ));
+        assert_eq!((tries.replace(0), READS.load(Ordering::Relaxed)), (1, 2));
+        // Raised within the second: refused at the kept 2, taken at the host's 4.
+        HOST.store(4, Ordering::Relaxed);
+        assert_eq!(within(&kept, now, three).unwrap(), 4);
+        assert_eq!(tries.replace(0), 2);
+        assert_eq!(within(&kept, now, three).unwrap(), 4);
+        assert_eq!(tries.replace(0), 1);
+        // Lowered within the second, below what it needs: the kernel refuses the list made at the
+        // kept 4, and the host's 1 refuses it.
+        HOST.store(1, Ordering::Relaxed);
+        assert!(matches!(
+            within(&kept, now, three),
+            Err(Refusal::Limit { .. })
+        ));
+        assert_eq!(tries.replace(0), 2);
+        // A refusal not of the limits reads nothing.
+        let reads = READS.load(Ordering::Relaxed);
+        let unresolved = |_: Limits| -> Result<(), Refusal> { Err(Refusal::Unresolved) };
+        assert!(matches!(
+            within(&kept, now, unresolved),
+            Err(Refusal::Unresolved)
+        ));
+        assert_eq!(READS.load(Ordering::Relaxed), reads);
     }
 
-    /// A group's members start at the alignment asked; a view a group cannot start with (its
-    /// pages resolving to no file) is left alone and the next starts the group; and a group that
-    /// would take one view alone is not made
+    /// A range of the guest's RAM for a test: a memfd of `pages` pages mapped shared, each page's
+    /// first byte its number (modulo 256), and registered as the guest's RAM while it lives.
+    struct TestRam {
+        at: u64,
+        length: u64,
+        file: Arc<OwnedFd>,
+        _registration: files::Registration,
+    }
+
+    impl TestRam {
+        fn new(pages: u64) -> TestRam {
+            let page = vm::page_size();
+            let length = pages * page;
+            let file = vm::memfd(length).unwrap();
+            // SAFETY: a fresh shared mapping of the file, unmapped as the range drops.
+            let start = unsafe {
+                libc::mmap(
+                    std::ptr::null_mut(),
+                    length.to_usize(),
+                    libc::PROT_READ | libc::PROT_WRITE,
+                    libc::MAP_SHARED,
+                    file.as_raw_fd(),
+                    0,
+                )
+            };
+            assert_ne!(start, libc::MAP_FAILED);
+            let at = start.addr().to_u64();
+            for i in 0..pages {
+                // SAFETY: a page of the mapping above.
+                unsafe { vm::ptr(at + i * page).cast::<u8>().write_volatile(i as u8) };
+            }
+            let backing = files::Backing {
+                file: Arc::clone(&file),
+                offset: 0,
+            };
+            let registration = files::Registration::guest_ram(at, length, backing);
+            TestRam {
+                at,
+                length,
+                file,
+                _registration: registration,
+            }
+        }
+    }
+
+    impl Drop for TestRam {
+        fn drop(&mut self) {
+            // SAFETY: the mapping `new` made.
+            unsafe { libc::munmap(vm::ptr(self.at), self.length.to_usize()) };
+        }
+    }
+
+    /// A view of [`TestRam`] pages for a test: its runs, each a RAM, its first page and its
+    /// pages, mapped shared one after another from the RAM's files and registered as showing them
+    /// while it lives, or recorded as one view's runs, as the library's views of the guest's pages
+    /// are.
+    struct TestView {
+        at: u64,
+        length: u64,
+        registrations: Vec<files::Registration>,
+        recorded: bool,
+    }
+
+    impl TestView {
+        fn new(runs: &[(&TestRam, u64, u64)]) -> TestView {
+            TestView::made(runs, false)
+        }
+
+        fn made(runs: &[(&TestRam, u64, u64)], recorded: bool) -> TestView {
+            let page = vm::page_size();
+            let length: u64 = runs.iter().map(|&(_, _, n)| n * page).sum();
+            // SAFETY: a fresh reservation, which the runs are mapped over and the view unmaps.
+            let start = unsafe {
+                libc::mmap(
+                    std::ptr::null_mut(),
+                    length.to_usize(),
+                    libc::PROT_NONE,
+                    libc::MAP_PRIVATE | libc::MAP_ANONYMOUS,
+                    -1,
+                    0,
+                )
+            };
+            assert_ne!(start, libc::MAP_FAILED);
+            let at = start.addr().to_u64();
+            let mut registrations = Vec::new();
+            let mut pieces = Vec::new();
+            let mut to = at;
+            for &(ram, first, n) in runs {
+                // SAFETY: a shared mapping of the RAM's file over the view's own reservation.
+                let mapped = unsafe {
+                    libc::mmap(
+                        vm::ptr(to),
+                        (n * page).to_usize(),
+                        libc::PROT_READ | libc::PROT_WRITE,
+                        libc::MAP_SHARED | libc::MAP_FIXED,
+                        ram.file.as_raw_fd(),
+                        libc::off_t::try_from(first * page).unwrap(),
+                    )
+                };
+                assert_eq!(mapped.addr().to_u64(), to);
+                let backing = files::Backing {
+                    file: Arc::clone(&ram.file),
+                    offset: first * page,
+                };
+                match recorded {
+                    true => pieces.push(files::Piece {
+                        at: to - at,
+                        length: n * page,
+                        backing,
+                        prot: VmProt::READ | VmProt::WRITE,
+                    }),
+                    false => registrations.push(files::Registration::new(to, n * page, backing)),
+                }
+                to += n * page;
+            }
+            if recorded {
+                files::record_pieces(at, pieces);
+            }
+            TestView {
+                at,
+                length,
+                registrations,
+                recorded,
+            }
+        }
+    }
+
+    impl Drop for TestView {
+        fn drop(&mut self) {
+            // Its registrations, or its runs, go before its pages are unmapped.
+            self.registrations.clear();
+            if self.recorded {
+                files::forget(self.at, self.length);
+            }
+            // SAFETY: the mapping `new` made.
+            unsafe { libc::munmap(vm::ptr(self.at), self.length.to_usize()) };
+        }
+    }
+
+    /// A buffer's or heap's pages in several runs, of one file or of several, take one dma-buf of
+    /// their own, one list of their runs (`UDMABUF_CREATE_LIST` takes runs of several memfds) at
+    /// offset 0, whatever the granule a split would take, which shows the pages in their order:
+    /// the runtime binds a plain buffer to it, with no sparse binding. So does one run across a
+    /// region's end (module docs, "Regions")
     #[test]
-    fn views_no_group_takes_are_left_alone() {
+    fn pages_in_several_runs_take_one_dma_buf_of_their_own() {
         if !udmabuf() {
             return;
         }
         let page = vm::page_size();
-        let at = marked(4);
-        let (files, members) = group_views_at(&[(at, page), (at + 2 * page, page)], 4 * page);
-        assert_eq!(files.len(), 1);
-        assert!(members.iter().all(Option::is_some));
-        assert_eq!(piece_of(at + 2 * page, page, 4 * page).unwrap().1, 4 * page);
-        drop((files, members));
-        let private = vm::anonymous(None, page, "a test's private page").unwrap();
-        let views = [(private, page), (at, page), (at + page, page)];
-        let (files, members) = group_views_at(&views, page);
-        assert_eq!(files.len(), 1);
-        assert!(members[0].is_none(), "no file behind it: alone");
-        assert!(members[1].is_some() && members[2].is_some());
-        assert!(piece_of(private, page, page).is_none());
-        drop((files, members));
-        let (files, members) = group_views_at(&[(at + 3 * page, page)], page);
-        assert!(files.is_empty() && members[0].is_none(), "one view alone");
+        let ram = TestRam::new(32);
+        let other = TestRam::new(8);
+        let view = TestView::new(&[(&ram, 16, 16), (&ram, 0, 16), (&other, 3, 2)]);
+        let length = 34 * page;
+        let (chunks, runs) = of_pages_counted(view.at, length, 16 * page).unwrap();
+        assert_eq!(
+            (chunks.len(), runs),
+            (1, 3),
+            "one dma-buf of the three runs"
+        );
+        assert_eq!(chunks[0].length, length);
+        assert_eq!(
+            Arc::strong_count(&chunks[0].file),
+            1,
+            "a dma-buf of its own"
+        );
+        let shown: Vec<u8> = [0, 15, 16, 31, 32, 33]
+            .iter()
+            .map(|&i| read_through(&chunks[0], i * page))
+            .collect();
+        assert_eq!(
+            shown,
+            [16, 31, 0, 15, 3, 4],
+            "the pages in the view's order"
+        );
+        drop(view);
+        let (across, runs) = of_pages_counted(ram.at + 12 * page, 8 * page, 4 * page).unwrap();
+        assert_eq!(
+            (across.len(), runs),
+            (1, 1),
+            "one run across a region's end"
+        );
+        assert_eq!(read_through(&across[0], 7 * page), 19);
+    }
+
+    /// A buffer's or heap's pages in more runs than one dma-buf takes (udmabuf's `list_limit` as
+    /// the host has it) take chunks, the fewest within the limits, each a dma-buf of its own: the
+    /// only requests the runtime binds in several chunks. Where the limits take more runs than the
+    /// test makes, it says so and checks nothing
+    #[test]
+    fn pages_past_the_list_limit_take_chunks() {
+        if !udmabuf() {
+            return;
+        }
+        let page = vm::page_size();
+        let limits = limits();
+        let n = limits.pieces + 1;
+        if n > 4096 || n * page > limits.bytes {
+            eprintln!(
+                "skipped: udmabuf takes {} runs of {:#x} bytes",
+                limits.pieces, limits.bytes
+            );
+            return;
+        }
+        let ram = TestRam::new(2 * n);
+        let runs: Vec<(&TestRam, u64, u64)> = (0..n).map(|i| (&ram, 2 * i, 1)).collect();
+        let view = TestView::new(&runs);
+        let (chunks, made) = of_pages_counted(view.at, n * page, page).unwrap();
+        assert_eq!((chunks.len(), made), (2, n), "two chunks");
+        assert_eq!(
+            (chunks[0].length, chunks[1].length),
+            (limits.pieces * page, page)
+        );
+        assert_eq!(read_through(&chunks[1], 0), (2 * (n - 1)) as u8);
     }
 }

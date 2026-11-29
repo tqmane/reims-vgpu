@@ -15,6 +15,8 @@
 #include <IOKit/graphics/IOGraphicsInterfaceTypes.h>
 #include <kern/clock.h>
 #include <kern/thread_call.h>
+#include <sys/mount.h>
+#include <sys/proc.h>
 #include <sys/vnode.h>
 
 #include "RgfxAccelTypes.hpp"
@@ -90,6 +92,12 @@ struct KeptOps {
 // settling connection waits up to kGatePassWaitMs for a pass under way; one still under way then
 // leaves the accelerator unregistered for the boot. Without RgfxGate there is no property, and
 // the check registers for what it finds.
+//
+// On arm64 every boot starts in the paired recoveryOS's BaseSystem, and one that stays there
+// (FileVault's unlock, Recovery) registers the accelerator for the bundle RgfxGate's pass puts
+// into the BaseSystem's temporary Data volume. Leaving for the full system keeps the kernel and
+// the registration, so there a process's read of MetalPluginName waits for RgfxGate's pass of the
+// full system's Data volume instead (holdMetalName).
 namespace {
 // How often the check repeats until the bundle is found or WindowServer settles it.
 constexpr UInt32 kBundleCheckMs = 100;
@@ -217,6 +225,7 @@ void registerAccelerator(RgfxAccelerator *accelerator, const char *when)
 {
 	IOLog("RgfxAccelerator: the bundle is at %s%s: registered\n", bundle.paths.executable, when);
 	accelerator->registerService(kIOServiceSynchronous);
+	accelerator->publishHevcEncoder();
 	IOLockLock(bundle.lock);
 	bundle.state = kBundleRegistered;
 	IOLockUnlock(bundle.lock);
@@ -322,6 +331,84 @@ void RgfxAccelerator::settleBundle()
 		IOSleep(1);
 }
 
+#if defined(__arm64e__)
+namespace {
+// How long a process's read of MetalPluginName waits for RgfxGate's pass of its root, and how
+// often it looks.
+constexpr UInt32 kMetalNameHoldMs = 10000;
+constexpr UInt32 kMetalNameLookMs = 10;
+
+// The root file system's id (RgfxGate's rootId, RgfxGateInstall.cpp, kept in step by hand); false
+// before there is a root.
+bool rootId(unsigned long long *id)
+{
+	vnode_t root = vfs_rootvnode();
+	if (!root)
+		return false;
+	mount_t mp = vnode_mount(root);
+	struct vfsstatfs *st = mp ? vfs_statfs(mp) : nullptr;
+	if (st)
+		*id = (static_cast<unsigned long long>(static_cast<uint32_t>(st->f_fsid.val[0])) << 32) |
+		      static_cast<uint32_t>(st->f_fsid.val[1]);
+	vnode_put(root);
+	return st != nullptr;
+}
+
+// Whether a read of MetalPluginName on the current root waits (rgfxMetalNameWaits), from
+// RgfxGate's property on IOResources and the root.
+bool metalNameWaits()
+{
+	IOService *resources = IOService::getResourceService();
+	OSObject *value = resources ? resources->copyProperty(kRgfxGatePassRootKey) : nullptr;
+	OSNumber *number = OSDynamicCast(OSNumber, value);
+	const bool watching = number != nullptr;
+	const unsigned long long passRoot = number ? number->unsigned64BitValue() : 0;
+	if (value)
+		value->release();
+	unsigned long long root = 0;
+	const bool haveRoot = watching && rootId(&root);
+	return rgfxMetalNameWaits(watching, passRoot, haveRoot, root);
+}
+
+bool isMetalName(const char *key)
+{
+	return key && !strcmp(key, "MetalPluginName");
+}
+
+// A boot that starts in arm64's BaseSystem (FileVault's unlock, Recovery) registers the
+// accelerator there, once RgfxGate's pass has put the bundle into the BaseSystem's temporary Data
+// volume. The unlock then leaves for the full system by a userspace reboot that keeps the kernel,
+// and the accelerator stays registered: the full system's WindowServer finds it at once, while
+// RgfxGate's pass of the full system's Data volume, whose bundle may be another build's, has not
+// run yet. Metal reads MetalPluginName before it loads the bundle the name names, so a process's
+// read waits here, with no lock held, until the pass of its root has ended (RgfxGate publishes the
+// root each pass ends under), up to kMetalNameHoldMs. A read in the kernel, and every read on a
+// boot that starts in its full system, where RgfxGate publishes no root, goes on at once.
+void holdMetalName(const char *what)
+{
+	if (proc_selfpid() == 0 || !metalNameWaits())
+		return;
+	UInt32 waited = 0;
+	bool waits = true;
+	while (waits && waited < kMetalNameHoldMs) {
+		IOSleep(kMetalNameLookMs);
+		waited += kMetalNameLookMs;
+		waits = metalNameWaits();
+	}
+	char name[64] = {};
+	proc_selfname(name, sizeof(name));
+	if (waits)
+		IOLog("RgfxAccelerator: %s (pid %d) read %s on a root RgfxGate's pass has not reached in "
+		      "%u ms: answered without it\n",
+		      name, proc_selfpid(), what, waited);
+	else
+		IOLog("RgfxAccelerator: %s (pid %d) read %s on a root RgfxGate's pass had not reached: "
+		      "held %u ms, until the pass ended\n",
+		      name, proc_selfpid(), what, waited);
+}
+} // namespace
+#endif
+
 // MARK: - Registers
 
 UInt32 RgfxAccelerator::readRegister(UInt32 offset) const
@@ -351,35 +438,34 @@ namespace {
 // a process reads each as a 64-bit CFNumber (kCFNumberSInt64Type).
 constexpr unsigned kDriverKeyNumberBits = 64;
 
+// The renderer ID the video driver's IOVARendererID carries: the AMD Navi family's, as an
+// iMac20,1's Radeon Pro answers (the bundle's RgfxVideoDriver.cpp answers the same).
+constexpr unsigned long long kVideoRendererID = 0x1020004ull;
+
 // The accelerator's driver keys, on its registry entry, where the guest's frameworks read them:
 // Metal the bundle and the class it makes the device of (MetalPluginName, MetalPluginClassName),
-// OpenGL its renderer (IOGLBundleName), AppleGVA its video driver (IODVDBundleName,
-// IOVARendererID, IOGVACodec), the display pipe's capabilities (AcceleratorProperties), and the
-// display count (DisplayPortCount); the same on x86-64 and arm64. The personality holds only what
-// matches the provider and names the driver: Graft records the rest of a personality as the
-// provider's matching. Set at the start of start, before registerService lets any process find
-// the accelerator and before the bundle's check reads MetalPluginName.
+// OpenGL its renderer (IOGLBundleName), the display pipe's capabilities (AcceleratorProperties),
+// and the display count (DisplayPortCount); the same on x86-64 and arm64. AppleGVA's video driver
+// is named where the host decodes video, on x86-64 (publishVideoCodecs). The personality holds
+// only what matches the provider and names the driver: Graft records the rest of a personality as
+// the provider's matching. Set at the start of start, before registerService lets any process
+// find the accelerator and before the bundle's check reads MetalPluginName.
 bool setDriverKeys(IOService *service)
 {
 	OSDictionary *pipe = OSDictionary::withCapacity(2);
 	OSDictionary *accel = OSDictionary::withCapacity(2);
 	OSString *category = OSString::withCString("IOAccelerator");
 	OSNumber *ports = OSNumber::withNumber(1ull, kDriverKeyNumberBits);
-	OSNumber *renderer = OSNumber::withNumber(0x1020004ull, kDriverKeyNumberBits);
-	bool set = pipe && accel && category && ports && renderer &&
+	bool set = pipe && accel && category && ports &&
 	           pipe->setObject("DisplayPipeSupported", kOSBooleanTrue) &&
 	           pipe->setObject("TransactionsSupported", kOSBooleanTrue) &&
 	           accel->setObject("IOAccelDisplayPipeCapabilities", pipe) &&
 	           accel->setObject("IOMatchCategory", category) &&
 	           service->setProperty("AcceleratorProperties", accel) &&
 	           service->setProperty("DisplayPortCount", ports) &&
-	           service->setProperty("IODVDBundleName", "reims-graphics") &&
 	           service->setProperty("IOGLBundleName", "AppleMetalOpenGLRenderer") &&
-	           service->setProperty("IOGVACodec", "RgfxVideo") &&
-	           service->setProperty("IOVARendererID", renderer) &&
 	           service->setProperty("MetalPluginClassName", "RgfxMetalDevice") &&
 	           service->setProperty("MetalPluginName", "reims-graphics");
-	OSSafeReleaseNULL(renderer);
 	OSSafeReleaseNULL(ports);
 	OSSafeReleaseNULL(category);
 	OSSafeReleaseNULL(accel);
@@ -466,8 +552,8 @@ bool RgfxAccelerator::start(IOService *provider)
 		}
 	}
 	// The GPU's name, as a Mac's GPU states it (RgfxDeviceName.hpp): `model` on the PCI device,
-	// which System Information shows as its Chipset Model. A host that gave no name has none
-	// stated.
+	// which System Information shows as its Chipset Model. On an arm64 guest a host that gave no
+	// name has none stated.
 	{
 		uint8_t model[kRgfxDeviceModelMax];
 		const size_t length = readDeviceModel(model);
@@ -494,6 +580,10 @@ bool RgfxAccelerator::start(IOService *provider)
 		keptLock = IOLockAlloc();
 	OSSafeReleaseNULL(fb);
 	fb = copyFramebuffer();
+	// The display count, where the framebuffer drives more than one (ReimsGraphics' start sets it
+	// too, where it starts after).
+	if (fb && fb->drivenDisplays() > 1)
+		setProperty("DisplayPortCount", static_cast<unsigned long long>(fb->drivenDisplays()), 64);
 	// Without the check (no bundle named, no memory for it) the accelerator stays unregistered,
 	// as without the bundle.
 	if (watchBundle())
@@ -520,10 +610,10 @@ void RgfxAccelerator::stop(IOService *provider)
 		IOLockUnlock(bundle.lock);
 		thread_call_free(bundle.call);
 	}
-	// The framebuffer stops calling queueInterrupt and the release hook (and lets this
-	// accelerator go).
+	// The framebuffer stops calling queueFilter, queueInterrupt and the release hook (and lets
+	// this accelerator go).
 	if (ReimsGraphics *fb = copyFramebuffer()) {
-		fb->setQueueInterrupt(nullptr, nullptr);
+		fb->setQueueInterrupt(nullptr, nullptr, nullptr);
 		fb->setReleaseAnswer(nullptr, nullptr);
 		fb->release();
 	}
@@ -702,26 +792,26 @@ ReimsGraphics *RgfxAccelerator::copyFramebuffer()
 	ReimsGraphics *found = nullptr;
 	OSIterator *clients = pci->getClientIterator();
 	if (clients) {
+		// Display 0's, which owns the device: the other displays' framebuffers (heads) are the
+		// PCI device's clients too.
 		while (OSObject *o = clients->getNextObject()) {
 			found = OSDynamicCast(ReimsGraphics, o);
-			if (found) {
+			if (found && !found->isHead()) {
 				found->retain();
 				break;
 			}
+			found = nullptr;
 		}
 		clients->release();
 	}
-	// Named by this accelerator's path as it stands (RgfxAccelTypes.hpp): the framebuffer, started
-	// first, named it through the PCI device's name before nameProviderForVideo renamed the device
-	// GFX0, a path that no longer leads anywhere.
+	// Named by this accelerator's path as it stands (RgfxAccelTypes.hpp), on every display's
+	// framebuffer: the framebuffer, started first, named it through the PCI device's name before
+	// nameProviderForVideo renamed the device GFX0, a path that no longer leads anywhere.
 	if (found) {
 		char path[512];
 		int length = sizeof(path);
-		if (getPath(path, &length, gIOServicePlane)) {
-			OSString *named = OSDynamicCast(OSString, found->getProperty("IOAccelTypes"));
-			if (rgfxAccelTypesStale(named ? named->getCStringNoCopy() : nullptr, path))
-				found->setProperty("IOAccelTypes", path);
-		}
+		if (getPath(path, &length, gIOServicePlane))
+			found->nameAccelerator(path);
 	}
 	// Kept once it is live, as named: the rename is this accelerator's own, at its start, before
 	// any lookup (nameProviderForVideo), so the path stays as it stands now.
@@ -731,6 +821,16 @@ ReimsGraphics *RgfxAccelerator::copyFramebuffer()
 		IOLockUnlock(keptLock);
 	}
 	return found;
+}
+
+ReimsGraphics *RgfxAccelerator::copyDisplay(UInt32 display)
+{
+	ReimsGraphics *fb = copyFramebuffer();
+	if (!fb)
+		return nullptr;
+	ReimsGraphics *driver = fb->copyDisplay(display);
+	fb->release();
+	return driver;
 }
 
 bool RgfxAccelerator::framebufferStarted()
@@ -868,6 +968,13 @@ void RgfxAccelerator::publishVideoCodecs()
 {
 	static_assert(RGFX_VIDEO_CAPS_OFFSET == RGFX_DEVICE_INFO_OFFSET + sizeof(RgfxDeviceInfo),
 	              "the video caps follow the device info");
+	// An arm64 guest's AppleGVA takes no session to our video driver: named, VideoToolbox would
+	// answer hardware HEVC decode that no session can have (RgfxVideoCodecs.hpp).
+	if (!kRgfxGuestVideoDriver) {
+		IOLog("RgfxAccelerator: an arm64 guest takes no GPU video driver: no video driver for "
+		      "AppleGVA\n");
+		return;
+	}
 	const void *info = nullptr;
 	IOMemoryMap *map = mapDeviceInfo(sizeof(RgfxDeviceInfo) + sizeof(RgfxVideoCaps), &info);
 	if (!map)
@@ -875,6 +982,35 @@ void RgfxAccelerator::publishVideoCodecs()
 	RgfxVideoCaps caps;
 	memcpy(&caps, reinterpret_cast<const UInt8 *>(info) + sizeof(RgfxDeviceInfo), sizeof(caps));
 	map->release();
+	// AppleGVA's video driver, the bundle (IODVDBundleName), where the host decodes video:
+	// named on a host with no decoder, VideoToolbox would answer a hardware H.264 decoder and
+	// list a hardware H.264 encoder that no session can have (RgfxVideoCodecs.hpp).
+	if (!rgfxDecodesVideo(caps)) {
+		IOLog("RgfxAccelerator: the host decodes no video: no video driver for AppleGVA\n");
+		return;
+	}
+	if (OSNumber *renderer = OSNumber::withNumber(kVideoRendererID, kDriverKeyNumberBits)) {
+		setProperty("IODVDBundleName", "reims-graphics");
+		setProperty("IOGVACodec", "RgfxVideo");
+		setProperty("IOVARendererID", renderer);
+		renderer->release();
+	}
+	if (rgfxH264Encode(caps)) {
+		OSDictionary *h264 = OSDictionary::withCapacity(2);
+		OSNumber *rating = OSNumber::withNumber(kRgfxH264EncodeRating, 32);
+		OSNumber *quality = OSNumber::withNumber(kRgfxH264EncodeQualityRating, 32);
+		if (h264 && rating && quality && h264->setObject("VTRating", rating) &&
+		    h264->setObject("VTQualityRating", quality)) {
+			setProperty("IOGVAH264EncodeCapabilities", h264);
+			IOLog("RgfxAccelerator: H.264 encode\n");
+		}
+		OSSafeReleaseNULL(quality);
+		OSSafeReleaseNULL(rating);
+		OSSafeReleaseNULL(h264);
+	}
+	RgfxHevcEncode hevcEncode;
+	if (rgfxHevcEncode(caps, &hevcEncode))
+		hevcEncodeLevel = hevcEncode.maxLevel;
 	RgfxHevcDecode hevc;
 	if (!rgfxHevcDecode(caps, &hevc))
 		return;
@@ -905,6 +1041,69 @@ void RgfxAccelerator::publishVideoCodecs()
 	OSSafeReleaseNULL(profiles);
 }
 
+// The guest's HEVC encoder plug-in (AppleGVAHEVCEncoder) finds a GPU encoder on an x86-64 Mac by
+// name alone: the last service named IntelAccelerator whose IOGVACodec names an Intel generation
+// ("Gen9" picks the driver at AppleIntelSKLGraphicsVADriver.bundle, which RgfxGate links to the
+// bundle), with IOGVAHEVCEncode and IOVARendererID on it, and VideoToolbox lists that encoder
+// with the capabilities IOGVAHEVCEncodeCapabilities carries. The nub is a plain IOService, a
+// child of the accelerator, with no IODVDBundleName, which AppleGVA's own loader skips: no Metal
+// device, no framebuffer, and none of AppleGVA's other routes moves to it (their Intel route
+// looks only under IGPU@2 or GFX0@2). Main and Main 10, up to the host encoder's level: the two
+// profiles the plug-in names, both of which the host encodes where the nub is published
+// (rgfxHevcEncode).
+void RgfxAccelerator::publishHevcEncoder()
+{
+	const uint32_t level = hevcEncodeLevel;
+	if (level == 0)
+		return;
+	IOService *nub = OSTypeAlloc(IOService);
+	if (!nub || !nub->init()) {
+		OSSafeReleaseNULL(nub);
+		IOLog("RgfxAccelerator: no HEVC encoder: no memory\n");
+		return;
+	}
+	nub->setName("IntelAccelerator");
+	nub->setProperty("IOGVACodec", "Gen9");
+	nub->setProperty("IOGVAHEVCEncode", "2");
+	nub->setProperty("IOVARendererID", kVideoRendererID, kDriverKeyNumberBits);
+	OSArray *profiles = OSArray::withCapacity(2);
+	OSDictionary *details = OSDictionary::withCapacity(2);
+	OSDictionary *capabilities = OSDictionary::withCapacity(4);
+	OSNumber *maxLevel = OSNumber::withNumber(level, 32);
+	OSNumber *rating = OSNumber::withNumber(kRgfxHevcEncodeRating, 32);
+	OSNumber *quality = OSNumber::withNumber(kRgfxHevcEncodeQualityRating, 32);
+	OSNumber *mainProfile = OSNumber::withNumber(1, 32);
+	OSNumber *main10Profile = OSNumber::withNumber(2, 32);
+	OSDictionary *profileDetail = OSDictionary::withCapacity(1);
+	const bool made = profiles && details && capabilities && maxLevel && rating && quality &&
+	                  mainProfile && main10Profile && profileDetail &&
+	                  profileDetail->setObject("VTMaxEncodeLevel", maxLevel) &&
+	                  profiles->setObject(mainProfile) && profiles->setObject(main10Profile) &&
+	                  details->setObject("1", profileDetail) &&
+	                  details->setObject("2", profileDetail) &&
+	                  capabilities->setObject("VTSupportedProfileArray", profiles) &&
+	                  capabilities->setObject("VTPerProfileDetails", details) &&
+	                  capabilities->setObject("VTRating", rating) &&
+	                  capabilities->setObject("VTQualityRating", quality) &&
+	                  nub->setProperty("IOGVAHEVCEncodeCapabilities", capabilities);
+	OSSafeReleaseNULL(profileDetail);
+	OSSafeReleaseNULL(main10Profile);
+	OSSafeReleaseNULL(mainProfile);
+	OSSafeReleaseNULL(quality);
+	OSSafeReleaseNULL(rating);
+	OSSafeReleaseNULL(maxLevel);
+	OSSafeReleaseNULL(capabilities);
+	OSSafeReleaseNULL(details);
+	OSSafeReleaseNULL(profiles);
+	if (made && nub->attach(this)) {
+		nub->registerService();
+		IOLog("RgfxAccelerator: HEVC encode, Main and Main 10, level %u\n", level);
+	} else {
+		IOLog("RgfxAccelerator: no HEVC encoder: its nub not made\n");
+	}
+	nub->release();
+}
+
 // A queue's doorbell exits to the host, which may offer the ring's next command buffer to its
 // decoder before the write returns: the write holds no lock and leaves interrupts as they are, so
 // the CPU takes its IPIs (a TLB shootdown's among them) however long the host takes, and the
@@ -916,27 +1115,56 @@ void RgfxAccelerator::ringDoorbell(UInt32 ringId)
 	writeRegister(RGFX_REG_DOORBELL, ringId);
 }
 
-#if RGFX_FB_TRACE
-// MARK: - Trace: the properties processes read
+#if RGFX_FB_TRACE || defined(__arm64e__)
+// MARK: - The properties processes read
+//
+// A trace build logs them. On arm64 a read of MetalPluginName waits for RgfxGate's pass of the
+// reader's root first (holdMetalName, "the bundle").
 
 OSObject *RgfxAccelerator::copyProperty(const OSSymbol *aKey) const
 {
+#if defined(__arm64e__)
+	if (aKey && isMetalName(aKey->getCStringNoCopy()))
+		holdMetalName("MetalPluginName");
+#endif
 	OSObject *o = super::copyProperty(aKey);
+#if RGFX_FB_TRACE
 	rgfxTracePropertyRead("accel", aKey ? aKey->getCStringNoCopy() : nullptr, o != nullptr);
+#endif
 	return o;
 }
 
 OSObject *RgfxAccelerator::copyProperty(const OSString *aKey) const
 {
+#if defined(__arm64e__)
+	if (aKey && isMetalName(aKey->getCStringNoCopy()))
+		holdMetalName("MetalPluginName");
+#endif
 	OSObject *o = super::copyProperty(aKey);
+#if RGFX_FB_TRACE
 	rgfxTracePropertyRead("accel", aKey ? aKey->getCStringNoCopy() : nullptr, o != nullptr);
+#endif
 	return o;
 }
 
 OSObject *RgfxAccelerator::copyProperty(const char *aKey) const
 {
+#if defined(__arm64e__)
+	if (isMetalName(aKey))
+		holdMetalName("MetalPluginName");
+#endif
 	OSObject *o = super::copyProperty(aKey);
+#if RGFX_FB_TRACE
 	rgfxTracePropertyRead("accel", aKey, o != nullptr);
+#endif
 	return o;
+}
+#endif
+
+#if defined(__arm64e__)
+bool RgfxAccelerator::serializeProperties(OSSerialize *s) const
+{
+	holdMetalName("its properties");
+	return super::serializeProperties(s);
 }
 #endif

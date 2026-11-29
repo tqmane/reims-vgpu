@@ -14,16 +14,20 @@
 #   make config-bundle GRAFT=<Graft.kext> REIMS_GRAPHICS=<ReimsGraphics.kext>
 #                      RGFXGATE=<RgfxGate.kext>
 #                build/Config.cpio, our configuration: the bundle's config.plist with a
-#                Kernel > Add entry for each kext, in that order, and display 0's node
-#                (Graphics > DisplayNode), and the kexts under Kexts/
+#                Kernel > Add entry for each kext, in that order, and the displays' nodes
+#                (Graphics > DisplayNode, a list of names, which Ambrosia takes from its
+#                interface's revision 2 on and refuses before), and the kexts under Kexts/
 #                (tools/stage-config.py). Each must be given, and be a kext bundle
 #                with the identifier its role expects and an arm64e executable; where one
-#                is not, the target names it and why, and writes no bundle
+#                is not, the target names it and why, and writes no bundle. KVM=1 adds
+#                kvm.plist's Kernel > Patch, which a guest under KVM on an arm64 Linux host
+#                needs (kvm.plist says why), for check-boot.sh -k
 #   make guest-tools
 #                build/guest-tools: the lane gate's guest probes that check-boot.sh runs
 #                in an arm64 guest, built on a Mac for arm64 and macOS 13 and later from
-#                ../../guest/bundle/tools: bench, whose -l lists the Metal devices, and
-#                present_probe, an on-screen Metal app
+#                ../../guest/bundle/tools: bench, whose -l lists the Metal devices,
+#                present_probe, an on-screen Metal app, and sole_holder_probe, the
+#                kernel's answers the bundle's sole holder's clause reads
 #   make clean   remove build/
 #
 # check-boot.sh boots a guest with a bundle and checks it (its header says how).
@@ -59,9 +63,11 @@ bundle: $(BUILD)/ReimsGraphics.cpio
 
 # The kexts' builds live outside this tree, and make sees none of their changes, so the bundle is
 # staged afresh each time; a failed stage leaves no bundle behind.
+KVM =
 config-bundle: $(BUILD)/ReimsGraphics.elf
 	rm -f $(BUILD)/Config.cpio
-	python3 -I -B tools/stage-config.py $(BUILD)/config config.plist $(BUILD)/ReimsGraphics.elf \
+	python3 -I -B tools/stage-config.py $(if $(filter 1,$(KVM)),--patches kvm.plist) \
+		$(BUILD)/config config.plist $(BUILD)/ReimsGraphics.elf \
 		"$(GRAFT)" "$(REIMS_GRAPHICS)" "$(RGFXGATE)"
 	cd $(BUILD)/config && { echo config.plist; echo Drivers/ReimsGraphics.elf; \
 		find Kexts -type f | LC_ALL=C sort; } | cpio -o -H newc > ../Config.cpio
@@ -71,7 +77,8 @@ GUEST_TOOLS = ../../guest/bundle/tools
 TOOLCC = xcrun clang -arch arm64 -mmacosx-version-min=13.0 -fobjc-arc -O2 -Wall -Wextra -Werror \
 	-Wno-unused-parameter
 
-guest-tools: $(BUILD)/guest-tools/bench $(BUILD)/guest-tools/present_probe
+guest-tools: $(BUILD)/guest-tools/bench $(BUILD)/guest-tools/present_probe \
+	$(BUILD)/guest-tools/sole_holder_probe
 
 $(BUILD)/guest-tools/bench: $(GUEST_TOOLS)/bench/bench.m
 	@mkdir -p $(@D)
@@ -81,6 +88,14 @@ $(BUILD)/guest-tools/bench: $(GUEST_TOOLS)/bench/bench.m
 $(BUILD)/guest-tools/present_probe: $(GUEST_TOOLS)/present_probe.m
 	@mkdir -p $(@D)
 	$(TOOLCC) $< -framework AppKit -framework Metal -framework QuartzCore -framework CoreVideo -o $@
+
+# C, with no Metal, so built without ARC.
+$(BUILD)/guest-tools/sole_holder_probe: $(GUEST_TOOLS)/sole_holder_probe.c \
+		../../guest/kext/src/RgfxUserClientABI.hpp \
+		../../crates/reims-vgpu-graphics/include/reims_graphics_wire.h
+	@mkdir -p $(@D)
+	xcrun clang -arch arm64 -mmacosx-version-min=13.0 -O2 -Wall -Wextra -Werror $< \
+		-framework IOKit -o $@
 
 $(BUILD)/ReimsGraphics.elf: $(BUILD)/ReimsGraphicsModule.o
 	$(LD) $(LDFLAGS) -o $@ $^

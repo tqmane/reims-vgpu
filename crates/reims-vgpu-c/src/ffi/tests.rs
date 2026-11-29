@@ -4,7 +4,7 @@ use std::process::Command;
 
 use reims_vgpu_vulkan::core::raise::death::{DeathKind, DeathSite};
 use reims_vgpu_vulkan::core::rt::is_our_thread;
-use reims_vgpu_vulkan::core::testkit::death::exit_signal;
+use reims_vgpu_vulkan::core::testkit::death::{exit_signal, no_core_at_spawn};
 
 use super::*;
 
@@ -43,9 +43,9 @@ fn an_export_marks_its_thread_for_the_call() {
     assert!(!is_our_thread());
 }
 
-/// Re-runs this test binary on one test with `var` set.
+/// Re-runs this test binary on one test with `var` set, leaving no core should it die.
 fn child(test: &str, var: &str) -> std::process::Output {
-    Command::new(std::env::current_exe().unwrap())
+    no_core_at_spawn(&mut Command::new(std::env::current_exe().unwrap()))
         .args(["--exact", test, "--nocapture", "--test-threads=1"])
         .env(var, "1")
         .output()
@@ -108,6 +108,11 @@ fn a_panic_in_a_callback_of_the_first_export_ends_in_the_hook() {
             cursor_move: None,
             route_doorbell: None,
             route_doorbell_page: None,
+            cursor_glyph_at: None,
+            cursor_show_at: None,
+            cursor_move_at: None,
+            pool_add: None,
+            pool_remove: None,
         };
         let config = crate::graphics::RvgGraphicsDeviceConfig {
             struct_size: crate::sized::size_u32::<crate::graphics::RvgGraphicsDeviceConfig>(),
@@ -117,6 +122,10 @@ fn a_panic_in_a_callback_of_the_first_export_ends_in_the_hook() {
             memory_files: std::ptr::null(),
             guest_arch: crate::graphics::RVG_GUEST_ARCH_X86_64,
             doorbell_pages: 0,
+            display_count: 0,
+            display_windows: std::ptr::null(),
+            pool_physical_address: 0,
+            pool_physical_length: 0,
         };
         // SAFETY: a live config; a NULL out-pointer, which the create refuses.
         let _ =

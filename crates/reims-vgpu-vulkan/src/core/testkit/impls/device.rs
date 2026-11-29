@@ -4,7 +4,7 @@
 //! (`fake::script`) before its model; a value's creator logs the value. The device's
 //! capabilities come from its [`DeviceModel`], neither logged nor scripted.
 
-use crate::core::testkit::script::Policy;
+use crate::core::testkit::script::{Policy, Step};
 use std::sync::Arc;
 
 use super::super::calllog::Arg;
@@ -21,6 +21,7 @@ use crate::core::platform::caps::{
     self, DeviceCaps, FormatAnswers, IdentityCaps, IdentityFlags, IdentitySizes,
 };
 use crate::core::platform::device::*;
+use crate::core::platform::stage::{self, Site};
 use crate::core::platform::types::{
     ArgumentKind, ArgumentLayout, ArgumentMember, MtlSize, NsErrorText, PixelFormatInfo,
     SizeAndAlign, TextureLevelInfo, TextureLevelQuery,
@@ -37,23 +38,119 @@ use crate::core::raise::{OnFault, RaiseResult};
 /// of Metal's names it.
 pub const UNSHARED_QUEUE: &str = "newCommandQueue (unshared)";
 
-/// The name the fake logs and scripts [`GpuDevice::new_command_queue_for_copies`] under, where
-/// its world gives such queues ([`World::give_copy_queues`]): no selector of Metal's names it.
-///
-/// [`World::give_copy_queues`]: crate::core::testkit::objects::World::give_copy_queues
-pub const COPY_QUEUE: &str = "newCommandQueue (copies)";
-
 /// The name the fake logs and scripts [`GpuDevice::new_buffer_of_length_padding_unobserved`]
 /// under: no selector of Metal's names it.
 pub const PADDING_UNOBSERVED_BUFFER: &str = "newBufferWithLength:options: (padding unobserved)";
 
-/// The name the fake logs and scripts [`GpuDevice::new_dma_buf_buffer_of_length_padding_unobserved`]
+/// The name the fake logs and scripts `GpuDevice::new_dma_buf_buffer_of_length_padding_unobserved`
 /// under: no selector of Metal's names it.
 pub const DMA_BUF_BUFFER: &str = "newBufferWithLength:options: (dma-buf, padding unobserved)";
 
-/// The name the fake logs and scripts [`GpuDevice::new_exportable_buffer_of_length`] under: no
+/// The name the fake logs and scripts `GpuDevice::new_exportable_buffer_of_length` under: no
 /// selector of Metal's names it.
 pub const EXPORTABLE_BUFFER: &str = "newBufferWithLength:options: (exportable)";
+
+/// The name the fake logs and scripts `GpuDevice::new_deferred_exportable_buffer_of_length` under
+/// for `SurfaceHandle::OpaqueFd`: no selector of Metal's names it.
+pub const DEFERRED_EXPORTABLE_BUFFER: &str = "newBufferWithLength:options: (deferred, exportable)";
+
+/// The name the fake logs and scripts `GpuDevice::new_deferred_exportable_buffer_of_length` under
+/// for `SurfaceHandle::DmaBuf`: no selector of Metal's names it.
+pub const DEFERRED_DMA_BUF_BUFFER: &str =
+    "newBufferWithLength:options: (deferred, dma-buf, padding unobserved)";
+
+/// The name the fake logs and scripts each plane's texture of `GpuDevice::new_exported_surface`
+/// under, where its world makes such surfaces ([`World::give_exported_surfaces`]), with the
+/// plane's pixel format, width, height and usage: no selector of Metal's names it.
+///
+/// [`World::give_exported_surfaces`]: crate::core::testkit::objects::World::give_exported_surfaces
+#[cfg(unix)]
+pub const EXPORTED_SURFACE_PLANE: &str = "newExportedSurface (a plane)";
+
+/// What the fake's exported surface lies in ([`EXPORTED_SURFACE_PLANE`]): memory that exports
+/// nothing, its planes in place unless its world makes the copy form
+/// ([`World::copy_exported_surfaces`]), laid at the description's pitch and starts.
+///
+/// [`World::copy_exported_surfaces`]: crate::core::testkit::objects::World::copy_exported_surfaces
+#[cfg(unix)]
+struct FakeSurfaceMemory {
+    handle: crate::core::platform::resource::SurfaceHandle,
+    in_place: bool,
+    layout: Vec<crate::core::platform::resource::SurfacePlaneLayout>,
+}
+
+#[cfg(unix)]
+impl FakeSurfaceMemory {
+    /// The memory of `desc`'s planes: one pitch, the widest plane's row rounded up to its
+    /// multiple, the first plane at 0 and each after it on its start multiple past the one
+    /// before and its rows of room; in place as `in_place` says.
+    fn of(desc: &crate::core::platform::resource::SurfaceDesc<'_>, in_place: bool) -> Self {
+        use crate::core::platform::resource::SurfacePlaneLayout;
+        // `MTLPixelFormatR8Unorm`, `RG8Unorm`, `R16Unorm` and `RG16Unorm`'s texel bytes; 4 for
+        // any other.
+        let texel = |format: u64| match format {
+            10 => 1,
+            30 | 20 => 2,
+            _ => 4,
+        };
+        let row =
+            |p: &crate::core::platform::resource::SurfacePlaneDesc| p.width * texel(p.pixel_format);
+        let widest = desc.planes.iter().map(row).max().unwrap_or(0);
+        let pitch = widest.next_multiple_of(desc.pitch_multiple.max(1));
+        let mut offset: u64 = 0;
+        let layout = (desc.planes.iter())
+            .map(|p| {
+                let at = offset.next_multiple_of(desc.start_multiple.max(1));
+                offset = at + pitch * (p.height + u64::from(p.rows_below));
+                SurfacePlaneLayout {
+                    offset: at,
+                    row_pitch: pitch,
+                }
+            })
+            .collect();
+        FakeSurfaceMemory {
+            handle: desc.handle,
+            in_place,
+            layout,
+        }
+    }
+}
+
+#[cfg(unix)]
+impl crate::core::platform::resource::SurfaceMemory for FakeSurfaceMemory {
+    fn export(&self) -> Result<crate::core::platform::resource::ExportedMemory, String> {
+        Err("the fake's surface exports no memory".to_owned())
+    }
+
+    fn external_writes_done(&self) -> Result<(), String> {
+        Ok(())
+    }
+
+    fn handle(&self) -> crate::core::platform::resource::SurfaceHandle {
+        self.handle
+    }
+
+    fn in_place(&self) -> bool {
+        self.in_place
+    }
+
+    fn layout(&self) -> &[crate::core::platform::resource::SurfacePlaneLayout] {
+        &self.layout
+    }
+}
+
+/// The name the fake logs and scripts [`GpuDevice::new_deferred_buffer_of_length`] under: no
+/// selector of Metal's names it.
+pub const DEFERRED_BUFFER: &str = "newBufferWithLength:options: (deferred)";
+
+/// The name the fake logs and scripts [`GpuDevice::new_scratch_buffer_of_length`] under: no
+/// selector of Metal's names it.
+pub const SCRATCH_BUFFER: &str = "newBufferWithLength:options: (scratch)";
+
+/// Each byte of a scratch buffer the fake makes ([`SCRATCH_BUFFER`]) before its maker writes it,
+/// as a platform that zeroes none leaves them: a byte the maker did not write reads as this, not
+/// as zero.
+pub const SCRATCH_MARKER: u8 = 0xa5;
 
 /// A device's model: its capabilities.
 #[derive(Debug)]
@@ -63,14 +160,19 @@ pub struct DeviceModel {
     /// What `identity_caps` answers for `hasUnifiedMemory`
     /// ([`set_unified_memory`](Fk::set_unified_memory)).
     pub unified_memory: bool,
+    /// What [`is_integrated`](GpuDevice::is_integrated) answers
+    /// ([`set_integrated`](Fk::set_integrated)).
+    pub integrated: bool,
 }
 
 impl Default for DeviceModel {
-    /// The fake's default capabilities ([`fake_caps`]), of a GPU that shares the CPU's memory.
+    /// The fake's default capabilities ([`fake_caps`]), of an integrated GPU, which shares the
+    /// CPU's memory.
     fn default() -> DeviceModel {
         DeviceModel {
             caps: Arc::new(fake_caps()),
             unified_memory: true,
+            integrated: true,
         }
     }
 }
@@ -137,7 +239,8 @@ impl GpuDevice<FakePlatform> for Fk<kind::Device> {
         deallocator: Option<NoCopyDeallocator>,
     ) -> RaiseResult<Option<<FakePlatform as Platform>::Buffer>> {
         let (pointer, length) = (bytes.ptr(), bytes.len());
-        self.make(
+        let mut deallocator = deallocator;
+        let made = self.make(
             Policy::On(on),
             "newBufferWithBytesNoCopy:length:options:deallocator:",
             vec![
@@ -149,11 +252,15 @@ impl GpuDevice<FakePlatform> for Fk<kind::Device> {
             |w| {
                 let b = new_buffer(w, length, options, Backing::At(pointer), None)?;
                 if let Model::Buffer(m) = &mut b.state().model {
-                    m.deallocator = deallocator;
+                    m.deallocator = deallocator.take();
                 }
                 Some(b)
             },
-        )
+        );
+        // Refused: dropped unrun here, with no lock of the world's held, as the Vulkan platform
+        // drops it (core's `NoCopyDeallocator`).
+        drop(deallocator);
+        made
     }
 
     fn new_buffer_of_length(
@@ -189,6 +296,55 @@ impl GpuDevice<FakePlatform> for Fk<kind::Device> {
                 Arg::U64(aligned_byte.unwrap_or(0)),
             ],
             |w| new_buffer(w, length, options, Backing::Fresh, None),
+        )
+    }
+
+    /// Logged and scripted under [`DEFERRED_BUFFER`], as no selector of Metal's names it; its
+    /// buffer is `newBufferWithLength:options:`'s, its memory not made until
+    /// [`Buffer::make_memory`](crate::core::platform::resource::Buffer::make_memory) makes it
+    /// ([`BufferModel::deferred`](crate::core::testkit::objects::BufferModel::deferred)).
+    fn new_deferred_buffer_of_length(
+        &self,
+        on: OnFault,
+        length: u64,
+        options: u64,
+    ) -> RaiseResult<Option<<FakePlatform as Platform>::Buffer>> {
+        self.make(
+            Policy::On(on),
+            DEFERRED_BUFFER,
+            vec![Arg::U64(length), Arg::U64(options)],
+            |w| {
+                let b = new_buffer(w, length, options, Backing::Fresh, None)?;
+                if let Model::Buffer(m) = &mut b.state().model {
+                    m.deferred = Some(false);
+                }
+                Some(b)
+            },
+        )
+    }
+
+    /// Logged and scripted under [`SCRATCH_BUFFER`], as no selector of Metal's names it; its
+    /// buffer is `newBufferWithLength:options:`'s, each of its bytes [`SCRATCH_MARKER`] where it
+    /// has any, not zero.
+    fn new_scratch_buffer_of_length(
+        &self,
+        on: OnFault,
+        length: u64,
+        options: u64,
+    ) -> RaiseResult<Option<<FakePlatform as Platform>::Buffer>> {
+        self.make(
+            Policy::On(on),
+            SCRATCH_BUFFER,
+            vec![Arg::U64(length), Arg::U64(options)],
+            |w| {
+                let b = new_buffer(w, length, options, Backing::Fresh, None)?;
+                if let Model::Buffer(m) = &b.state().model
+                    && let Some(mem) = &m.mem
+                {
+                    mem.write(0, &vec![SCRATCH_MARKER; num::ToUsize::to_usize(mem.len())]);
+                }
+                Some(b)
+            },
         )
     }
 
@@ -238,6 +394,89 @@ impl GpuDevice<FakePlatform> for Fk<kind::Device> {
         )
     }
 
+    /// Logged and scripted under [`DEFERRED_EXPORTABLE_BUFFER`] (`SurfaceHandle::OpaqueFd`) or
+    /// [`DEFERRED_DMA_BUF_BUFFER`] (`SurfaceHandle::DmaBuf`), as no selector of Metal's names it,
+    /// with the aligned byte after the length and options (0 for none); its buffer is
+    /// [`DEFERRED_BUFFER`]'s, its memory not made until
+    /// [`Buffer::make_memory`](crate::core::platform::resource::Buffer::make_memory) makes it,
+    /// which exports nothing.
+    #[cfg(unix)]
+    fn new_deferred_exportable_buffer_of_length(
+        &self,
+        on: OnFault,
+        length: u64,
+        options: u64,
+        aligned_byte: Option<u64>,
+        handle: crate::core::platform::resource::SurfaceHandle,
+    ) -> RaiseResult<Option<<FakePlatform as Platform>::Buffer>> {
+        let sel = match handle {
+            crate::core::platform::resource::SurfaceHandle::OpaqueFd => DEFERRED_EXPORTABLE_BUFFER,
+            crate::core::platform::resource::SurfaceHandle::DmaBuf => DEFERRED_DMA_BUF_BUFFER,
+        };
+        self.make(
+            Policy::On(on),
+            sel,
+            vec![
+                Arg::U64(length),
+                Arg::U64(options),
+                Arg::U64(aligned_byte.unwrap_or(0)),
+            ],
+            |w| {
+                let b = new_buffer(w, length, options, Backing::Fresh, None)?;
+                if let Model::Buffer(m) = &mut b.state().model {
+                    m.deferred = Some(false);
+                }
+                Some(b)
+            },
+        )
+    }
+
+    /// `None`, unlogged, as the platform's default, unless the world makes such surfaces
+    /// ([`World::give_exported_surfaces`]): then each plane a Private texture of the plane's
+    /// format, size and usage, logged and scripted under [`EXPORTED_SURFACE_PLANE`], in memory
+    /// that exports nothing, in place unless the world makes the copy form
+    /// ([`FakeSurfaceMemory`]); `None` where a plane's make answers none.
+    ///
+    /// [`World::give_exported_surfaces`]: crate::core::testkit::objects::World::give_exported_surfaces
+    #[cfg(unix)]
+    fn new_exported_surface(
+        &self,
+        on: OnFault,
+        desc: &crate::core::platform::resource::SurfaceDesc<'_>,
+    ) -> RaiseResult<Option<crate::core::platform::resource::ExportedSurface<FakePlatform>>> {
+        if !self.world().gives_exported_surfaces() {
+            return Ok(None);
+        }
+        let mut planes = Vec::with_capacity(desc.planes.len());
+        for plane in desc.planes {
+            let texture = super::super::objects::TexDesc {
+                pixel_format: plane.pixel_format,
+                width: plane.width,
+                height: plane.height,
+                usage: plane.usage,
+                resource_options: 2 << 4,
+                ..super::super::objects::TexDesc::default()
+            };
+            let args = [plane.pixel_format, plane.width, plane.height, plane.usage];
+            let made = self.make(
+                Policy::On(on),
+                EXPORTED_SURFACE_PLANE,
+                args.iter().copied().map(Arg::U64).collect(),
+                |w| Some(new_texture(w, texture, None, false)),
+            )?;
+            let Some(made) = made else {
+                return Ok(None);
+            };
+            planes.push(made);
+        }
+        let in_place = !self.world().copies_exported_surfaces();
+        let memory = Arc::new(FakeSurfaceMemory::of(desc, in_place));
+        Ok(Some(crate::core::platform::resource::ExportedSurface {
+            planes,
+            memory,
+        }))
+    }
+
     fn new_command_queue(&self) -> Option<<FakePlatform as Platform>::CommandQueue> {
         fatal(self.make(Policy::Fatal, "newCommandQueue", vec![], |w| {
             Some(w.new_obj::<kind::CommandQueue>(Model::None))
@@ -248,20 +487,6 @@ impl GpuDevice<FakePlatform> for Fk<kind::Device> {
     /// queue is `newCommandQueue`'s.
     fn new_command_queue_unshared(&self) -> Option<<FakePlatform as Platform>::CommandQueue> {
         fatal(self.make(Policy::Fatal, UNSHARED_QUEUE, vec![], |w| {
-            Some(w.new_obj::<kind::CommandQueue>(Model::None))
-        }))
-    }
-
-    /// `None`, unlogged, as the platform's default, unless the world gives such queues
-    /// ([`World::give_copy_queues`]): then logged and scripted under [`COPY_QUEUE`], as no
-    /// selector of Metal's names it; its queue is `newCommandQueue`'s.
-    ///
-    /// [`World::give_copy_queues`]: crate::core::testkit::objects::World::give_copy_queues
-    fn new_command_queue_for_copies(&self) -> Option<<FakePlatform as Platform>::CommandQueue> {
-        if !self.world().gives_copy_queues() {
-            return None;
-        }
-        fatal(self.make(Policy::Fatal, COPY_QUEUE, vec![], |w| {
             Some(w.new_obj::<kind::CommandQueue>(Model::None))
         }))
     }
@@ -278,6 +503,16 @@ impl GpuDevice<FakePlatform> for Fk<kind::Device> {
     /// [`World::recover`]: crate::core::testkit::objects::World::recover
     fn recoveries(&self) -> u64 {
         self.world().recoveries()
+    }
+
+    /// Unlogged: suspends the world's stage fills, as the rt platform suspends its device's.
+    fn reset_begins(&self) {
+        self.world().stages().fills().suspend();
+    }
+
+    /// Unlogged: resumes the world's stage fills.
+    fn reset_ends(&self) {
+        self.world().stages().fills().resume();
     }
 
     /// Unlogged, as the world answers it: [`World::answer_surface_pages`].
@@ -523,9 +758,19 @@ impl GpuDevice<FakePlatform> for Fk<kind::Device> {
         FAKE_OWN_MEMORY
     }
 
+    /// [`FAKE_MEMORY_HEAPS`], unlogged.
+    fn memory_heaps_total(&self) -> u64 {
+        FAKE_MEMORY_HEAPS
+    }
+
     /// [`FAKE_LINEAR_ROW_ALIGNMENT`], unlogged.
     fn linear_row_alignment(&self) -> u64 {
         FAKE_LINEAR_ROW_ALIGNMENT
+    }
+
+    /// As [`set_integrated`](Fk::set_integrated) set it (yes by default), unlogged.
+    fn is_integrated(&self) -> bool {
+        self.with_model(|m: &DeviceModel| m.integrated)
     }
 
     /// `row_bytes` rounded up to the world's linear rows' alignment where it has one
@@ -553,17 +798,21 @@ impl GpuDevice<FakePlatform> for Fk<kind::Device> {
             length,
             pinned_gpu_address,
             contents,
-            deallocator,
+            mut deallocator,
             ..
         } = desc;
-        self.make(Policy::Caught, "newBufferWithDescriptor:", vec![arg], |w| {
+        let made = self.make(Policy::Caught, "newBufferWithDescriptor:", vec![arg], |w| {
             let backing = contents.map_or(Backing::Fresh, |c| Backing::At(c.ptr()));
-            let b = new_buffer(w, length, opts, backing, pinned_gpu_address)?;
+            let b = new_buffer(w, length, opts, backing, w.kept_pin(pinned_gpu_address))?;
             if let Model::Buffer(m) = &mut b.state().model {
-                m.desc_deallocator = deallocator.map(DescDeallocator);
+                m.desc_deallocator = deallocator.take().map(DescDeallocator);
             }
             Some(b)
-        })
+        });
+        // Refused: dropped unrun here, with no lock of the world's held, as the Vulkan platform
+        // drops it (core's `NoCopyDeallocator`).
+        drop(deallocator);
+        made
     }
 
     /// A heap of the value's size, with its options folded as Metal's heap descriptor folds
@@ -585,8 +834,9 @@ impl GpuDevice<FakePlatform> for Fk<kind::Device> {
                 Some(w.new_obj::<kind::Heap>(Model::Heap(HeapModel {
                     size,
                     options: opts,
-                    gpu_address: pinned.unwrap_or_else(|| w.alloc_gpu_va(size)),
+                    gpu_address: (w.kept_pin(pinned)).unwrap_or_else(|| w.alloc_gpu_va(size)),
                     mem,
+                    deallocator: None,
                     common: common(w, None),
                 })))
             },
@@ -598,11 +848,13 @@ impl GpuDevice<FakePlatform> for Fk<kind::Device> {
     }
 
     /// A heap of the value over `bytes`, logged with the bytes' pointer and length first; it
-    /// owns no memory of its own.
+    /// owns no memory of its own, and runs `deallocator` as it dies (or later, where the world
+    /// runs deallocators late).
     fn new_heap_over_host_memory(
         &self,
         bytes: HostRange<'_>,
         desc: &HeapDesc,
+        deallocator: Option<NoCopyDeallocator>,
     ) -> RaiseResult<HeapMade<FakePlatform>> {
         let opts = fold_options(&desc.options);
         let (size, pinned) = (desc.size, desc.pinned_gpu_address);
@@ -618,8 +870,9 @@ impl GpuDevice<FakePlatform> for Fk<kind::Device> {
                 Some(w.new_obj::<kind::Heap>(Model::Heap(HeapModel {
                     size,
                     options: opts,
-                    gpu_address: pinned.unwrap_or_else(|| w.alloc_gpu_va(size)),
+                    gpu_address: (w.kept_pin(pinned)).unwrap_or_else(|| w.alloc_gpu_va(size)),
                     mem: None,
+                    deallocator,
                     common: common(w, None),
                 })))
             },
@@ -760,23 +1013,37 @@ impl GpuDevice<FakePlatform> for Fk<kind::Device> {
         ))
     }
 
-    /// The whole value is the call's first argument, then the options (0).
+    /// The whole value is the call's first argument, then the options (0). One refused for a
+    /// stage ([`Step::Stage`]) asks for the stage's fill at the make and notes it for the make's
+    /// caller ([`stage::refused_for`]), as the rt platform's make does, and answers
+    /// [`stage_refusal`], a gap of the platform's own.
     fn new_compute_pipeline_state_full(
         &self,
         desc: &FullComputePipelineDesc<'_, FakePlatform>,
     ) -> Result<Option<<FakePlatform as Platform>::ComputePipeline>, NsErrorText> {
-        fatal(self.make_or_error(
-            Policy::Fatal,
-            "newComputePipelineStateWithDescriptor:options:reflection:error:",
-            vec![Arg::val(desc), Arg::U64(0)],
-            |w| {
-                Some(new_pipeline::<kind::ComputePipeline>(
-                    w,
-                    Space::COMPUTE_PIPELINE,
-                    None,
-                ))
-            },
-        ))
+        let sel = "newComputePipelineStateWithDescriptor:options:reflection:error:";
+        let step = self.call(sel, vec![Arg::val(desc), Arg::U64(0)]);
+        if let Step::Stage(refused) = step {
+            let fills = self.world().stages().fills();
+            stage::refused_for(&fills.fill(refused, Site::Make));
+            note_relayed_gap();
+            return Err(stage_refusal(refused));
+        }
+        let w = self.world().clone();
+        fatal(step.create_or_error(Policy::Fatal, sel, || {
+            let made = new_pipeline::<kind::ComputePipeline>(&w, Space::COMPUTE_PIPELINE, None);
+            Some(self.adopt(made))
+        }))
+    }
+}
+
+/// The `NSError` of a compute state's make refused for `stage`, whose compile is not in the
+/// store ([`Step::Stage`]).
+pub fn stage_refusal(stage: u64) -> NsErrorText {
+    NsErrorText {
+        domain: "FakeStageDomain".to_owned(),
+        code: 0,
+        description: format!("the fake refused it: stage {stage}'s compile is not in its store"),
     }
 }
 
@@ -803,6 +1070,12 @@ impl Fk<kind::Device> {
     /// `false` makes the fake a GPU of its own memory.
     pub fn set_unified_memory(&self, unified: bool) {
         self.with_model_mut(|m: &mut DeviceModel| m.unified_memory = unified);
+    }
+
+    /// Sets whether the device's GPU is an integrated one, which
+    /// [`is_integrated`](GpuDevice::is_integrated) answers from then on.
+    pub fn set_integrated(&self, integrated: bool) {
+        self.with_model_mut(|m: &mut DeviceModel| m.integrated = integrated);
     }
 }
 
@@ -899,6 +1172,10 @@ pub fn fake_caps() -> DeviceCaps {
 /// The fake device's `recommendedMaxWorkingSetSize`, which it answers as its own memory's budget
 /// too ([`GpuDevice::own_memory_budget`]).
 pub const FAKE_OWN_MEMORY: u64 = 0xcf5c_2c000;
+
+/// The fake device's memory heaps, summed ([`GpuDevice::memory_heaps_total`]): 24 GiB less
+/// 1 MiB, off the pool's 2 MiB granule, so the pool's range is seen rounded up.
+pub const FAKE_MEMORY_HEAPS: u64 = (24 << 30) - (1 << 20);
 
 /// The fake device's alignment of a linear BGRA8 image's rows ([`GpuDevice::linear_row_alignment`]):
 /// 256 bytes, as the Vulkan platform's runtime answers on Mesa's RADV, apart from Metal's 16.

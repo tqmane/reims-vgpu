@@ -1,0 +1,709 @@
+//! The host's side of the guest's messages: what each is answered with, and what the host sends
+//! the guest for it.
+
+use std::collections::HashMap;
+use std::sync::Arc;
+
+use crate::core::fourcc::FourCc;
+use crate::core::runtime::Runtime;
+use crate::core::sync::Mutex;
+use crate::paravirt::decoder::{self, Backend};
+use crate::paravirt::encoder::{self, Encoder, EncoderBackend};
+use crate::paravirt::lists::{self, MotionEstimationAnswer};
+use crate::paravirt::message::{GuestUuid, Message, read_header};
+use crate::paravirt::names::{self, HostMessage};
+use crate::paravirt::plist::{self, Value};
+use crate::paravirt::session::{LentSurface, Link, Session, surface_release};
+use crate::paravirt::status::{self, OsStatus};
+
+/// A codec the host's decoders decode.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Codec {
+    /// H.264, `avc1`.
+    H264,
+    /// HEVC, `hvc1`.
+    Hevc,
+    /// AV1, `av01`.
+    Av1,
+    /// VP9, `vp09`: decoded alone, as the host has no VP9 encoder.
+    Vp9,
+}
+
+impl Codec {
+    /// The CoreMedia codec type the guest names it by.
+    pub const fn fourcc(self) -> FourCc {
+        FourCc::new(match self {
+            Self::H264 => *b"avc1",
+            Self::Hevc => *b"hvc1",
+            Self::Av1 => *b"av01",
+            Self::Vp9 => *b"vp09",
+        })
+    }
+
+    /// The codec the CoreMedia codec type `fourcc` names, where the host decodes it.
+    pub fn from_fourcc(fourcc: FourCc) -> Option<Self> {
+        [Self::H264, Self::Hevc, Self::Av1, Self::Vp9]
+            .into_iter()
+            .find(|codec| codec.fourcc() == fourcc)
+    }
+}
+
+/// A decoder the host's video arm runs, as the decoder list names it.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Decoder {
+    /// Its codec.
+    pub codec: Codec,
+    /// The profiles it decodes, as VideoToolbox numbers them (H.264's `profile_idc`, HEVC's
+    /// `general_profile_idc`, AV1's `seq_profile`), in ascending order.
+    pub profiles: Vec<u32>,
+    /// The highest level it decodes, as the codec numbers it (H.264's `level_idc`, HEVC's
+    /// `general_level_idc`, AV1's `seq_level_idx`).
+    pub max_level: u32,
+}
+
+/// What a guest message is answered with: the status the guest's send returns, and the messages
+/// the host sends the guest for it, in order, each at most the guest's 16 KiB dequeue buffer.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Answer {
+    /// The status.
+    pub status: OsStatus,
+    /// The messages to the guest.
+    pub replies: Vec<Vec<u8>>,
+}
+
+impl Answer {
+    fn status(status: OsStatus) -> Self {
+        Self {
+            status,
+            replies: Vec::new(),
+        }
+    }
+
+    fn reply(reply: Vec<u8>) -> Self {
+        Self {
+            status: status::NO_ERROR,
+            replies: vec![reply],
+        }
+    }
+}
+
+/// The host's side: the decoders and encoders the host's video arm runs, the answers the module
+/// doc of [`crate::paravirt`] lists, and the sessions, by UUID, where it has a backend
+/// ([`Host::with_backend`], [`Host::with_encoders`]).
+#[derive(Default)]
+pub struct Host {
+    decoders: Vec<Decoder>,
+    /// The backend the decoder sessions decode on, and the runtime their threads run on; none
+    /// refuses every decoder create.
+    backend: Option<(Arc<dyn Backend>, Arc<dyn Runtime>)>,
+    encoders: Vec<Encoder>,
+    /// The backend the encoder sessions encode on, and the runtime their threads run on; none
+    /// lists no encoder and refuses every encoder create.
+    encoder_backend: Option<(Arc<dyn EncoderBackend>, Arc<dyn Runtime>)>,
+    sessions: Mutex<HashMap<GuestUuid, Session>>,
+}
+
+impl std::fmt::Debug for Host {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Host")
+            .field("decoders", &self.decoders)
+            .field("backend", &self.backend.is_some())
+            .field("encoders", &self.encoders)
+            .finish_non_exhaustive()
+    }
+}
+
+impl Host {
+    /// A host whose decoder list holds `decoders`, and which opens no session.
+    pub fn new(decoders: Vec<Decoder>) -> Self {
+        Self {
+            decoders,
+            ..Self::default()
+        }
+    }
+
+    /// A host whose decoder list holds `decoders`, each of whose sessions decodes on `backend`,
+    /// on a thread of `runtime`'s.
+    pub fn with_backend(
+        decoders: Vec<Decoder>,
+        backend: Arc<dyn Backend>,
+        runtime: Arc<dyn Runtime>,
+    ) -> Self {
+        Self {
+            decoders,
+            backend: Some((backend, runtime)),
+            ..Self::default()
+        }
+    }
+
+    /// This host, its encoder list holding `encoders`, each of whose sessions encodes on
+    /// `backend`, on a thread of `runtime`'s.
+    pub fn with_encoders(
+        self,
+        encoders: Vec<Encoder>,
+        backend: Arc<dyn EncoderBackend>,
+        runtime: Arc<dyn Runtime>,
+    ) -> Self {
+        Self {
+            encoders,
+            encoder_backend: Some((backend, runtime)),
+            ..self
+        }
+    }
+
+    /// The decoders the list holds.
+    pub fn decoders(&self) -> &[Decoder] {
+        &self.decoders
+    }
+
+    /// The encoders the list holds: none without an encoder backend.
+    pub fn encoders(&self) -> &[Encoder] {
+        if self.encoder_backend.is_some() {
+            &self.encoders
+        } else {
+            &[]
+        }
+    }
+
+    /// [`Self::deliver_lending`] of a message that lends nothing, with no link for sessions.
+    pub fn deliver(&self, bytes: &[u8]) -> Answer {
+        self.deliver_lending(bytes, Vec::new(), None)
+    }
+
+    /// Answers the guest's message `bytes`, as the kext took it from its client, with the
+    /// surfaces it lent and the link the host's later messages go on: a message that does not
+    /// read is malformed, one for a session goes to it (noErr, its replies sent on the link
+    /// later), and one for a UUID with none is answered so. A surface lent with a message that
+    /// keeps none is let go of at once.
+    pub fn deliver_lending(
+        &self,
+        bytes: &[u8],
+        surfaces: Vec<Arc<dyn LentSurface>>,
+        link: Option<Arc<dyn Link>>,
+    ) -> Answer {
+        let header = match read_header(bytes, 0).and_then(|_| Message::parse(bytes)) {
+            Ok(message) => message.header(),
+            Err(error) => {
+                let_go(link.as_deref(), &surfaces);
+                return Answer::status(error.status());
+            }
+        };
+        if HostMessage::from_fourcc(header.message_type).is_none() {
+            // Under the sessions' lock: a session's deliver queues the message or hands the reply
+            // over, and waits for nothing.
+            let sessions = self.sessions.lock();
+            if let Some(session) = sessions.get(&header.guest_uuid) {
+                return Answer::status(session.deliver(&header, bytes, surfaces, link));
+            }
+            drop(sessions);
+            let_go(link.as_deref(), &surfaces);
+            return Answer::status(status::SESSION_NOT_FOUND);
+        }
+        let_go(link.as_deref(), &surfaces);
+        self.answer(bytes, link)
+    }
+
+    /// Answers a message the host answers itself.
+    fn answer(&self, bytes: &[u8], link: Option<Arc<dyn Link>>) -> Answer {
+        let message = match Message::parse(bytes) {
+            Ok(message) => message,
+            Err(error) => return Answer::status(error.status()),
+        };
+        let header = message.header();
+        let Some(kind) = HostMessage::from_fourcc(header.message_type) else {
+            return Answer::status(status::SESSION_NOT_FOUND);
+        };
+        let replied = |reply: Result<Vec<u8>, crate::paravirt::WireError>| match reply {
+            Ok(reply) => Answer::reply(reply),
+            Err(error) => Answer::status(error.status()),
+        };
+        match kind {
+            HostMessage::DecoderList => replied(lists::decoder_list(&message, &self.decoders)),
+            HostMessage::DecoderCapabilities => {
+                replied(lists::decoder_capabilities(&message, &self.decoders))
+            }
+            HostMessage::EncoderList => replied(lists::encoder_list(&message, self.encoders())),
+            HostMessage::MotionEstimationList => match lists::motion_estimation_list(&message) {
+                Ok(MotionEstimationAnswer::Reply(reply)) => Answer::reply(reply),
+                Ok(MotionEstimationAnswer::Refused(status)) => Answer::status(status),
+                Err(error) => Answer::status(error.status()),
+            },
+            HostMessage::CreateDecoder => {
+                // A decoder create needs a nonzero `,cod` and reads `,ver`, as Apple's create
+                // reads them.
+                match (message.s32(names::CODEC), message.u32(names::VERSION)) {
+                    (Ok(Some(codec)), Ok(_)) if codec != 0 => {
+                        let status = self.create_decoder(header.guest_uuid, codec, link);
+                        Answer::reply(lists::create_reply(&message, status))
+                    }
+                    (Err(error), _) | (_, Err(error)) => Answer::status(error.status()),
+                    _ => Answer::status(status::MALFORMED_MESSAGE),
+                }
+            }
+            HostMessage::CreateEncoder => {
+                // An encoder create needs a nonzero `,cod` and reads `,ver`, `,cid` and `,gin`.
+                let read = || -> Result<_, crate::paravirt::WireError> {
+                    let codec = message.s32(names::CODEC)?;
+                    let version = message.u32(names::VERSION)?;
+                    let asked = match message.property_list_bytes(names::CODEC_ID)? {
+                        Some(bytes) if !bytes.is_empty() => Some(plist::decode(bytes)?),
+                        _ => None,
+                    };
+                    message.property_list_bytes(names::GUEST_INFO)?;
+                    Ok((codec, version, asked))
+                };
+                match read() {
+                    Ok((Some(codec), version, asked)) if codec != 0 => {
+                        let status = self.create_encoder(
+                            header.guest_uuid,
+                            codec,
+                            version.unwrap_or(0),
+                            asked.as_ref(),
+                            link,
+                        );
+                        Answer::reply(lists::create_reply(&message, status))
+                    }
+                    Err(error) => Answer::status(error.status()),
+                    _ => Answer::status(status::MALFORMED_MESSAGE),
+                }
+            }
+            HostMessage::CreateMotionEstimation => match message.u32(names::VERSION) {
+                Ok(_) => Answer::reply(lists::create_reply(
+                    &message,
+                    status::MOTION_ESTIMATION_PROCESSOR_NOT_FOUND,
+                )),
+                Err(error) => Answer::status(error.status()),
+            },
+            // `-all` ends every session, any other close the one of its UUID, where there is
+            // one.
+            HostMessage::Destroy => {
+                let ended = if header.message_type == FourCc::new(*b"-all") {
+                    std::mem::take(&mut *self.sessions.lock())
+                        .into_values()
+                        .collect()
+                } else {
+                    self.sessions
+                        .lock()
+                        .remove(&header.guest_uuid)
+                        .into_iter()
+                        .collect::<Vec<_>>()
+                };
+                drop(ended);
+                Answer::status(status::NO_ERROR)
+            }
+            HostMessage::Jpeg => {
+                Answer::reply(lists::jpeg_reply(&message, status::NO_JPEG_HARDWARE))
+            }
+        }
+    }
+
+    /// Opens a decoder session of the codec type `codec` for `uuid`, replacing one it had: noErr,
+    /// or kVTCouldNotFindVideoDecoderErr where the host has no backend or no decoder of it.
+    fn create_decoder(&self, uuid: GuestUuid, codec: i32, link: Option<Arc<dyn Link>>) -> OsStatus {
+        let codec = Codec::from_fourcc(FourCc(u32::from_be_bytes(codec.to_be_bytes())))
+            .filter(|codec| self.decoders.iter().any(|d| d.codec == *codec));
+        let (Some(codec), Some((backend, runtime))) = (codec, &self.backend) else {
+            return status::COULD_NOT_FIND_VIDEO_DECODER;
+        };
+        match decoder::start(uuid, codec, Arc::clone(backend), Arc::clone(runtime), link) {
+            Ok(session) => {
+                let replaced = self.sessions.lock().insert(uuid, session);
+                drop(replaced);
+                status::NO_ERROR
+            }
+            Err(error) => {
+                log::warn!("hardware video: a decoder session's thread did not start: {error}");
+                status::COULD_NOT_FIND_VIDEO_DECODER
+            }
+        }
+    }
+}
+
+impl Host {
+    /// Opens an encoder session of the codec type `codec` for `uuid`, replacing one it had:
+    /// noErr, or kVTCouldNotFindVideoEncoderErr where the host has no encoder of it, or `asked`
+    /// names another than the ID its encoder of it is listed by, Apple's hardware encoder's
+    /// ([`lists::apple_encoder_id`]).
+    fn create_encoder(
+        &self,
+        uuid: GuestUuid,
+        codec: i32,
+        version: u32,
+        asked: Option<&Value>,
+        link: Option<Arc<dyn Link>>,
+    ) -> OsStatus {
+        let codec = Codec::from_fourcc(FourCc(u32::from_be_bytes(codec.to_be_bytes())));
+        let encoder = codec.and_then(|codec| self.encoders().iter().find(|e| e.codec == codec));
+        let named = |encoder: &Encoder| {
+            asked.is_none_or(|asked| asked.as_str() == Some(lists::apple_encoder_id(encoder.codec)))
+        };
+        let (Some(encoder), Some((backend, runtime))) =
+            (encoder.filter(|e| named(e)), &self.encoder_backend)
+        else {
+            return status::COULD_NOT_FIND_VIDEO_ENCODER;
+        };
+        let started = encoder::start(
+            uuid,
+            encoder.clone(),
+            version,
+            Arc::clone(backend),
+            Arc::clone(runtime),
+            link,
+        );
+        match started {
+            Ok(session) => {
+                let replaced = self.sessions.lock().insert(uuid, session);
+                drop(replaced);
+                status::NO_ERROR
+            }
+            Err(error) => {
+                log::warn!("hardware video: an encoder session's thread did not start: {error}");
+                status::COULD_NOT_FIND_VIDEO_ENCODER
+            }
+        }
+    }
+}
+
+/// Lets go of `surfaces` on `link`: a `rels` of their IDs, where there are any.
+fn let_go(link: Option<&dyn Link>, surfaces: &[Arc<dyn LentSurface>]) {
+    if surfaces.is_empty() {
+        return;
+    }
+    let ids: Vec<u64> = surfaces.iter().map(|surface| surface.id()).collect();
+    if !link.is_some_and(|link| link.send(&surface_release(&ids))) {
+        log::warn!(
+            "hardware video: a release of {} lent surfaces was not sent",
+            ids.len()
+        );
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::paravirt::message::{GuestUuid, MessageFlags, MessageWriter};
+    use crate::paravirt::plist::{Value, encode};
+
+    fn decoders() -> Vec<Decoder> {
+        vec![
+            Decoder {
+                codec: Codec::H264,
+                profiles: vec![66, 77, 100],
+                max_level: 52,
+            },
+            Decoder {
+                codec: Codec::Hevc,
+                profiles: vec![1, 2, 3],
+                max_level: 153,
+            },
+        ]
+    }
+
+    fn request(kind: &[u8; 4]) -> MessageWriter {
+        MessageWriter::new(
+            FourCc::new(*kind),
+            MessageFlags::GUEST_EXPECTS_REPLY,
+            Some(GuestUuid([0x5a; 16])),
+            9,
+        )
+    }
+
+    /// The one reply `answer` holds, checked as the reply to a request of `kind`, and its status.
+    fn one_reply(answer: &Answer, kind: &[u8; 4]) -> Vec<u8> {
+        assert_eq!(answer.status, 0);
+        let [reply] = answer.replies.as_slice() else {
+            panic!("one reply, not {}", answer.replies.len())
+        };
+        let header = Message::parse(reply).unwrap().header();
+        assert_eq!(header.message_type, FourCc::new(*kind));
+        assert_eq!(header.flags, MessageFlags::REPLY_TO_GUEST);
+        assert_eq!(header.guest_uuid, GuestUuid([0x5a; 16]));
+        assert_eq!(header.reply_id, 9);
+        reply.clone()
+    }
+
+    fn levels(level: i64, keys: &[&str]) -> Value {
+        Value::Dictionary(
+            keys.iter()
+                .map(|k| ((*k).to_owned(), Value::Integer(level)))
+                .collect(),
+        )
+    }
+
+    fn integers(values: &[i64]) -> Value {
+        Value::Array(values.iter().map(|&v| Value::Integer(v)).collect())
+    }
+
+    /// `decs` lists each decoder, its profiles and its level, as the module doc of `lists` says.
+    #[test]
+    fn the_decoder_list_names_each_decoder_with_its_profiles_and_level() {
+        let mut decs = request(b"decs");
+        decs.u32(names::VERSION, 6);
+        let reply = one_reply(&Host::new(decoders()).deliver(&decs.finish()), b"decs");
+        let message = Message::parse(&reply).unwrap();
+        assert_eq!(message.u32(names::VERSION).unwrap(), Some(6));
+        let entry = |id: &str, name: &str, codec: &str, profiles: &[i64], level: i64| {
+            let details = profiles
+                .iter()
+                .map(|p| (p.to_string(), levels(level, &["VTMaxDecodeLevel"])))
+                .collect();
+            Value::dictionary([
+                ("CMClassImplementationID", Value::string(id)),
+                ("CMClassImplementationName", Value::string(name)),
+                ("IsPreferredInternalPlugin", Value::Boolean(false)),
+                ("VTCodecType", Value::Array(vec![Value::string(codec)])),
+                ("VTRating", Value::Integer(400)),
+                (
+                    "VTDecoderCapabilities",
+                    Value::dictionary([
+                        ("VTPerProfileDetails", Value::Dictionary(details)),
+                        ("VTSupportedProfileArray", integers(profiles)),
+                    ]),
+                ),
+            ])
+        };
+        let expected = Value::Array(vec![
+            entry(
+                "reims-vgpu-video.videodecoder.avc",
+                "reims-vgpu-video Decoder - AVC",
+                "avc1",
+                &[66, 77, 100],
+                52,
+            ),
+            entry(
+                "reims-vgpu-video.videodecoder.hevc",
+                "reims-vgpu-video Decoder - HEVC",
+                "hvc1",
+                &[1, 2, 3],
+                153,
+            ),
+        ]);
+        assert_eq!(
+            message.property_list_bytes(names::DECODERS).unwrap(),
+            Some(encode(&expected).as_slice())
+        );
+    }
+
+    /// A host with no decoder lists none.
+    #[test]
+    fn a_host_with_no_decoder_lists_none() {
+        let mut decs = request(b"decs");
+        decs.u32(names::VERSION, 6);
+        let reply = one_reply(&Host::default().deliver(&decs.finish()), b"decs");
+        let message = Message::parse(&reply).unwrap();
+        assert_eq!(
+            message.property_list_bytes(names::DECODERS).unwrap(),
+            Some(encode(&Value::Array(Vec::new())).as_slice())
+        );
+    }
+
+    /// `dcap` answers the capabilities of a codec the host decodes, and NULL for any other.
+    #[test]
+    fn a_decoders_capabilities_are_its_profiles_and_level() {
+        let host = Host::new(decoders());
+        let mut dcap = request(b"dcap");
+        dcap.s32(names::CODEC, FourCc::new(*b"hvc1").0.cast_signed());
+        let reply = one_reply(&host.deliver(&dcap.finish()), b"dcap");
+        let message = Message::parse(&reply).unwrap();
+        let support = |p: &str| {
+            (
+                p.to_owned(),
+                Value::dictionary([
+                    ("VTIsHardwareAccelerated", Value::Boolean(true)),
+                    ("VTMaxDecodeLevel", Value::Integer(153)),
+                    ("VTMaxPlaybackLevel", Value::Integer(153)),
+                ]),
+            )
+        };
+        let expected = Value::dictionary([
+            ("VTIsHDRAllowedOnDevice", Value::Boolean(true)),
+            (
+                "VTPerProfileSupport",
+                Value::Dictionary(vec![support("1"), support("2"), support("3")]),
+            ),
+            ("VTSupportedProfiles", integers(&[1, 2, 3])),
+        ]);
+        assert_eq!(
+            message
+                .property_list_bytes(names::DECODER_CAPABILITIES)
+                .unwrap(),
+            Some(encode(&expected).as_slice())
+        );
+        assert_eq!(message.u32(names::VERSION).unwrap(), Some(6));
+        let mut vp9 = request(b"dcap");
+        vp9.s32(names::CODEC, FourCc::new(*b"vp09").0.cast_signed());
+        let reply = one_reply(&host.deliver(&vp9.finish()), b"dcap");
+        let message = Message::parse(&reply).unwrap();
+        assert_eq!(
+            message
+                .property_list_bytes(names::DECODER_CAPABILITIES)
+                .unwrap(),
+            Some(&[][..])
+        );
+    }
+
+    /// A host that decodes VP9 lists `vp09` beside the others, its profiles and level as `vpcC`
+    /// numbers them, and answers its capabilities; a create of it opens a session.
+    #[test]
+    fn a_vp9_decoder_is_listed_and_answers_its_capabilities() {
+        let mut list = decoders();
+        list.push(Decoder {
+            codec: Codec::Vp9,
+            profiles: vec![0, 2],
+            max_level: 62,
+        });
+        let host = Host::new(list);
+        let mut decs = request(b"decs");
+        decs.u32(names::VERSION, 6);
+        let reply = one_reply(&host.deliver(&decs.finish()), b"decs");
+        let message = Message::parse(&reply).unwrap();
+        let listed = plist::decode(
+            message
+                .property_list_bytes(names::DECODERS)
+                .unwrap()
+                .unwrap(),
+        )
+        .unwrap();
+        let Value::Array(entries) = listed else {
+            panic!("a list")
+        };
+        assert_eq!(entries.len(), 3, "H.264, HEVC and VP9");
+        let details = ["0", "2"]
+            .map(|p| (p.to_owned(), levels(62, &["VTMaxDecodeLevel"])))
+            .to_vec();
+        let expected = Value::dictionary([
+            (
+                "CMClassImplementationID",
+                Value::string("reims-vgpu-video.videodecoder.vp9"),
+            ),
+            (
+                "CMClassImplementationName",
+                Value::string("reims-vgpu-video Decoder - VP9"),
+            ),
+            ("IsPreferredInternalPlugin", Value::Boolean(false)),
+            ("VTCodecType", Value::Array(vec![Value::string("vp09")])),
+            ("VTRating", Value::Integer(400)),
+            (
+                "VTDecoderCapabilities",
+                Value::dictionary([
+                    ("VTPerProfileDetails", Value::Dictionary(details)),
+                    ("VTSupportedProfileArray", integers(&[0, 2])),
+                ]),
+            ),
+        ]);
+        assert_eq!(entries[2], expected);
+        let mut dcap = request(b"dcap");
+        dcap.s32(names::CODEC, FourCc::new(*b"vp09").0.cast_signed());
+        let reply = one_reply(&host.deliver(&dcap.finish()), b"dcap");
+        let message = Message::parse(&reply).unwrap();
+        let capabilities = plist::decode(
+            message
+                .property_list_bytes(names::DECODER_CAPABILITIES)
+                .unwrap()
+                .unwrap(),
+        )
+        .unwrap();
+        assert_eq!(
+            capabilities.get("VTSupportedProfiles"),
+            Some(&integers(&[0, 2]))
+        );
+    }
+
+    /// `encs` and `meps` list nothing; `meps` from a guest older than protocol 6 is refused with
+    /// no reply.
+    #[test]
+    fn no_encoder_and_no_motion_estimation_are_listed() {
+        let host = Host::new(decoders());
+        let mut encs = request(b"encs");
+        encs.u32(names::VERSION, 6);
+        let reply = one_reply(&host.deliver(&encs.finish()), b"encs");
+        let message = Message::parse(&reply).unwrap();
+        let empty = encode(&Value::Array(Vec::new()));
+        assert_eq!(
+            message.property_list_bytes(names::ENCODERS).unwrap(),
+            Some(empty.as_slice())
+        );
+        let mut meps = request(b"meps");
+        meps.u32(names::VERSION, 6);
+        let reply = one_reply(&host.deliver(&meps.finish()), b"meps");
+        let message = Message::parse(&reply).unwrap();
+        assert_eq!(
+            message
+                .property_list_bytes(names::MOTION_ESTIMATORS)
+                .unwrap(),
+            Some(empty.as_slice())
+        );
+        let mut old = request(b"meps");
+        old.u32(names::VERSION, 5);
+        assert_eq!(
+            host.deliver(&old.finish()),
+            Answer::status(status::UNSUPPORTED_GUEST)
+        );
+    }
+
+    /// A create is refused in its reply's `,err`, as for a codec the host lacks, and its close
+    /// taken; a create with no codec type is malformed, with no reply.
+    #[test]
+    fn a_create_is_refused_in_its_reply_and_its_close_taken() {
+        let host = Host::new(decoders());
+        for (kind, refused) in [
+            (b"+dec", status::COULD_NOT_FIND_VIDEO_DECODER),
+            (b"+enc", status::COULD_NOT_FIND_VIDEO_ENCODER),
+        ] {
+            let mut create = request(kind);
+            create.s32(names::CODEC, FourCc::new(*b"avc1").0.cast_signed());
+            create.u32(names::VERSION, 6);
+            let reply = one_reply(&host.deliver(&create.finish()), kind);
+            let message = Message::parse(&reply).unwrap();
+            assert_eq!(message.s32(names::ERROR).unwrap(), Some(refused));
+            assert_eq!(message.u32(names::VERSION).unwrap(), Some(6));
+            assert!(
+                message
+                    .property_list_bytes(names::HOST_INFO)
+                    .unwrap()
+                    .is_some()
+            );
+            let mut bare = request(kind);
+            bare.u32(names::VERSION, 6);
+            assert_eq!(
+                host.deliver(&bare.finish()),
+                Answer::status(status::MALFORMED_MESSAGE)
+            );
+        }
+        let mut mep = request(b"+mep");
+        mep.u32(names::VERSION, 6);
+        let reply = one_reply(&host.deliver(&mep.finish()), b"+mep");
+        let message = Message::parse(&reply).unwrap();
+        assert_eq!(
+            message.s32(names::ERROR).unwrap(),
+            Some(status::MOTION_ESTIMATION_PROCESSOR_NOT_FOUND)
+        );
+        for kind in [b"-dec", b"-enc", b"-mep", b"-uui", b"-all"] {
+            assert_eq!(
+                host.deliver(&request(kind).finish()),
+                Answer::status(status::NO_ERROR)
+            );
+        }
+    }
+
+    /// A JPEG request is answered with no JPEG hardware; a session's message, as for a UUID with
+    /// none; bytes with no message header, as malformed.
+    #[test]
+    fn jpeg_session_and_unreadable_messages() {
+        let host = Host::new(decoders());
+        let reply = one_reply(&host.deliver(&request(b"jcap").finish()), b"jcap");
+        let message = Message::parse(&reply).unwrap();
+        assert_eq!(
+            message.s32(names::ERROR).unwrap(),
+            Some(status::NO_JPEG_HARDWARE)
+        );
+        assert_eq!(
+            host.deliver(&request(b"dfrm").finish()),
+            Answer::status(status::SESSION_NOT_FOUND)
+        );
+        assert_eq!(
+            host.deliver(&[0; 48]),
+            Answer::status(status::MALFORMED_MESSAGE)
+        );
+    }
+}

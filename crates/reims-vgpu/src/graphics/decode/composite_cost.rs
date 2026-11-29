@@ -3,8 +3,8 @@
 //! Liquid Glass desktop is cut (a lane's bench of a window drag at 1920 x 1200 points counted 63
 //! render encoders and about 170 draws a frame of context 1 on car 9), its walk on the decoding
 //! thread, and when its GPU work ends. A measurement, run by hand in a release build, holding the
-//! host's GPU (`cargo nextest run -p reims-vgpu --release --no-default-features --features
-//! reims-vgpu/vulkan --run-ignored only -E 'test(composite_cost)' --no-capture`).
+//! host's GPU (`cargo nextest run -p reims-vgpu --release --run-ignored only -E
+//! 'test(composite_cost)' --no-capture`), on the rt platform.
 //!
 //! A frame is one command buffer of [`Shape::passes`] render passes over a target of
 //! [`Shape::width`] x [`Shape::height`] BGRA8 texels, each pass loading what the one before it
@@ -389,6 +389,8 @@ impl<P: ApiPlatform> Bench<P> {
         // Its frames are a process's, as a queue's ring hands them, in context 0, whose objects
         // the ids above are.
         decoder.set_context(Some(0));
+        // Its walks paced as a lane's thread's are ([`super::split`], "How far ahead of the GPU").
+        decoder.set_pace_anywhere(true);
         if let Some(us) = shape.split_us {
             decoder.set_split_after(Some(Duration::from_micros(us)));
         }
@@ -485,10 +487,10 @@ fn measure<P: ApiPlatform>(name: &str, mut bench: Bench<P>) {
     }
 }
 
-/// On the Vulkan platform.
+/// On the rt platform.
 #[test]
 #[ignore = "a measurement, run by hand in a release build holding the GPU: prints a frame's times"]
-fn on_vulkan_composite_cost() {
-    let bench = Bench::<reims_vgpu_vulkan::VulkanPlatform>::new(Shape::chosen());
-    measure("vulkan", bench);
+fn on_rt_composite_cost() {
+    let bench = Bench::<reims_vgpu_vulkan::RtPlatform>::new(Shape::chosen());
+    measure("rt", bench);
 }

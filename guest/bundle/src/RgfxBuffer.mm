@@ -10,6 +10,7 @@
 
 #include <mach/mach.h>
 #include <mach/mach_vm.h>
+#include <os/lock.h>
 
 #include <algorithm>
 #include <atomic>
@@ -141,22 +142,22 @@ constexpr uint64_t kRgfxApplePool = 131072;
 
 /// Whether a texture over a buffer of `length` bytes, from `offset` with rows `bytesPerRow` apart,
 /// of `height` rows of `rowBytes` bytes of texels in each of `slices` slices (a 2D array's,
-/// `array`, rounded up to 128 bytes apart), is nil. On every device, where the host's platform
-/// answers it nil, as Metal does on the M3 Max under macOS 27.0.1 (metal2vulkan's linear_plan.rs
-/// "Length", and `tbpa`, dgpu-oracle.md Q11): its texels end past the length, the buffer is at
-/// least 16 KiB, and the slices, each its rows' whole pitch, end past the length rounded up to 16
-/// KiB, the buffer's allocation; the AMD 5300M and the Intel 630 make it past the allocation too
-/// (`tbpa`, macOS 26.7.1), but the host's platform refuses a create the bundle posts for one.
-/// And where `appleAllocation` is not 0, an Apple GPU's allocation of the buffer
-/// (rgfxAppleAllocation), where the texture ends past it from the buffer's start, as the M3 Max
-/// answers it nil (`oracle_pastlen Apple limits`): a 2D texture's last texel or a texture buffer's,
-/// whatever the bytes per row past them, and a 2D array's slices, each its rows' whole pitch, its
-/// texels inside the length or not (two slices of 64 x 16 R32Uint, rows 512 bytes apart, from 256
-/// over 16384 bytes: the last texel at the length, the slices' end 256 bytes past it). Short of
-/// both the texture is made over bytes past the length however far.
+/// `array`, rounded up to 128 bytes apart), is nil. Its end, counted from the buffer's start, is a
+/// 2D texture's or a texture buffer's last texel, whatever the bytes per row past it, and a 2D
+/// array's slices' end, each slice its rows' whole pitch, as the M3 Max counts it under macOS
+/// 27.0.1 (`oracle_pastlen Apple limits`, dgpu-oracle.md Q11). On every device, where the host's
+/// platform answers it nil (metal2vulkan's linear_plan.rs "Length"): its texels end past the
+/// length, the buffer is at least 16 KiB, and the end lies past `hostAllocation`
+/// (rgfxHostAllocation); the AMD 5300M and the Intel 630 make it past the allocation too (`tbpa`,
+/// macOS 26.7.1), but the host's platform refuses a create the bundle posts for one. And where
+/// `appleAllocation` is not 0, an Apple GPU's allocation of the buffer (rgfxAppleAllocation),
+/// where the end lies past it, as the M3 Max answers it nil, a 2D array's with its texels inside
+/// the length too (two slices of 64 x 16 R32Uint, rows 512 bytes apart, from 256 over 16384
+/// bytes: the last texel at the length, the slices' end 256 bytes past it). Short of both the
+/// texture is made over bytes past the length however far.
 bool rgfxTexelsPastAllocation(uint64_t length, uint64_t offset, uint64_t bytesPerRow,
                               uint64_t height, uint64_t rowBytes, uint64_t slices, bool array,
-                              uint64_t appleAllocation)
+                              uint64_t hostAllocation, uint64_t appleAllocation)
 {
 	using wide = unsigned __int128;
 	const wide rows = std::max<uint64_t>(1, height);
@@ -164,14 +165,28 @@ bool rgfxTexelsPastAllocation(uint64_t length, uint64_t offset, uint64_t bytesPe
 	const wide image = static_cast<wide>(bytesPerRow) * rows;
 	const wide pitch = array ? (image + 127) / 128 * 128 : image;
 	const wide texelsEnd = offset + pitch * (count - 1) + bytesPerRow * (rows - 1) + rowBytes;
-	if (appleAllocation != 0 && (array ? offset + pitch * count : texelsEnd) > appleAllocation)
+	const wide end = array ? offset + pitch * count : texelsEnd;
+	if (appleAllocation != 0 && end > appleAllocation)
 		return true;
 	if (texelsEnd <= length || length < kRgfxAllocationGranule)
 		return false;
-	const wide allocation =
-	    (static_cast<wide>(length) + kRgfxAllocationGranule - 1) / kRgfxAllocationGranule *
-	    kRgfxAllocationGranule;
-	return offset + pitch * count > allocation;
+	return end > hostAllocation;
+}
+
+// Marks `buffer`, a no-copy buffer the escape note covers, as owing its note (RgfxEscapes), where
+// the device takes notes (RGFX_FEATURE_BUFFER_ESCAPED): one over the app's own pages
+// (BUFFER_OVER_PAGES), writable or of bit 24, and one over bytes already in a block of the
+// process's (BUFFER_OVER_HOST_MEMORY), Managed neither. A slab's buffer made the same way, with
+// an address of its own (RgfxSlabSource::Made's ownsAddress: a Shared one past 2 MiB over a slab
+// of the process's own pages, a device buffer or a no-copy one's shadow), is one too, as the host
+// takes every such message alike; one placed in a slab's heap (BUFFER_AT_OFFSET) is not. Before
+// any other thread sees the buffer.
+void rgfxOwesEscapeNote(RgfxBuffer *buffer, MTLResourceOptions options, RgfxSerializer *serializer)
+{
+	if (buffer != nil &&
+	    (options & MTLResourceStorageModeMask) != MTLResourceStorageModeManaged &&
+	    serializer->carriesBufferEscaped())
+		__atomic_store_n(&buffer->_rgfxEscape, 1, __ATOMIC_RELAXED);
 }
 } // namespace
 
@@ -215,6 +230,13 @@ bool rgfxTexelsPastAllocation(uint64_t length, uint64_t offset, uint64_t bytesPe
 	// YES for the buffer newBufferWithBytesNoCopy: makes (bufferWithBytesNoCopy), over the
 	// caller's bytes, which stays NonVolatile (setPurgeableState:).
 	BOOL _noCopy;
+	// YES for a Shared buffer over a pages block the host placed
+	// (RGFX_FEATURE_IMPORT_ADDRESSES_LATER): `_gpuAddress` is 0 until its first read asks the
+	// host (RgfxSerializer::pagesBufferAddress), and holds the answer from then on.
+	BOOL _asksAddress;
+	// Held while the buffer's escape note is posted (rgfxNoteEscape:), so a thread whose act
+	// comes while another's posts it returns only once it has gone. No post path takes it.
+	os_unfair_lock _escapeLock;
 }
 
 + (instancetype)bufferWithLength:(NSUInteger)length
@@ -349,6 +371,8 @@ bool rgfxTexelsPastAllocation(uint64_t length, uint64_t offset, uint64_t bytesPe
 	if (buffer != nil) {
 		buffer->_ownsAddress = made.ownsAddress;
 		buffer->_allocatedSize = range.size;
+		if (made.ownsAddress)
+			rgfxOwesEscapeNote(buffer, options, serializer);
 	}
 	return buffer;
 }
@@ -357,11 +381,14 @@ bool rgfxTexelsPastAllocation(uint64_t length, uint64_t offset, uint64_t bytesPe
                                length:(NSUInteger)length
                               options:(MTLResourceOptions)options
                           deallocator:(void (^)(void *, NSUInteger))deallocator
+                            maxLength:(NSUInteger)maxLength
                                region:(RgfxRegion *)region
                                 slabs:(RgfxSlabs *)slabs
                                device:(id<MTLDevice>)device
                            serializer:(RgfxSerializer *)serializer
 {
+	if (maxLength != 0 && length > maxLength)
+		return nil;
 	RgfxBuffer *buffer = [RgfxBuffer bufferOverBytes:pointer
 	                                          length:length
 	                                         options:options
@@ -396,13 +423,15 @@ bool rgfxTexelsPastAllocation(uint64_t length, uint64_t offset, uint64_t bytesPe
 		void (^done)(void) = nil;
 		if (appDeallocator != nil)
 			done = ^{ appDeallocator(pointer, length); };
-		return [RgfxBuffer bufferOverHostMemoryWithContents:pointer
-		                                      regionOffset:region->offsetOf(pointer)
-		                                            length:length
-		                                           options:options
-		                                       deallocator:done
-		                                            device:device
-		                                        serializer:serializer];
+		RgfxBuffer *placed = [RgfxBuffer bufferOverHostMemoryWithContents:pointer
+		                                                     regionOffset:region->offsetOf(pointer)
+		                                                           length:length
+		                                                          options:options
+		                                                      deallocator:done
+		                                                           device:device
+		                                                       serializer:serializer];
+		rgfxOwesEscapeNote(placed, options, serializer);
+		return placed;
 	}
 	bool writable = true;
 	if (pointer != nullptr && !rgfxMappedReadable(pointer, length, &writable))
@@ -482,6 +511,8 @@ bool rgfxTexelsPastAllocation(uint64_t length, uint64_t offset, uint64_t bytesPe
 		return nil;
 	buffer->_ownsAddress = made.ownsAddress;
 	buffer->_shadow = std::move(shadow);
+	if (made.ownsAddress)
+		rgfxOwesEscapeNote(buffer, options, serializer);
 	return buffer;
 }
 
@@ -537,8 +568,21 @@ bool rgfxTexelsPastAllocation(uint64_t length, uint64_t offset, uint64_t bytesPe
 	const MTLResourceOptions overPages =
 	    managed ? (hostOptions & ~MTLResourceStorageModeMask) | MTLResourceStorageModeShared
 	            : hostOptions;
-	RgfxCreated created = serializer->createBufferOverPages(
-	    length, static_cast<uint32_t>(overPages), block.offset, block.size, offset);
+	// At the GPU address the host gave the block's view, where it gave one
+	// (RGFX_FEATURE_IMPORT_ADDRESSES), which buffers over the same bytes share as they share the
+	// block; at the host's, asked where it is read, where the host answers the block before its
+	// view has an address (RGFX_FEATURE_IMPORT_ADDRESSES_LATER); else at a pick of the process's.
+	const bool later = serializer->pagesLater();
+	const bool hostAddress = later || block.gpuAddress != 0;
+	RgfxCreated created =
+	    later ? serializer->createBufferOverPagesLater(length, static_cast<uint32_t>(overPages),
+	                                                   block.offset, block.size, offset)
+	    : block.gpuAddress != 0
+	        ? serializer->createBufferOverPagesAt(length, static_cast<uint32_t>(overPages),
+	                                              block.offset, block.size, offset,
+	                                              block.gpuAddress)
+	        : serializer->createBufferOverPages(length, static_cast<uint32_t>(overPages),
+	                                            block.offset, block.size, offset);
 	const uint64_t at = block.offset;
 	if (created.obj_id == 0 || serializer->refused(created)) {
 		region->leavePages(at);
@@ -546,16 +590,25 @@ bool rgfxTexelsPastAllocation(uint64_t length, uint64_t offset, uint64_t bytesPe
 		return nil;
 	}
 	// A Managed one's CPU copy: the Shared buffer over the pages, destroyed once the Managed
-	// buffer's destroy is posted, its address then given back, and then the block.
+	// buffer's destroy is posted, its address then given back where it is a pick of the
+	// process's, and then the block.
 	const RgfxObjId copy = managed ? created.obj_id : 0;
-	const uint64_t copyPick = created.gpu_address;
+	const uint64_t copyPick = hostAddress ? 0 : created.gpu_address;
 	if (managed) {
+		// The app's own bytes, which its program wrote: nothing is said of them. At the copy's
+		// address where the host makes Managed buffers there (managedAtCopy): where the host
+		// placed the copy, its address asked of it now, which waits for the block's view.
+		uint64_t copyAddress = created.gpu_address + offset;
+		if (later)
+			copyAddress = serializer->managedAtCopy() ? serializer->pagesBufferAddress(copy) : 0;
 		created = serializer->createManagedBuffer(copy, length, static_cast<uint32_t>(options),
-		                                          RgfxSerializer::kDefaultAddressAlign, offset);
+		                                          length, RgfxSerializer::kDefaultAddressAlign,
+		                                          offset, copyAddress);
 		if (created.obj_id == 0 || serializer->refused(created)) {
 			region->leavePages(at);
 			serializer->destroy(copy, [serializer, copyPick, region, at] {
-				serializer->releaseAddress(copyPick);
+				if (copyPick != 0)
+					serializer->releaseAddress(copyPick);
 				region->release(at);
 			});
 			return nil;
@@ -569,8 +622,11 @@ bool rgfxTexelsPastAllocation(uint64_t length, uint64_t offset, uint64_t bytesPe
 		if (appDeallocator != nil)
 			appDeallocator(pointer, length);
 	};
+	// A Shared one the host placed has its address asked where it is read (gpuAddress).
+	const bool asksAddress = later && !managed;
+	const uint64_t address = asksAddress ? 0 : created.gpu_address + offset;
 	RgfxBuffer *buffer = [[RgfxBuffer alloc] initWithObjId:created.obj_id
-	                                            gpuAddress:created.gpu_address + offset
+	                                            gpuAddress:address
 	                                                length:length
 	                                               options:options
 	                                              contents:pointer
@@ -582,7 +638,9 @@ bool rgfxTexelsPastAllocation(uint64_t length, uint64_t offset, uint64_t bytesPe
 		                                           serializer->destroy(copy, [serializer,
 		                                                                      copyPick,
 		                                                                      released] {
-			                                           serializer->releaseAddress(copyPick);
+			                                           if (copyPick != 0)
+				                                           serializer->releaseAddress(
+				                                               copyPick);
 			                                           released();
 		                                           });
 	                                           }
@@ -592,10 +650,15 @@ bool rgfxTexelsPastAllocation(uint64_t length, uint64_t offset, uint64_t bytesPe
 		region->leavePages(at);
 		return nil;
 	}
-	buffer->_ownsAddress = YES;
+	// The host's address of the block's view is the block's, not the process's to give back; a
+	// Managed buffer's is its own pick, but where it shares its copy's, which goes back with the
+	// copy.
+	buffer->_ownsAddress = managed ? !created.sharesAddress : !hostAddress;
 	buffer->_addressPick = created.gpu_address;
+	buffer->_asksAddress = asksAddress;
 	buffer->_pagesRegion = region;
 	buffer->_pagesBlock = at;
+	rgfxOwesEscapeNote(buffer, options, serializer);
 	return buffer;
 }
 
@@ -698,7 +761,38 @@ bool rgfxTexelsPastAllocation(uint64_t length, uint64_t offset, uint64_t bytesPe
 
 - (uint64_t)gpuAddress
 {
-	return _gpuAddress;
+	RgfxEscapes(self, RGFX_BUFFER_ESCAPED_GPU_ADDRESS);
+	uint64_t at = __atomic_load_n(&_gpuAddress, __ATOMIC_RELAXED);
+	// Where the host placed it, asked of the host at the first read, which answers once the
+	// buffer lies there; a read on another thread meanwhile asks too, and is answered the same.
+	// No answer keeps it 0, and the next read asks again.
+	if (at == 0 && _asksAddress && _serializer != nullptr) {
+		at = _serializer->pagesBufferAddress(_objId);
+		if (at != 0)
+			__atomic_store_n(&_gpuAddress, at, __ATOMIC_RELAXED);
+	}
+	return at;
+}
+
+// The note goes once for the buffer's life: the first act posts it under the buffer's lock, and
+// clears the flag with a release store only once it is posted or held to go before the next
+// command buffer (RgfxSerializer::bufferEscaped), so an act on another thread meanwhile waits on
+// the lock and returns after it. A post the route refuses leaves the note owed, for the next act.
+- (BOOL)rgfxNoteEscape:(uint32_t)kind
+{
+	os_unfair_lock_lock(&_escapeLock);
+	bool gone = __atomic_load_n(&_rgfxEscape, __ATOMIC_RELAXED) == 0;
+	if (!gone && _serializer != nullptr && _serializer->bufferEscaped(_objId, kind)) {
+		__atomic_store_n(&_rgfxEscape, 0, __ATOMIC_RELEASE);
+		gone = true;
+	}
+	os_unfair_lock_unlock(&_escapeLock);
+	if (!gone) {
+		static std::atomic<bool> logged{false};
+		if (!logged.exchange(true))
+			rgfxLogLine(@"RGFX: a no-copy buffer's escape note was refused; it goes at its next act");
+	}
+	return gone ? YES : NO;
 }
 
 // The buffer's options as Metal answers them (measured on the M3 Max under macOS 27): those it was
@@ -790,11 +884,35 @@ RGFX_RESOURCE_SPI
 	_serializer->bufferDidModifyRange([self rgfxObjId], range.location, range.length);
 }
 
+- (uint64_t)rgfxRangeObjId
+{
+	// As didModifyRange: tells the host, with no shadow to sync in first.
+	if ([self storageMode] != MTLStorageModeManaged || _ownsContents || _serializer == nullptr ||
+	    _shadow != nullptr)
+		return 0;
+	return [self rgfxObjId];
+}
+
 // --- what a buffer that is not sparse or remote answers ------------------------------
 
 - (BOOL)rgfxOverCallerBytes
 {
 	return _noCopy;
+}
+
+// The bytes from the buffer's start the host's platform makes a texture over it end within, for a
+// buffer of 16 KiB or more (metal2vulkan's linear_plan.rs "Length", as the M3 Max counts them):
+// a heap's buffer's heap's size, and any other's length rounded up to 16 KiB. The platform counts
+// a buffer over pages, a no-copy buffer's or one over the device's region, from the host
+// pointer's offset in its 16 KiB page, which the guest does not know and which only adds to the
+// bound: the length rounded up never reaches past it.
+- (uint64_t)rgfxHostAllocation
+{
+	id<MTLHeap> heap = self.heap;
+	if (heap != nil)
+		return heap.size;
+	const uint64_t g = kRgfxAllocationGranule;
+	return (_length + g - 1) / g * g;
 }
 
 // The bytes from the buffer's start an Apple GPU makes a texture over it end within: its
@@ -817,8 +935,8 @@ RGFX_RESOURCE_SPI
 }
 
 // Whether a texture of `descriptor` over the buffer from `offset`, rows `bytesPerRow` apart, is
-// nil for its texels' end past an Apple GPU's allocation of the buffer (rgfxTexelsPastAllocation),
-// logged once: a 2D texture, a 2D array, its slices where the linear form lays them, or a texture
+// nil for its end past the host's platform's allocation of the buffer (rgfxHostAllocation), or an
+// Apple GPU's (rgfxAppleAllocation) under its rules (rgfxTexelsPastAllocation), logged once: a 2D texture, a 2D array, its slices where the linear form lays them, or a texture
 // buffer, of a format whose texture a buffer backs (another is answered on its own). The M3 Max
 // answers a 2D texture's nil there as a texture buffer's (64 x 65 RGBA8Unorm over 16384 bytes, 64
 // x 129 over 20000; `tbpa`, dgpu-oracle.md Q11), where the x86 Macs make both, and so it does past
@@ -838,16 +956,17 @@ RGFX_RESOURCE_SPI
 	const uint64_t rowBytes = static_cast<uint64_t>(descriptor.width) * block.bytes;
 	const uint64_t apple = rgfxAppleGPU(self.device) ? [self rgfxAppleAllocation] : 0;
 	if (!rgfxTexelsPastAllocation([self length], offset, bytesPerRow, descriptor.height, rowBytes,
-	                              array ? descriptor.arrayLength : 1, array, apple))
+	                              array ? descriptor.arrayLength : 1, array,
+	                              [self rgfxHostAllocation], apple))
 		return NO;
 	static std::atomic<bool> logged{false};
 	if (!logged.exchange(true)) {
-		NSLog(@"RGFX: a texture of type %lu over buffer 0x%llx of %lu bytes past its allocation "
-		      @"(offset %lu, %lu bytes a row, %lu x %lu%s): answered nil",
-		      (unsigned long)descriptor.textureType, (unsigned long long)[self rgfxObjId],
-		      (unsigned long)[self length], (unsigned long)offset, (unsigned long)bytesPerRow,
-		      (unsigned long)descriptor.width, (unsigned long)descriptor.height,
-		      apple != 0 ? ", an Apple GPU's rules" : "");
+		rgfxLogLine(@"RGFX: a texture of type %lu over buffer 0x%llx of %lu bytes past its allocation "
+		            @"(offset %lu, %lu bytes a row, %lu x %lu%s): answered nil",
+		            (unsigned long)descriptor.textureType, (unsigned long long)[self rgfxObjId],
+		            (unsigned long)[self length], (unsigned long)offset, (unsigned long)bytesPerRow,
+		            (unsigned long)descriptor.width, (unsigned long)descriptor.height,
+		            apple != 0 ? ", an Apple GPU's rules" : "");
 	}
 	return YES;
 }
@@ -936,10 +1055,10 @@ RGFX_RESOURCE_SPI
 		if (bytesPerRow < rowBytes) {
 			static std::atomic<bool> logged{false};
 			if (!logged.exchange(true)) {
-				NSLog(@"RGFX: a texture buffer over buffer 0x%llx of %lu bytes a row, fewer than its "
-				      @"%llu texels' bytes: answered nil",
-				      (unsigned long long)[self rgfxObjId], (unsigned long)bytesPerRow,
-				      (unsigned long long)rowBytes);
+				rgfxLogLine(@"RGFX: a texture buffer over buffer 0x%llx of %lu bytes a row, fewer than its "
+				            @"%llu texels' bytes: answered nil",
+				            (unsigned long long)[self rgfxObjId], (unsigned long)bytesPerRow,
+				            (unsigned long long)rowBytes);
 			}
 			return nil;
 		}
@@ -949,9 +1068,9 @@ RGFX_RESOURCE_SPI
 			rgfxLinearTypeDies(descriptor, type, @"MTLTextureType2D");
 		static std::atomic<bool> logged{false};
 		if (!logged.exchange(true)) {
-			NSLog(@"RGFX: a texture over buffer 0x%llx of type %lu, not 2D, which the host does "
-			      @"not carry: answered nil",
-			      (unsigned long long)[self rgfxObjId], (unsigned long)descriptor.textureType);
+			rgfxLogLine(@"RGFX: a texture over buffer 0x%llx of type %lu, not 2D, which the host does "
+			            @"not carry: answered nil",
+			            (unsigned long long)[self rgfxObjId], (unsigned long)descriptor.textureType);
 		}
 		return nil;
 	}
@@ -968,9 +1087,9 @@ RGFX_RESOURCE_SPI
 		    rgfxDeviceMakesNoTextureOf(descriptor, self.device, /*overBuffer=*/true)) {
 			static std::atomic<bool> logged{false};
 			if (!logged.exchange(true)) {
-				NSLog(@"RGFX: a texture over buffer 0x%llx of format %llu, which "
-				      @"the host does not carry: answered nil",
-				      (unsigned long long)[self rgfxObjId], (unsigned long long)f);
+				rgfxLogLine(@"RGFX: a texture over buffer 0x%llx of format %llu, which "
+				            @"the host does not carry: answered nil",
+				            (unsigned long long)[self rgfxObjId], (unsigned long long)f);
 			}
 			return nil;
 		}
@@ -1030,27 +1149,27 @@ RGFX_RESOURCE_SPI
 	if (descriptor.storageMode != MTLStorageModeManaged) {
 		static std::atomic<bool> logged{false};
 		if (!logged.exchange(true)) {
-			NSLog(@"RGFX: a tiled texture over buffer 0x%llx with descriptor storage %lu, not "
-			      @"Managed, which Metal's validation asserts at: answered nil",
-			      (unsigned long long)[self rgfxObjId], (unsigned long)descriptor.storageMode);
+			rgfxLogLine(@"RGFX: a tiled texture over buffer 0x%llx with descriptor storage %lu, not "
+			            @"Managed, which Metal's validation asserts at: answered nil",
+			            (unsigned long long)[self rgfxObjId], (unsigned long)descriptor.storageMode);
 		}
 		return nil;
 	}
 	if ([self storageMode] != MTLStorageModeShared) {
 		static std::atomic<bool> logged{false};
 		if (!logged.exchange(true)) {
-			NSLog(@"RGFX: a tiled texture over buffer 0x%llx of storage %lu, not Shared, which "
-			      @"Metal's validation asserts at: answered nil",
-			      (unsigned long long)[self rgfxObjId], (unsigned long)[self storageMode]);
+			rgfxLogLine(@"RGFX: a tiled texture over buffer 0x%llx of storage %lu, not Shared, which "
+			            @"Metal's validation asserts at: answered nil",
+			            (unsigned long long)[self rgfxObjId], (unsigned long)[self storageMode]);
 		}
 		return nil;
 	}
 	if (descriptor.textureType != MTLTextureType2D) {
 		static std::atomic<bool> logged{false};
 		if (!logged.exchange(true)) {
-			NSLog(@"RGFX: a tiled texture over buffer 0x%llx of type %lu, not 2D, which the host "
-			      @"does not carry: answered nil",
-			      (unsigned long long)[self rgfxObjId], (unsigned long)descriptor.textureType);
+			rgfxLogLine(@"RGFX: a tiled texture over buffer 0x%llx of type %lu, not 2D, which the host "
+			            @"does not carry: answered nil",
+			            (unsigned long long)[self rgfxObjId], (unsigned long)descriptor.textureType);
 		}
 		return nil;
 	}
@@ -1064,12 +1183,12 @@ RGFX_RESOURCE_SPI
 		if (needs > [self length]) {
 			static std::atomic<bool> logged{false};
 			if (!logged.exchange(true)) {
-				NSLog(@"RGFX: a tiled texture past buffer 0x%llx's %lu bytes (offset %lu, "
-				      @"%lu bytes a row, %lu x %lu), which Metal's validation asserts at: "
-				      @"answered nil",
-				      (unsigned long long)[self rgfxObjId], (unsigned long)[self length],
-				      (unsigned long)offset, (unsigned long)bytesPerRow,
-				      (unsigned long)descriptor.width, (unsigned long)descriptor.height);
+				rgfxLogLine(@"RGFX: a tiled texture past buffer 0x%llx's %lu bytes (offset %lu, "
+				            @"%lu bytes a row, %lu x %lu), which Metal's validation asserts at: "
+				            @"answered nil",
+				            (unsigned long long)[self rgfxObjId], (unsigned long)[self length],
+				            (unsigned long)offset, (unsigned long)bytesPerRow,
+				            (unsigned long)descriptor.width, (unsigned long)descriptor.height);
 			}
 			return nil;
 		}
@@ -1087,13 +1206,13 @@ RGFX_RESOURCE_SPI
 	if (descriptor.mipmapLevelCount > 1) {
 		static std::atomic<bool> logged{false};
 		if (!logged.exchange(true)) {
-			NSLog(@"RGFX: a tiled texture over buffer 0x%llx of %lu mipmap levels (%lu x %lu, "
-			      @"format %lu, offset %lu, %lu bytes a row): %@ (logged once a process)",
-			      (unsigned long long)[self rgfxObjId],
-			      (unsigned long)descriptor.mipmapLevelCount, (unsigned long)descriptor.width,
-			      (unsigned long)descriptor.height, (unsigned long)descriptor.pixelFormat,
-			      (unsigned long)offset, (unsigned long)bytesPerRow,
-			      texture != nil ? @"made" : @"answered nil");
+			rgfxLogLine(@"RGFX: a tiled texture over buffer 0x%llx of %lu mipmap levels (%lu x %lu, "
+			            @"format %lu, offset %lu, %lu bytes a row): %@ (logged once a process)",
+			            (unsigned long long)[self rgfxObjId],
+			            (unsigned long)descriptor.mipmapLevelCount, (unsigned long)descriptor.width,
+			            (unsigned long)descriptor.height, (unsigned long)descriptor.pixelFormat,
+			            (unsigned long)offset, (unsigned long)bytesPerRow,
+			            texture != nil ? @"made" : @"answered nil");
 		}
 	}
 	return texture;
@@ -1136,10 +1255,10 @@ RGFX_RESOURCE_SPI
 	if (!made || descriptor.mipmapLevelCount != 1) {
 		static std::atomic<bool> logged{false};
 		if (!logged.exchange(true)) {
-			NSLog(@"RGFX: a linear texture over buffer 0x%llx of type %lu and %lu levels, which "
-			      @"Metal's validation ends the process at: answered nil",
-			      (unsigned long long)[self rgfxObjId], (unsigned long)type,
-			      (unsigned long)descriptor.mipmapLevelCount);
+			rgfxLogLine(@"RGFX: a linear texture over buffer 0x%llx of type %lu and %lu levels, which "
+			            @"Metal's validation ends the process at: answered nil",
+			            (unsigned long long)[self rgfxObjId], (unsigned long)type,
+			            (unsigned long)descriptor.mipmapLevelCount);
 		}
 		return nil;
 	}

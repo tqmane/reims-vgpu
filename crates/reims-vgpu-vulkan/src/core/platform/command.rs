@@ -1,10 +1,137 @@
 //! Platform trait: `CommandQueue`, `CommandBuffer`: queue and command-buffer selectors.
 
+use std::any::Any;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+
 use super::event::EventRef;
 use super::types::{CommandBufferStatus, NsErrorText};
 use super::values::ComputePassDesc;
 use super::{Handle, Platform};
 use crate::core::raise::{OnFault, RaiseResult};
+use crate::core::sync::Mutex;
+
+/// No Metal counterpart: a copy of host pages the platform keeps for a buffer or heap over them,
+/// as its `escaped_copy` answers it ([`Buffer::escaped_copy`](super::resource::Buffer::escaped_copy),
+/// [`Heap::escaped_copy`](super::resource::Heap::escaped_copy)): the platform's own, which only
+/// it reads.
+pub type EscapedCopy = Arc<dyn Any + Send + Sync>;
+
+/// No Metal counterpart: a process's escaped copies, those under its objects whose identity left
+/// its Metal with no message naming them (`reims-vgpu`'s `decode/escape.rs`): a buffer whose
+/// `gpuAddress` the app read, that an argument encoder wrote, under a texture whose
+/// `gpuResourceID` the app read, or that joined a residency set, and a heap, whose address is the
+/// guest's own pick, from its make. The GPU may reach each through memory with no use naming it,
+/// so each commit of the process's command buffers brings each up to date
+/// ([`CommandBuffer::reaches_escaped`]). A copy is held once however many of its objects escaped,
+/// until the last of them goes; the list is the process's, so a use costs no pass over the copies
+/// of others.
+#[derive(Clone, Default)]
+pub struct EscapedCopies(Arc<Mutex<Vec<(EscapedCopy, usize)>>>);
+
+impl EscapedCopies {
+    /// One more escaped object over `copy`.
+    pub fn add(&self, copy: &EscapedCopy) {
+        let mut held = self.0.lock();
+        match held.iter_mut().find(|(c, _)| Arc::ptr_eq(c, copy)) {
+            Some((_, objects)) => *objects += 1,
+            None => held.push((Arc::clone(copy), 1)),
+        }
+    }
+
+    /// One escaped object over `copy` gone: the copy leaves with the last.
+    pub fn remove(&self, copy: &EscapedCopy) {
+        let mut held = self.0.lock();
+        let Some(at) = held.iter().position(|(c, _)| Arc::ptr_eq(c, copy)) else {
+            return;
+        };
+        let last = held.get_mut(at).is_some_and(|(_, objects)| {
+            *objects -= 1;
+            *objects == 0
+        });
+        if last {
+            held.swap_remove(at);
+        }
+    }
+
+    /// How many copies are held.
+    pub fn len(&self) -> usize {
+        self.0.lock().len()
+    }
+
+    /// Whether none is.
+    pub fn is_empty(&self) -> bool {
+        self.0.lock().is_empty()
+    }
+
+    /// The copies held now.
+    pub fn copies(&self) -> Vec<EscapedCopy> {
+        self.0.lock().iter().map(|(c, _)| Arc::clone(c)).collect()
+    }
+}
+
+/// No Metal counterpart: the guest's names for a command buffer's work, which the platform's line
+/// for a command buffer it loses in flight gives (the Vulkan platform's `rt_platform/command.rs`,
+/// "A lost device's line"): the command buffer's object id, and the object ids of the first
+/// compute and the first render pipeline state its encoders' ops set, in their order, 0 while
+/// none is noted. The caller makes them at the command buffer's begin and names them to the
+/// platform before any encoder ([`CommandBuffer::names_work`]), which keeps them, as each part
+/// cut from the buffer does; it notes the firsts ([`Self::note_firsts`]) from one thread at a
+/// time, before it commits the work that set them, so a part's commit carries what was noted
+/// before it to the thread that sees the part fail.
+#[derive(Debug)]
+pub struct WorkNames {
+    /// The command buffer's object id.
+    cb: u64,
+    /// The first compute pipeline state its encoders set, 0 for none yet.
+    first_compute: AtomicU64,
+    /// The first render pipeline state its encoders set, 0 for none yet.
+    first_render: AtomicU64,
+    /// Whether the platform gave its line: once however many of its parts it loses.
+    told: AtomicBool,
+}
+
+impl WorkNames {
+    /// The names of command buffer `cb`'s work, with no pipeline state noted.
+    pub fn new(cb: u64) -> WorkNames {
+        WorkNames {
+            cb,
+            first_compute: AtomicU64::new(0),
+            first_render: AtomicU64::new(0),
+            told: AtomicBool::new(false),
+        }
+    }
+
+    /// The command buffer's object id.
+    pub fn cb(&self) -> u64 {
+        self.cb
+    }
+
+    /// Notes `compute` and `render`, each 0 for none, as the first compute and render pipeline
+    /// states set where none of its kind is noted yet: the caller notes them in its encoders'
+    /// order. A load each, and a store for a first.
+    pub fn note_firsts(&self, compute: u64, render: u64) {
+        for (first, id) in [(&self.first_compute, compute), (&self.first_render, render)] {
+            if id != 0 && first.load(Ordering::Relaxed) == 0 {
+                first.store(id, Ordering::Relaxed);
+            }
+        }
+    }
+
+    /// The first compute and the first render pipeline state noted, each 0 for none.
+    pub fn firsts(&self) -> (u64, u64) {
+        (
+            self.first_compute.load(Ordering::Relaxed),
+            self.first_render.load(Ordering::Relaxed),
+        )
+    }
+
+    /// Whether this is the first ask, after which the platform has given the command buffer's
+    /// line: it gives it once, however many of its parts it loses.
+    pub fn first_told(&self) -> bool {
+        !self.told.swap(true, Ordering::Relaxed)
+    }
+}
 
 /// What a completed handler learns of its buffer: core's handlers read `status`, `error` and the
 /// GPU times of the buffer they were added to, on Metal's completion thread. The platform reads
@@ -213,15 +340,6 @@ pub trait CommandQueue<P: Platform>: Handle {
     fn set_label(&self, label: &str);
 }
 
-/// A command buffer's completion as a sync file, which another device waits for on its GPU
-/// ([`CommandBuffer::export_completion_sync_file`]): an open descriptor on Linux and macOS.
-#[cfg(unix)]
-pub type SyncFile = std::os::fd::OwnedFd;
-/// On Windows the runtime exports no sync file, so the type has no values, and a caller always
-/// waits for a command buffer on the host.
-#[cfg(windows)]
-pub type SyncFile = std::convert::Infallible;
-
 /// `id<MTLCommandBuffer>` (`MTLCommandBufferSPI` included).
 pub trait CommandBuffer<P: Platform>: Handle {
     /// sel: addCompletedHandler:
@@ -339,28 +457,47 @@ pub trait CommandBuffer<P: Platform>: Handle {
     /// encoders had been this one's, after this one's own; `later` is let go of uncommitted. Its
     /// encoders run nothing in either: they follow the one this fails from.
     fn fold(&self, later: P::CommandBuffer);
-    /// The platform's own, no Metal call: asked before the commit, the buffer's completion is
-    /// exported as a sync file once it is committed ([`Self::export_completion_sync_file`]).
-    /// `false` where the platform exports none, the default: the caller waits for the buffer on
-    /// the host.
-    fn add_completion_sync_file(&self) -> bool {
+    /// The platform's own, no Metal call, before the commit: `true` marks the buffer's completion
+    /// as joining the next one's of its queue, `false` takes the mark off. A marked buffer's work
+    /// may go to the GPU in one submission with the buffers of its queue committed right behind
+    /// it, the first one not marked closing it: its GPU work, its order on the queue and its GPU
+    /// times are unchanged, but it is seen complete, its handlers run and the events it signals
+    /// reach their values only once the last buffer of that submission completed. So a caller
+    /// marks only a buffer whose completion nothing observes before a later one's: a part of a
+    /// command buffer but its last that signals and waits for no event (`reims-vgpu`'s
+    /// `decode/cmdbuf.rs`). Whether the platform took the mark: `false`, the default, where it
+    /// sends each buffer on its own, as Metal sees each complete at its own end.
+    fn set_completion_joins_next(&self, joins: bool) -> bool {
+        let _ = joins;
         false
     }
-    /// The platform's own, no Metal call: after the commit, the buffer's completion as a sync
-    /// file, asked for before it ([`Self::add_completion_sync_file`]), which a device of another
-    /// driver waits for on its GPU ([`Self::encode_wait_for_sync_file`]): `Some(Some(file))`;
-    /// `Some(None)` where the buffer has finished, so there is nothing to wait for (its
-    /// [`Self::status`] tells how it ended); `None` where the platform refuses it, the default:
-    /// the caller waits for the buffer on the host.
-    fn export_completion_sync_file(&self) -> Option<Option<SyncFile>> {
-        None
+    /// The platform's own, no Metal call, before the commit: the command buffer ends with
+    /// Metal's `MTLCommandBufferErrorOutOfMemory` (8) in `MTLCommandBufferErrorDomain`, its status
+    /// an error, whatever its work does, unless it ends with an error of its own: a command of it
+    /// named a buffer made deferred whose memory the platform refused at that use
+    /// ([`Buffer::make_memory`](super::resource::Buffer::make_memory)), and was dropped. Nothing
+    /// by default, for a platform that defers no buffer's memory.
+    fn fail_out_of_memory(&self) {}
+    /// The platform's own, no Metal call: before any encoder, the caller's word that no
+    /// compute encoder of the buffer, nor of the parts cut from it ([`Self::split`],
+    /// [`Self::part`]), is sent a command predication record (`encodeStartIf:...`,
+    /// `encodeStartElse`, `encodeStartWhile:...`, `encodeStartDoWhile`, or an End of one), so the
+    /// platform keeps nothing for one. A record sent after it dies. Nothing by default: the
+    /// platform then keeps what a record would need, as before.
+    fn holds_no_predication(&self) {}
+    /// The platform's own, no Metal call: before any encoder, the caller's word that the buffer
+    /// is of the process whose escaped copies are `escapes`: each commit of it, and of each part
+    /// cut from it ([`Self::split`], [`Self::part`]), brings up to date each copy `escapes`
+    /// holds at that commit, as one its encoders use: copied in at the commit, and merged back or
+    /// its GPU writes dropped. Nothing by default, where the platform keeps no copy.
+    fn reaches_escaped(&self, escapes: &EscapedCopies) {
+        let _ = escapes;
     }
-    /// The platform's own, no Metal call: before any encoder, the buffer's work waits on its GPU
-    /// for the sync file it is given, another device's completion
-    /// ([`Self::export_completion_sync_file`]); the buffer's device takes the file. `false`, the
-    /// file closed, where the platform cannot, the default: the caller waits for that completion
-    /// on the host.
-    fn encode_wait_for_sync_file(&self, _file: SyncFile) -> bool {
-        false
+    /// The platform's own, no Metal call: before any encoder, the caller's names for the buffer's
+    /// work ([`WorkNames`]), which it keeps, as each part cut from it does ([`Self::split`],
+    /// [`Self::part`]), for the line it gives where it loses the buffer in flight. Nothing by
+    /// default, for a platform that gives no such line.
+    fn names_work(&self, names: &Arc<WorkNames>) {
+        let _ = names;
     }
 }

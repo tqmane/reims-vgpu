@@ -18,16 +18,20 @@
 //!
 //! **The layout.** Whenever the window's size, its scale or the guest's mode changes, the image is
 //! laid out again ([`geometry::layout`]) over the window's points at its pixels per point
-//! ([`os::metrics`]), inside the room the OS keeps clear ([`os::insets`]), and the render thread
-//! draws a changed one: the drawable is the window's size in pixels, one pixel per screen pixel at
-//! any scale.
+//! ([`os::metrics`]), inside the room the OS keeps clear ([`os::insets`]), on a screen of the scale
+//! the guest is told ([`os::screen_scale`]: the window's pixels a point where SDL's sizes are
+//! points, else its screen's content scale), and the render thread draws a changed one: the
+//! drawable is the window's size in pixels, one pixel per screen pixel at any scale.
 //!
-//! **Events.** Closing the window (its close button) tells the host, which ends the VM, and leaves
-//! the window open: it closes when the display is released ([`close`]). Losing the keyboard
-//! releases the input. The window shown, exposed, hidden, minimized, restored or covered tells the
-//! render thread whether to draw ([`shows`]): nothing is presented into a window the person cannot
-//! see. On Wayland a covered window is one the compositor suspends, whose FIFO present would wait
-//! for a frame callback that never comes, on the queue the guest's frames use too.
+//! **Events.** Closing the window (its close button, or the keyboard's or the window system's
+//! close) lets its input go and asks the person, in the OS's own dialog over the window
+//! ([`os::ask`]), whether to turn the VM off (`crate::close`); Turn Off tells the host, which ends
+//! the VM ([`answered`]), and the window stays open: it closes when the display is released
+//! ([`close()`]). Losing the keyboard releases the input. The window shown, exposed, hidden,
+//! minimized, restored or covered tells the render thread whether to draw ([`shows`]): nothing is
+//! presented into a window the person cannot see. On Wayland a covered window is one the
+//! compositor suspends, whose FIFO present would wait for a frame callback that never comes, on
+//! the queue the guest's frames use too.
 //!
 //! **Capture.** While the input is captured, SDL holds the pointer over the image, SDL's mouse
 //! rect ([`mouse_rect`]), set again whenever the layout changes, and frees it when capture ends.
@@ -42,15 +46,6 @@
 //! pointer's hold and the size's hold with it ([`ended`]), and hides; SDL's window is
 //! destroyed once the OS lets it go ([`os::close`]): on Linux once its render thread has let its
 //! swapchain and Vulkan surface go too ([`released`]), whichever of the two comes last.
-//!
-//! **A parked window.** Where the window's presenter was parked (`crate::present`, "A parked
-//! presenter"), its SDL window is the old swapchain's for good: on Linux the render thread asks for
-//! a new one ([`park`]). The input lets go of the old window as at the display's end ([`ended`]),
-//! a new SDL window opens for the display as a window opens (on its screen, at the size for the
-//! guest's mode, borderless where the windows are), and the old one hides and is kept, never
-//! destroyed, since the Vulkan surface the old swapchain is made over is never destroyed either
-//! ([`PARKED`]). The display then goes on in the new window, which is the display's from then on,
-//! to its end.
 
 use std::cell::RefCell;
 use std::sync::Arc;
@@ -60,6 +55,7 @@ use sdl3_sys::everything::*;
 use super::cursor::CursorCache;
 use super::os::{self, Input};
 use super::{c_string, sdl_error};
+use crate::close::{self, Answer, Step};
 use crate::geometry::{self, Layout, Rect};
 use crate::handle::Window;
 
@@ -117,9 +113,6 @@ pub(crate) struct Opened {
 thread_local! {
     /// The windows open, on SDL's thread.
     static OPEN: RefCell<Vec<Shell>> = const { RefCell::new(Vec::new()) };
-    /// SDL's windows whose presenters were parked, hidden and kept until the process ends (the
-    /// module doc, "A parked window").
-    static PARKED: RefCell<Vec<*mut SDL_Window>> = const { RefCell::new(Vec::new()) };
 }
 
 /// Runs `f` on window `id`'s shell, if it is open.
@@ -147,6 +140,19 @@ fn window_of(sdl_id: u32) -> Option<u64> {
 /// 1920×1199 points for 1920×1200 at 190%).
 fn is_asked(size: (i32, i32), asked: (i32, i32)) -> bool {
     (size.0 - asked.0).abs() <= 1 && (size.1 - asked.1).abs() <= 1
+}
+
+/// The layout of a window of `bounds` points at `density` pixels a point, inside `insets`, for
+/// the guest's `mode` ([`geometry::layout`]), on a screen of the scale `screen_scale` answers for
+/// that density ([`os::screen_scale`]), which the guest is told.
+pub(crate) fn window_layout(
+    bounds: (f64, f64),
+    density: f64,
+    insets: geometry::Insets,
+    mode: Option<(u16, u16)>,
+    screen_scale: impl FnOnce(f64) -> f64,
+) -> Layout {
+    geometry::layout(bounds, density, insets, mode).on_screen_of(screen_scale(density))
 }
 
 /// Opens `window`'s SDL window (the module doc), unless the window has ended.
@@ -224,75 +230,6 @@ pub(crate) fn released(id: u64) {
     }
 }
 
-/// Window `id`'s presenter was parked: its SDL window is the old swapchain's for good, and a new
-/// one opens for the display in its place (the module doc, "A parked window"). Where the display
-/// has ended, the old one is kept and the window forgotten; where SDL makes no new one, the old
-/// one stays as it is, drawn no more.
-#[cfg_attr(
-    not(any(target_os = "linux", target_os = "windows")),
-    expect(
-        dead_code,
-        reason = "only the SDL thread's render thread holds SDL's window (Linux, Windows)"
-    )
-)]
-pub(crate) fn park(id: u64) {
-    let Some((window, closed)) = with_shell(id, |s| (Arc::clone(&s.window), s.closed)) else {
-        return;
-    };
-    if closed {
-        let shell = OPEN.with(|open| {
-            let mut open = open.borrow_mut();
-            let at = open.iter().position(|s| s.window.id() == id)?;
-            Some(open.remove(at))
-        });
-        if let Some(shell) = shell {
-            let sdl = shell.sdl;
-            os::destroy(shell);
-            PARKED.with(|parked| parked.borrow_mut().push(sdl));
-        }
-        return;
-    }
-    with_shell(id, ended);
-    let borderless = crate::env::settings().borderless;
-    let taken = each_open(|s| (s.window.id() != id).then(|| os::frame_of(s)).flatten());
-    let Some(opened) = os::open(&window, borderless, &taken) else {
-        log::warn!(
-            target: "reims_vgpu_window",
-            "window {:?}: its GPU device stopped and no new window opened: it stays as it is",
-            window.title()
-        );
-        return;
-    };
-    // SAFETY: SDL's window, just made on this thread.
-    let sdl_id = unsafe { SDL_GetWindowID(opened.sdl).0 };
-    let old = with_shell(id, |shell| {
-        let old = std::mem::replace(&mut shell.sdl, opened.sdl);
-        shell.sdl_id = sdl_id;
-        shell.asked = opened.asked;
-        shell.input = opened.input;
-        shell.os = opened.state;
-        shell.follows_guest = !borderless && !shell.window.keeps_its_size();
-        shell.layout = Layout::default();
-        shell.density = 1.0;
-        shell.over_image = false;
-        shell.shown = None;
-        shell.relayout();
-        shell.refresh_title();
-        old
-    });
-    if let Some(old) = old {
-        // SAFETY: the window is SDL's, on this thread; it is kept, hidden, never destroyed.
-        unsafe { SDL_HideWindow(old) };
-        PARKED.with(|parked| parked.borrow_mut().push(old));
-    }
-    log::warn!(
-        target: "reims_vgpu_window",
-        "window {:?}: its GPU device stopped and recovered on a new one: the display goes on in a \
-         new window, the old one hidden and kept under the old device's swapchain",
-        window.title()
-    );
-}
-
 /// Destroys window `id`'s SDL window and forgets it.
 fn destroy(id: u64) {
     let shell = OPEN.with(|open| {
@@ -328,6 +265,7 @@ pub(crate) fn guest_mode_changed(id: u64) {
 /// The guest of window `id` changed its cursor or showed or hid it.
 pub(crate) fn cursor_changed(id: u64) {
     with_shell(id, |shell| {
+        os::cursor_changed(shell);
         shell.window.take_cursor_refresh();
         shell.refresh_cursor();
     });
@@ -461,20 +399,23 @@ impl Shell {
     }
 
     /// The person closed the window: the input lets go ([`os::Input::close_requested`]), and the
-    /// host is told, which ends the VM ([`close_asked`]). The window stays until the display's
-    /// release closes it.
+    /// person is asked whether to turn the VM off ([`close_asked`]), where the host would hear of
+    /// it; Turn Off tells the host, which ends the VM ([`answered`]). The window stays until the
+    /// display's release closes it.
     pub(crate) fn close_requested(&mut self) {
         log::info!(
             target: "reims_vgpu_window",
             "window {:?}: closed by the person",
             self.window.title()
         );
-        close_asked(self);
+        close_asked(self, close::request);
     }
 
-    /// Sends what the input queued to the host's callbacks, while the window has them.
+    /// Sends what the input queued to the host's callbacks, while the window has them, and has
+    /// the OS hold the host's pointer as the input asks (`os::apply_hold`).
     pub(crate) fn flush(&mut self) {
         self.input.flush(&self.window);
+        os::apply_hold(self);
     }
 
     /// The input was captured or released: the holds follow ([`Shell::holds_follow_capture`]),
@@ -532,7 +473,9 @@ impl Shell {
             return;
         };
         let insets = os::insets(self);
-        let layout = geometry::layout(bounds, density, insets, self.window.mode());
+        let layout = window_layout(bounds, density, insets, self.window.mode(), |density| {
+            os::screen_scale(self, density)
+        });
         if layout != self.layout || density.to_bits() != self.density.to_bits() {
             log::debug!(
                 target: "reims_vgpu_window",
@@ -547,6 +490,7 @@ impl Shell {
             }
         }
         self.window.surface().set_layout(layout);
+        os::laid_out(self);
     }
 
     /// The pointer moved to `point` (in points): the cursor changes as it enters or leaves the
@@ -560,15 +504,17 @@ impl Shell {
     }
 
     /// Sets the cursor: over the image the guest's, or none while the guest hides its own or the
-    /// window draws it itself (`handle`'s module doc); the host's arrow elsewhere and before the
-    /// guest has set one. SDL's cursor is the process's, so only the window the pointer is in
-    /// (SDL's mouse focus) sets it ([`cursor_step`]).
-    fn refresh_cursor(&mut self) {
+    /// window draws it itself (`handle`'s module doc); the host's arrow elsewhere, before the
+    /// guest has set one, and while a question is open in the window ([`os::asks`]). SDL's cursor
+    /// is the process's, so only the window the pointer is in (SDL's mouse focus) sets it
+    /// ([`cursor_step`]).
+    pub(crate) fn refresh_cursor(&mut self) {
         let guest = self.window.guest();
         // SAFETY: SDL's video runs on this thread.
         let has_pointer = unsafe { SDL_GetMouseFocus() } == self.sdl;
         let hidden = !guest.host_cursor_visible() && guest.cursor.is_some();
-        let ours = match cursor_step(has_pointer, self.over_image, hidden) {
+        let over_image = self.over_image && !os::asks(self);
+        let ours = match cursor_step(has_pointer, over_image, hidden) {
             CursorStep::Leave => return,
             CursorStep::Hide => {
                 // SAFETY: SDL's video runs on this thread.
@@ -681,6 +627,11 @@ trait Closing {
     fn capture_changed(&mut self);
     /// The grab, the pointer's hold and the size's hold follow capture.
     fn holds_follow_capture(&mut self);
+    /// Whether the host would hear of a close: the window lives, and the host gave a close
+    /// callback.
+    fn host_hears(&self) -> bool;
+    /// The person is asked whether to turn the VM off; the answer comes to [`answered`].
+    fn ask(&mut self);
     /// The host is told of the close.
     fn tell_host(&mut self);
 }
@@ -710,6 +661,17 @@ impl Closing for Shell {
         Shell::holds_follow_capture(self);
     }
 
+    fn host_hears(&self) -> bool {
+        self.window
+            .callbacks()
+            .is_some_and(|callbacks| callbacks.close.is_some())
+    }
+
+    fn ask(&mut self) {
+        let ids = vec![self.window.id()];
+        os::ask(self, ids);
+    }
+
     fn tell_host(&mut self) {
         if let Some(close) = self.window.callbacks().and_then(|c| c.close) {
             close();
@@ -717,18 +679,74 @@ impl Closing for Shell {
     }
 }
 
-/// A close the person asks for, in order: the input lets go, what it queued (the key-ups and the
-/// pointer's buttons up) goes to the host, the grab, the title and the cursor follow where
-/// capture ended, and only then is the host told, which takes its callbacks back, so the guest
-/// gets the key-ups first.
-fn close_asked(c: &mut impl Closing) {
+/// A close the person asks for, in order: the input lets go ([`let_go_for_close`]), and only
+/// then is the person asked, so the guest gets the key-ups before the question takes the
+/// keyboard; or, as `request` decides (`crate::close::request`), nothing more, where the host
+/// would not hear of it, or the host is told at once, where the person already chose Turn Off.
+fn close_asked(c: &mut impl Closing, request: impl FnOnce(bool) -> Step) {
+    let_go_for_close(c);
+    match request(c.host_hears()) {
+        Step::Nothing => {}
+        Step::Ask => c.ask(),
+        Step::Tell => c.tell_host(),
+    }
+}
+
+/// A close's letting go, in order: the input lets go, what it queued (the key-ups and the
+/// pointer's buttons up) goes to the host, and the grab, the title and the cursor follow where
+/// capture ended.
+fn let_go_for_close(c: &mut impl Closing) {
     let captured = c.is_captured();
     c.let_go();
     c.flush();
     if c.is_captured() != captured {
         c.capture_changed();
     }
-    c.tell_host();
+}
+
+/// The person answered the question a close asked ([`close_asked`]) for windows `ids`: Turn Off
+/// tells each one's host, which ends the VM; Cancel, or a question that could not show, tells
+/// none, and the VM runs on (`crate::close::answered`). A window whose display has ended tells
+/// nothing: its host's callbacks are gone.
+pub(crate) fn answered(ids: &[u64], answer: Answer) {
+    if close::answered(answer) {
+        for &id in ids {
+            with_shell(id, |shell| shell.tell_host());
+        }
+    }
+}
+
+/// Quit (macOS), for windows `ids`, the key window's first: each window's input lets go
+/// ([`let_go_for_close`]), and one question, over the first window, asks for them all, where any
+/// host would hear of it; Turn Off tells each one's host ([`answered`]).
+#[cfg_attr(
+    not(target_os = "macos"),
+    expect(dead_code, reason = "Quit is the macOS application's")
+)]
+pub(crate) fn quit_asked(ids: &[u64]) {
+    let mut hears = false;
+    for &id in ids {
+        with_shell(id, |shell| {
+            let_go_for_close(shell);
+            hears |= shell.host_hears();
+        });
+    }
+    match close::request(hears) {
+        Step::Nothing => {}
+        Step::Ask => {
+            let asked = ids
+                .first()
+                .and_then(|&first| with_shell(first, |shell| os::ask(shell, ids.to_vec())));
+            if asked.is_none() {
+                answered(ids, Answer::Cancel);
+            }
+        }
+        Step::Tell => {
+            for &id in ids {
+                with_shell(id, |shell| shell.tell_host());
+            }
+        }
+    }
 }
 
 /// The display's end, in order, as AppKit's window closes (`DisplayView::window_closing`): the
@@ -792,8 +810,23 @@ mod tests {
         captured: bool,
         /// Whether letting go ends capture.
         releases: bool,
+        /// Whether the host would hear of a close.
+        hears: bool,
         /// The steps, in order.
         steps: Vec<&'static str>,
+    }
+
+    impl Recorded {
+        /// A window captured or not (`captured`), whose letting go ends capture, and whose host
+        /// hears of a close.
+        fn new(captured: bool) -> Recorded {
+            Recorded {
+                captured,
+                releases: true,
+                hears: true,
+                steps: Vec::new(),
+            }
+        }
     }
 
     impl Closing for Recorded {
@@ -827,34 +860,60 @@ mod tests {
             self.steps.push("holds follow");
         }
 
+        fn host_hears(&self) -> bool {
+            self.hears
+        }
+
+        fn ask(&mut self) {
+            self.steps.push("ask");
+        }
+
         fn tell_host(&mut self) {
             self.steps.push("tell host");
         }
     }
 
     /// The person's close lets the input go and sends what it queued, then has the grab, title
-    /// and cursor follow the capture it ended, and tells the host last; with no capture to end,
-    /// nothing follows it
+    /// and cursor follow the capture it ended, and asks last, telling the host nothing yet; with
+    /// no capture to end, nothing follows it
     #[test]
-    fn a_close_sends_the_key_ups_and_ends_capture_before_the_host_hears_of_it() {
-        let mut captured = Recorded {
-            captured: true,
-            releases: true,
-            steps: Vec::new(),
-        };
-        close_asked(&mut captured);
+    fn a_close_sends_the_key_ups_and_ends_capture_before_it_asks() {
+        let mut asks = close::Asks::default();
+        let mut captured = Recorded::new(true);
+        close_asked(&mut captured, |hears| asks.request(hears));
         assert_eq!(
             captured.steps,
-            ["let go", "flush", "capture changed", "tell host"]
+            ["let go", "flush", "capture changed", "ask"]
         );
         assert!(!captured.captured);
-        let mut free = Recorded {
-            captured: false,
-            releases: true,
-            steps: Vec::new(),
-        };
-        close_asked(&mut free);
-        assert_eq!(free.steps, ["let go", "flush", "tell host"]);
+        let mut asks = close::Asks::default();
+        let mut free = Recorded::new(false);
+        close_asked(&mut free, |hears| asks.request(hears));
+        assert_eq!(free.steps, ["let go", "flush", "ask"]);
+    }
+
+    /// A close whose host would not hear of it lets the input go and asks nothing; once the
+    /// person has chosen Turn Off, a later close tells the host with no question, and a cancelled
+    /// one leaves the next close to ask again
+    #[test]
+    fn a_close_asks_where_the_host_hears_and_tells_it_once_turned_off() {
+        let mut asks = close::Asks::default();
+        let mut unheard = Recorded::new(false);
+        unheard.hears = false;
+        close_asked(&mut unheard, |hears| asks.request(hears));
+        assert_eq!(unheard.steps, ["let go", "flush"]);
+
+        let mut first = Recorded::new(false);
+        close_asked(&mut first, |hears| asks.request(hears));
+        assert_eq!(first.steps, ["let go", "flush", "ask"]);
+        assert!(!asks.answered(Answer::Cancel));
+        let mut again = Recorded::new(false);
+        close_asked(&mut again, |hears| asks.request(hears));
+        assert_eq!(again.steps, ["let go", "flush", "ask"]);
+        assert!(asks.answered(Answer::TurnOff));
+        let mut later = Recorded::new(false);
+        close_asked(&mut later, |hears| asks.request(hears));
+        assert_eq!(later.steps, ["let go", "flush", "tell host"]);
     }
 
     /// The display's end lets the input go and sends what it queued, then lets go of the
@@ -862,22 +921,14 @@ mod tests {
     /// capture to end, nothing follows it
     #[test]
     fn the_end_lets_go_of_the_grab_and_the_holds() {
-        let mut captured = Recorded {
-            captured: true,
-            releases: true,
-            steps: Vec::new(),
-        };
+        let mut captured = Recorded::new(true);
         ended(&mut captured);
         assert_eq!(
             captured.steps,
             ["let go at the end", "flush", "holds follow"]
         );
         assert!(!captured.captured);
-        let mut free = Recorded {
-            captured: false,
-            releases: true,
-            steps: Vec::new(),
-        };
+        let mut free = Recorded::new(false);
         ended(&mut free);
         assert_eq!(free.steps, ["let go at the end", "flush"]);
     }
