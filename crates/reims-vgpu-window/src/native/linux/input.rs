@@ -11,11 +11,11 @@
 //! What the guest gets:
 //! - **The pointer** once the guest has a mode, at the guest pixel under the host's pointer, held
 //!   at the image's nearest edge outside it; a move is sent where that pixel changes. A click in
-//!   the image captures the keyboard; the click that focuses the window (one that comes within
-//!   [`FOCUS_CLICK_NS`] of the window gaining the keyboard) is not sent. A click outside the
-//!   image is not sent and starts nothing. A button's release is sent wherever it happens, so a
-//!   drag that leaves the window ends in the guest. The left, middle and right buttons and the
-//!   two side buttons each have their bit.
+//!   the image captures the keyboard and the pointer; the click that focuses the window (one that
+//!   comes within [`FOCUS_CLICK_NS`] of the window gaining the keyboard) is not sent. A click
+//!   outside the image is not sent and starts nothing. A button's release is sent wherever it
+//!   happens, so a drag that leaves the image ends in the guest. The left, middle and right
+//!   buttons and the two side buttons each have their bit.
 //! - **The wheel** over the image, once the guest has a mode: SDL's whole notches as wheel
 //!   notches, or, where the host takes smooth scrolling, each event's distance at
 //!   [`crate::scroll::POINTS_PER_LINE`] points a line, with its notches, in no gesture (SDL gives
@@ -31,9 +31,10 @@
 //!   key held; losing the keyboard and closing lift the buttons held too.
 //!
 //! While captured, the window grabs the keyboard (`SDL_SetWindowKeyboardGrab`): on Wayland the
-//! compositor's shortcuts inhibitor, so its own shortcuts reach the guest.
+//! compositor's shortcuts inhibitor, so its own shortcuts reach the guest; and SDL holds the
+//! pointer over the image ([`Input::pointer_confinement`], `crate::sdl::shell`).
 
-use crate::capture::Capture;
+use crate::capture::{Capture, UNCAPTURED_SUFFIX};
 use crate::config::{
     BUTTON_EXTRA, BUTTON_LEFT, BUTTON_MIDDLE, BUTTON_RIGHT, BUTTON_SIDE, ScrollEvent,
     WindowCallbacks,
@@ -67,7 +68,8 @@ pub(crate) struct At {
 /// What the window does after an event.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub(crate) struct Reaction {
-    /// The capture state changed: the keyboard grab, the title and the cursor follow it.
+    /// The capture state changed: the keyboard grab, the pointer's hold, the title and the cursor
+    /// follow it.
     pub(crate) capture_changed: bool,
 }
 
@@ -167,7 +169,7 @@ impl Input {
         Input::default()
     }
 
-    /// Whether the keyboard is captured.
+    /// Whether input, the keyboard and the pointer, is captured.
     pub(crate) fn is_captured(&self) -> bool {
         self.capture.is_captured()
     }
@@ -246,12 +248,18 @@ impl Input {
         }
     }
 
-    /// What the title ends with: the release chord while captured, nothing while not.
+    /// Where the pointer is held over `image`, the image's rectangle in the window's points: the
+    /// image while captured ([`Capture::pointer_confinement`]).
+    pub(crate) fn pointer_confinement(&self, image: Rect) -> Option<Rect> {
+        self.capture.pointer_confinement(image)
+    }
+
+    /// What the title ends with: the release chord while captured, that a click captures while not.
     pub(crate) fn title_suffix(&self) -> &'static str {
         if self.is_captured() {
             CAPTURED_SUFFIX
         } else {
-            ""
+            UNCAPTURED_SUFFIX
         }
     }
 
@@ -460,39 +468,37 @@ impl Input {
     }
 }
 
-/// Hands `events` to the host's `callbacks`, in order. Smooth scrolling goes to `scroll` where
-/// the host gives it, else notches to `wheel`.
-pub(crate) fn send(callbacks: &WindowCallbacks, events: Vec<ToHost>) {
-    for event in events {
-        match event {
-            ToHost::RelativePointer { dx, dy, buttons } => {
-                if let Some(f) = &callbacks.pointer_relative {
-                    f(dx, dy, buttons);
-                }
+/// Hands `event` to the host's `callbacks`. Smooth scrolling goes to `scroll` where the host
+/// gives it, else notches to `wheel`.
+pub(crate) fn send(callbacks: &WindowCallbacks, event: ToHost) {
+    match event {
+        ToHost::RelativePointer { dx, dy, buttons } => {
+            if let Some(f) = &callbacks.pointer_relative {
+                f(dx, dy, buttons);
             }
-            ToHost::Pointer { at, mode, buttons } => {
-                if let Some(f) = &callbacks.pointer {
-                    f(at.0, at.1, mode.0, mode.1, buttons);
-                }
+        }
+        ToHost::Pointer { at, mode, buttons } => {
+            if let Some(f) = &callbacks.pointer {
+                f(at.0, at.1, mode.0, mode.1, buttons);
             }
-            ToHost::Wheel { notches, smooth } => {
-                if let Some(f) = &callbacks.scroll {
-                    f(ScrollEvent {
-                        dy: smooth.0,
-                        dx: smooth.1,
-                        notches,
-                        ..ScrollEvent::default()
-                    });
-                } else if let Some(f) = &callbacks.wheel
-                    && notches != (0, 0)
-                {
-                    f(notches.0, notches.1);
-                }
+        }
+        ToHost::Wheel { notches, smooth } => {
+            if let Some(f) = &callbacks.scroll {
+                f(ScrollEvent {
+                    dy: smooth.0,
+                    dx: smooth.1,
+                    notches,
+                    ..ScrollEvent::default()
+                });
+            } else if let Some(f) = &callbacks.wheel
+                && notches != (0, 0)
+            {
+                f(notches.0, notches.1);
             }
-            ToHost::Key(KeyEvent { usage, down }) => {
-                if let Some(f) = &callbacks.key {
-                    f(usage, down);
-                }
+        }
+        ToHost::Key(KeyEvent { usage, down }) => {
+            if let Some(f) = &callbacks.key {
+                f(usage, down);
             }
         }
     }
@@ -817,7 +823,7 @@ mod tests {
                 ToHost::Key(KeyEvent::up(0xE0)),
             ]
         );
-        assert_eq!(input.title_suffix(), "");
+        assert_eq!(input.title_suffix(), UNCAPTURED_SUFFIX);
     }
 
     #[cfg(windows)]

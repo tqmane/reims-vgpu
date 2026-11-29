@@ -58,6 +58,7 @@ use crate::os::OsClock;
 use reims_vgpu_core::platform::types::NsErrorText;
 use reims_vgpu_core::raise::RaiseResult;
 use reims_vgpu_core::sync::Mutex;
+use reims_vgpu_core::trace;
 
 /// An encoder command or a commit that takes this long or longer is written.
 pub const SLOW_CALL: Duration = Duration::from_millis(5);
@@ -218,7 +219,8 @@ pub fn encoder_call<T>(sel: &str, pipeline: &AtomicU64, call: impl FnOnce() -> T
 /// [`LATE_COMPLETION`] or more after the commit began. A handler the runtime refuses (the command buffer was committed
 /// already, which the commit then refuses too) is no line.
 pub fn commit<T>(cb: &rt::CommandBuffer, commit: impl FnOnce() -> T) -> T {
-    if !on() {
+    let traced = trace::on();
+    if !on() && !traced {
         return commit();
     }
     let n = COMMITS.fetch_add(1, Ordering::Relaxed).wrapping_add(1);
@@ -226,6 +228,10 @@ pub fn commit<T>(cb: &rt::CommandBuffer, commit: impl FnOnce() -> T) -> T {
     let start = now();
     let host_start = rt::host_time();
     let late = queue.clone();
+    if traced {
+        // cbcommit: command buffer, commit number, queue label
+        trace::event_text("cbcommit", &[id(cb), n], &queue);
+    }
     let _ = cb.add_completed_handler(Box::new(move |cb: &rt::CommandBuffer| {
         let elapsed = elapsed_since(start);
         let times = Times {
@@ -236,6 +242,27 @@ pub fn commit<T>(cb: &rt::CommandBuffer, commit: impl FnOnce() -> T) -> T {
             gpu_end: cb.gpu_end_time().unwrap_or(0.0),
             handler: rt::host_time(),
         };
+        if traced {
+            // cbdone (timed at its handler): command buffer, commit number, then its commit,
+            // submission start and end, GPU start and end, in the trace's nanoseconds
+            trace::event_at(
+                nanos(times.handler),
+                "cbdone",
+                &[
+                    id(cb),
+                    n,
+                    nanos(times.commit),
+                    nanos(times.kernel_start),
+                    nanos(times.kernel_end),
+                    nanos(times.gpu_start),
+                    nanos(times.gpu_end),
+                ],
+            );
+            work_counts(cb);
+        }
+        if !on() {
+            return;
+        }
         let lines = SUMMARY.lock().add(&late, &times);
         if !lines.is_empty() {
             log::debug!("runtime cumulative work: {:?}", cb.device().work_counts());
@@ -267,6 +294,10 @@ pub fn commit<T>(cb: &rt::CommandBuffer, commit: impl FnOnce() -> T) -> T {
         );
     }));
     let out = commit();
+    if traced {
+        // committed: command buffer: its commit returned
+        trace::event("committed", &[id(cb)]);
+    }
     let elapsed = elapsed_since(start);
     if elapsed >= SLOW_CALL {
         log::debug!(
@@ -276,6 +307,75 @@ pub fn commit<T>(cb: &rt::CommandBuffer, commit: impl FnOnce() -> T) -> T {
         );
     }
     out
+}
+
+/// A command buffer's number in the trace: its address.
+pub fn id(cb: &rt::CommandBuffer) -> u64 {
+    u64::try_from(std::ptr::from_ref(cb).addr()).unwrap_or_default()
+}
+
+/// Seconds of the runtime's host clock, in the trace's nanoseconds (its clock is the runtime's,
+/// [`trace_clock`]); 0 stays 0.
+fn nanos(seconds: f64) -> u64 {
+    if seconds <= 0.0 {
+        return 0;
+    }
+    std::time::Duration::try_from_secs_f64(seconds)
+        .map_or(0, |d| u64::try_from(d.as_nanos()).unwrap_or(u64::MAX))
+}
+
+/// The trace's clock: the runtime's host clock, in nanoseconds, so a command buffer's times and
+/// the trace's events are of one clock.
+pub fn trace_clock() -> u64 {
+    nanos(rt::host_time())
+}
+
+/// The draws encoded while the trace is on, which [`work_counts`] writes.
+static DRAWS: AtomicU64 = AtomicU64::new(0);
+
+/// Counts a draw for the trace ([`work_counts`]).
+pub fn count_draw() {
+    if trace::on() {
+        DRAWS.fetch_add(1, Ordering::Relaxed);
+    }
+}
+
+/// The runtime's counts of what its commit path did, written to the trace at most every 100 ms,
+/// and the draws encoded so far.
+fn work_counts(cb: &rt::CommandBuffer) {
+    static LAST: AtomicU64 = AtomicU64::new(0);
+    let t = trace::now();
+    let last = LAST.load(Ordering::Relaxed);
+    if t.saturating_sub(last) < 100_000_000
+        || LAST
+            .compare_exchange(last, t, Ordering::Relaxed, Ordering::Relaxed)
+            .is_err()
+    {
+        return;
+    }
+    let c = cb.command_queue().device().work_counts();
+    // wc: the counts named in the order written, then the draws
+    trace::event(
+        "wc",
+        &[
+            c.timeline_waits,
+            c.command_pools_made,
+            c.live_tables_uploaded,
+            c.pipelines_pooled,
+            c.variant_pipelines_made,
+            c.host_step_sampler_sets_made,
+            c.ahead_render_passes_made,
+            c.storage_forms_taken,
+            c.addressable_buffers_made,
+            c.dispatch_pipelines_pooled,
+            c.creation_pipelines_made,
+            c.kept_backings_made,
+            c.gpu_pool_blocks_made,
+            c.gpu_pool_blocks_released,
+            c.gpu_pool_leases_peak,
+            DRAWS.load(Ordering::Relaxed),
+        ],
+    );
 }
 
 /// The host times of a command buffer, in seconds of the runtime's `host_time` clock, each 0
@@ -644,6 +744,141 @@ mod tests {
         assert!(summary.queues.is_empty());
         assert!(summary.add("b", &times(102.0, 4.0)).is_empty());
         assert!(summary.add("b", &times(102.5, 4.0)).is_empty());
+    }
+
+    /// Prints, in microseconds, how long a command buffer of one 16-byte blit fill and a signal
+    /// of a shared event takes from its commit to its completed handler, with the legs of
+    /// [`LEGS`] between, and how long the commit holds the committing thread: through the
+    /// platform as core drives it (a blit encoder, a completed handler, the signal, the commit),
+    /// and through the runtime alone on the same device, 200 of each, alternating, after 20 to
+    /// warm up. The difference is what the platform adds between the commit and core's handler.
+    /// Measured on the M3 Max (MoltenVK, a dev build, runtime a62e8a365f), at the median: 278 us
+    /// from the commit to the handler through the platform and 269 us through the runtime, of
+    /// which the commit to the submission 29 us and 20 us (the platform's submission check, on
+    /// the runtime's scheduler thread) and the GPU until seen complete 221 us and 222 us; the
+    /// commit held its thread 13 us and 10 us; one handler thread woken a command buffer, and
+    /// every transition to scheduled run where submitted, either way.
+    #[test]
+    #[ignore = "a measurement, run by hand: prints the latencies"]
+    fn commit_to_handler_latency() {
+        use reims_vgpu_core::platform::blit::{BlitCmd, BlitEncoder as _};
+        use reims_vgpu_core::platform::types::NsRange;
+
+        let d = dev();
+        let q = d.new_command_queue().unwrap();
+        let raw_q = d.raw.new_command_queue().unwrap();
+        let event = d.new_shared_event().unwrap();
+        let buffer = crate::gpu::resource::tests::shared(16);
+        let times = |commit: f64, cb: &rt::CommandBuffer| Times {
+            commit,
+            kernel_start: cb.kernel_start_time(),
+            kernel_end: cb.kernel_end_time(),
+            gpu_start: cb.gpu_start_time().unwrap_or(0.0),
+            gpu_end: cb.gpu_end_time().unwrap_or(0.0),
+            handler: rt::host_time(),
+        };
+        /// A path's name, each command buffer's times and how long its commit held its thread,
+        /// and the runtime's counts below, summed.
+        type Run = (&'static str, Vec<(Times, Duration)>, [u64; 3]);
+        let mut runs: [Run; 2] = [
+            ("platform", Vec::new(), [0; 3]),
+            ("runtime", Vec::new(), [0; 3]),
+        ];
+        // The runtime's counts of handler threads woken, command buffer waiters woken and
+        // transitions to `Scheduled` run where submitted.
+        let counts = || {
+            let c = d.raw.work_counts();
+            [
+                c.wakes_handler_threads,
+                c.wakes_command_buffer_waiters,
+                c.scheduled_where_submitted,
+            ]
+        };
+        let mut value = 0;
+        for round in 0..220 {
+            for (platform, (_, seen, counted)) in runs.iter_mut().enumerate() {
+                let before = counts();
+                value += 1;
+                let (tx, rx) = std::sync::mpsc::channel();
+                let held = if platform == 0 {
+                    let cb = q.command_buffer(OnFault::Return).unwrap().unwrap();
+                    let blit = cb.blit_encoder(OnFault::Return).unwrap().unwrap();
+                    let fill = BlitCmd::FillBuffer {
+                        buffer: &buffer,
+                        range: NsRange::new(0, 16),
+                        value: 7,
+                    };
+                    blit.encode(OnFault::Return, fill).unwrap();
+                    blit.encode(OnFault::Return, BlitCmd::EndEncoding).unwrap();
+                    let raw = cb.raw.clone();
+                    let start = rt::host_time();
+                    cb.add_completed_handler(
+                        OnFault::Return,
+                        Box::new(move |_| tx.send(times(start, &raw)).unwrap()),
+                    )
+                    .unwrap();
+                    cb.encode_signal(Some(EventRef::Shared(&event)), value)
+                        .unwrap();
+                    let at = now();
+                    cb.commit(OnFault::Return).unwrap();
+                    let held = elapsed_since(at);
+                    cb.wait_until_completed(OnFault::Return).unwrap();
+                    held
+                } else {
+                    let cb = raw_q.command_buffer().unwrap();
+                    let mut e = cb.blit_command_encoder().unwrap();
+                    e.fill_buffer(&buffer.raw, 0..16, 7).unwrap();
+                    e.end_encoding().unwrap();
+                    let start = rt::host_time();
+                    cb.add_completed_handler(Box::new(move |cb: &rt::CommandBuffer| {
+                        tx.send(times(start, cb)).unwrap();
+                    }))
+                    .unwrap();
+                    cb.encode_signal_event(rt::EventRef::Shared(&event), value)
+                        .unwrap();
+                    let at = now();
+                    cb.commit().unwrap();
+                    let held = elapsed_since(at);
+                    cb.wait_until_completed().unwrap();
+                    held
+                };
+                let t = rx.recv().unwrap();
+                if round >= 20 {
+                    seen.push((t, held));
+                    let after = counts();
+                    for (n, (after, before)) in
+                        counted.iter_mut().zip(after.into_iter().zip(before))
+                    {
+                        *n += after - before;
+                    }
+                }
+            }
+        }
+        for (name, seen, [handler_wakes, waiter_wakes, scheduled_here]) in runs {
+            let us = |s: f64| format!("{:.0}", s * 1e6);
+            let at = |v: &[f64], percent: usize| v[(v.len() - 1) * percent / 100];
+            let mut held: Vec<f64> = seen.iter().map(|(_, d)| d.as_secs_f64()).collect();
+            held.sort_unstable_by(f64::total_cmp);
+            println!(
+                "{name}: {} command buffers, the commit held its thread {} us at the median, \
+                 {} us p90; {handler_wakes} handler threads and {waiter_wakes} command buffer \
+                 waiters woken, {scheduled_here} scheduled where submitted",
+                seen.len(),
+                us(at(&held, 50)),
+                us(at(&held, 90))
+            );
+            let legs: Vec<[f64; 6]> = seen.iter().filter_map(|(t, _)| t.legs()).collect();
+            for (i, leg) in LEGS.iter().enumerate() {
+                let mut v: Vec<f64> = legs.iter().map(|l| l[i]).collect();
+                v.sort_unstable_by(f64::total_cmp);
+                println!(
+                    "  {leg}: p10 {} us, median {} us, p90 {} us",
+                    us(at(&v, 10)),
+                    us(at(&v, 50)),
+                    us(at(&v, 90))
+                );
+            }
+        }
     }
 
     /// Prints the time from a command buffer's commit to its completion, in microseconds, on the

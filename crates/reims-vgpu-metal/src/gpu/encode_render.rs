@@ -23,7 +23,7 @@ pub type MetalRenderEncoder = Obj<ProtocolObject<dyn MTLRenderCommandEncoder>>;
 impl reims_vgpu_core::platform::render::RenderEncoder<MetalPlatform> for MetalRenderEncoder {
     /// One call per command: a raise inside Metal is the caller's to catch. A command only the
     /// decoder encodes, always under a handler, is `Caught`; one only the display's frame
-    /// encodes, with none, is `Uncaught`; one both encode is `On(on)`, as the caller says. A
+    /// encodes, with none, is `Fatal`; one both encode is `On(on)`, as the caller says. A
     /// `…:withRange:` command whose array is shorter than the range dies before the call
     /// ([`check_len`]). Raw guest values go to Metal unvalidated, which is what objc2-metal's
     /// `unsafe` marks: Metal checks them itself, and raises or faults the GPU on what it
@@ -307,11 +307,13 @@ impl reims_vgpu_core::platform::render::RenderEncoder<MetalPlatform> for MetalRe
             } => {
                 let primitive = MTLPrimitiveType(primitive_type.to_usize());
                 let (start, count) = (vertex_start.to_usize(), vertex_count.to_usize());
-                msg::send(
+                let drawn = msg::send(
                     "drawPrimitives:vertexStart:vertexCount:",
                     Policy::On(on),
                     || unsafe { e.drawPrimitives_vertexStart_vertexCount(primitive, start, count) },
-                )
+                );
+                crate::gpu::rate_map::drew(e, primitive, count, 1, &drawn);
+                drawn
             }
             RenderCmd::DrawPrimitivesInstances {
                 primitive_type,
@@ -322,7 +324,7 @@ impl reims_vgpu_core::platform::render::RenderEncoder<MetalPlatform> for MetalRe
                 let primitive = MTLPrimitiveType(primitive_type.to_usize());
                 let (start, count) = (vertex_start.to_usize(), vertex_count.to_usize());
                 let instances = instance_count.to_usize();
-                msg::send(
+                let drawn = msg::send(
                     "drawPrimitives:vertexStart:vertexCount:instanceCount:",
                     Policy::Caught,
                     || unsafe {
@@ -330,7 +332,9 @@ impl reims_vgpu_core::platform::render::RenderEncoder<MetalPlatform> for MetalRe
                             primitive, start, count, instances,
                         )
                     },
-                )
+                );
+                crate::gpu::rate_map::drew(e, primitive, count, instances, &drawn);
+                drawn
             }
             RenderCmd::DrawPrimitivesBase {
                 primitive_type,
@@ -342,7 +346,7 @@ impl reims_vgpu_core::platform::render::RenderEncoder<MetalPlatform> for MetalRe
                 let primitive = MTLPrimitiveType(primitive_type.to_usize());
                 let (start, count) = (vertex_start.to_usize(), vertex_count.to_usize());
                 let (instances, base) = (instance_count.to_usize(), base_instance.to_usize());
-                msg::send(
+                let drawn = msg::send(
                     "drawPrimitives:vertexStart:vertexCount:instanceCount:baseInstance:",
                     Policy::Caught,
                     || unsafe {
@@ -350,9 +354,16 @@ impl reims_vgpu_core::platform::render::RenderEncoder<MetalPlatform> for MetalRe
                             primitive, start, count, instances, base,
                         )
                     },
-                )
+                );
+                crate::gpu::rate_map::drew(e, primitive, count, instances, &drawn);
+                drawn
             }
-            RenderCmd::EndEncoding => msg::send("endEncoding", Policy::On(on), || e.endEncoding()),
+            // A pass over a map that is not immutable, in which the guest drew no triangles, draws
+            // no vertices first ([`crate::gpu::rate_map`]).
+            RenderCmd::EndEncoding => {
+                crate::gpu::rate_map::end_pass(on, e)?;
+                msg::send("endEncoding", Policy::On(on), || e.endEncoding())
+            }
             RenderCmd::ExecuteCommandsIndirect {
                 indirect_commandbuffer,
                 indirect_range_buffer,

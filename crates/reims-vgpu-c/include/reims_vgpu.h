@@ -2,13 +2,13 @@
  * reims_vgpu.h: the C API of reims-vgpu, the host side of a paravirtualized GPU driven by
  * macOS guests' drivers (the PCI device 106b:eeee, or vmapple's MMIO device).
  *
- * Handles. RvgDevice, RvgDisplay, RvgIOSurfaceDevice, RvgFrameTarget, RvgFrame and
- * RvgTraceRangeHandler are opaque. A create function makes one: it returns an RvgStatus and,
- * on RVG_OK only, writes the handle through its last argument. The caller owns that handle
- * and ends it with the matching release. RvgFrameTarget and RvgTraceRangeHandler also have a
- * retain, since hosts hand them between threads. A release of NULL does nothing. Every other
- * function needs a live handle: NULL is RVG_ERR_INVALID_ARGUMENT from a function that returns
- * an RvgStatus, and ends the process from any other.
+ * Handles. RvgDevice, RvgDisplay, RvgIOSurfaceDevice, RvgVideoDevice, RvgScalerDevice,
+ * RvgFrameTarget, RvgFrame and RvgTraceRangeHandler are opaque. A create function makes one: it
+ * returns an RvgStatus and, on RVG_OK only, writes the handle through its last argument. The
+ * caller owns that handle and ends it with the matching release. RvgFrameTarget and
+ * RvgTraceRangeHandler also have a retain, since hosts hand them between threads. A release of
+ * NULL does nothing. Every other function needs a live handle: NULL is RVG_ERR_INVALID_ARGUMENT
+ * from a function that returns an RvgStatus, and ends the process from any other.
  *
  * Lifetimes. A display keeps its device alive. A frame keeps its display and its target alive
  * until it completes or, uncommitted, is released. The device's teardown runs at the last
@@ -181,11 +181,41 @@
 // 8-bit BGRA, sRGB (81).
 #define RVG_PIXEL_FORMAT_BGRA8_UNORM_SRGB 81
 
+// The PCI vendor ID of the video device: Apple's.
+#define RVG_VIDEO_PCI_VENDOR_ID 4203
+
+// The PCI device ID of the video device.
+#define RVG_VIDEO_PCI_DEVICE_ID 6659
+
+// The video device's virtqueues: 0 carries the guest's messages to the host, 1 the host's to the
+// guest.
+#define RVG_VIDEO_QUEUE_COUNT 2
+
+// The size of each buffer the guest posts on queue 1, which one host-to-guest message fills.
+#define RVG_VIDEO_GUEST_BUFFER_SIZE 16384
+
+// What rvg_video_device_deliver answers while the device has no host session (before
+// rvg_video_device_start, after rvg_video_device_reset): VideoToolbox's kVTInvalidSessionErr.
+#define RVG_VIDEO_INVALID_SESSION -12903
+
+// The longest message rvg_video_device_deliver takes, 16 MiB: ours, far past what the guest's
+// VideoToolbox sends, which cuts a value across messages at 0x200000 bytes. A host checks an
+// element's readable part against it before it copies it out of the guest's memory, and
+// answers a longer one RVG_VIDEO_ALLOCATION_FAILED itself, as rvg_video_device_deliver would,
+// since a guest's descriptors may add up to many times the host's memory.
+#define RVG_VIDEO_MAX_MESSAGE_SIZE 16777216
+
+// What rvg_video_device_deliver answers a message longer than RVG_VIDEO_MAX_MESSAGE_SIZE,
+// unread: VideoToolbox's kVTAllocationFailedErr, as the host session answers a delivery past
+// what it holds of the guest's messages.
+#define RVG_VIDEO_ALLOCATION_FAILED -12904
+
 // The library offers the guest modes, a size in millimetres and a scale factor that match the
 // host screen the window opens on, in place of the config's size; rvg_display_set_modes still
 // replaces the modes. With RvgWindowConfig's `mode_width` and `mode_height`, the modes are that
 // mode and the standard sizes within it, at a 1× density or `mode_pixels_per_inch`'s; without,
-// the screen's own, at its density.
+// the screen's own, at its density. With no screen to match (as with no window system to
+// reach), they are those of the config's mode, or of 1920 × 1080 at 1× without one, at 60 Hz.
 #define RVG_WINDOW_MATCH_HOST_SCREEN 1
 
 // Hide the native host cursor only over this window's captured image. Default off.
@@ -244,6 +274,15 @@
 // Momentum scrolling stopped.
 #define RVG_WINDOW_SCROLL_MOMENTUM_ENDED 3
 
+// The PCI vendor ID of the scaler device: Apple's.
+#define RVG_SCALER_PCI_VENDOR_ID 4203
+
+// The PCI device ID of the scaler device.
+#define RVG_SCALER_PCI_DEVICE_ID 6667
+
+// The scaler device's virtqueues: one, the guest's requests, each answered in place.
+#define RVG_SCALER_QUEUE_COUNT 1
+
 // The device: one paravirtualized GPU and its display ports.
 typedef struct RvgDevice RvgDevice;
 
@@ -260,8 +299,14 @@ typedef struct RvgFrameTarget RvgFrameTarget;
 // The IOSurface device: vmapple's second MMIO region.
 typedef struct RvgIOSurfaceDevice RvgIOSurfaceDevice;
 
+// The scaler device.
+typedef struct RvgScalerDevice RvgScalerDevice;
+
 // The device's handler for one trace range: the host calls it when the guest writes the range.
 typedef struct RvgTraceRangeHandler RvgTraceRangeHandler;
+
+// The video device.
+typedef struct RvgVideoDevice RvgVideoDevice;
 
 // A function's result: RVG_OK or one of RVG_ERR_*.
 typedef uint32_t RvgStatus;
@@ -423,6 +468,58 @@ typedef struct {
   uint32_t reserved;
 } RvgMemoryRangeSection;
 
+// `start(ctx)`: start logging the guest's RAM's dirty pages, with KVM's manual dirty-log
+// protection and every page logged as written at its start (KVM_DIRTY_LOG_INITIALLY_SET).
+// Called once, at the first harvest. It must not block: the log may start later, and until it
+// does `for_each_slot` lists none of the RAM's slots. Without it, the log is taken as started.
+typedef void (*RvgDirtyStartFn)(void *ctx);
+
+// `flush_vcpus(ctx, timeout_ns)`: wait until each vCPU that was inside KVM_RUN has returned from
+// it once, so that KVM has drained the CPU's buffer of the vCPU's writes (Intel's
+// page-modification log) into the slots' logs, `timeout_ns` at most; false at the timeout.
+// Called only where `pml` of kvm_intel or kvm_amd is on. Without it, every harvest there takes
+// every watched page as written.
+typedef bool (*RvgDirtyFlushVcpusFn)(void *ctx, uint64_t timeout_ns);
+
+// `for_each_slot(ctx, slot_ctx)`: calls `rvg_dirty_slot(slot_ctx, ...)` for each memory slot of
+// the VM that logs dirty pages, holding the host's lock on its slots, so none changes before it
+// returns; false, calling none, where the host reads and clears the log itself (QEMU's global
+// dirty tracking).
+typedef bool (*RvgDirtyForEachSlotFn)(void *ctx, void *slot_ctx);
+
+// `take_host_writes(ctx, host_offset, length, words)`: ORs into `words`, one bit a 4 KiB page
+// from `host_offset`, the pages of `length` bytes the host itself wrote since its last take (its
+// DMA into the guest's RAM), and clears them in its record, not in KVM's log. Called only inside
+// `for_each_slot`'s `slot`, with `host_offset` and `length` multiples of 256 KiB. Without it,
+// the host writes none of the guest's RAM.
+typedef void (*RvgDirtyTakeHostWritesFn)(void *ctx,
+                                         uint64_t host_offset,
+                                         uint64_t length,
+                                         uint64_t *words);
+
+// The host's dirty source (RvgDeviceConfig.dirty_source): QEMU under KVM on Linux, which tells
+// the device which of the guest's pages the guest wrote, so that the library's Vulkan runtime
+// copies again, into a discrete GPU's memory or an iGPU's that cannot reference the guest's,
+// only those. The device reads KVM's dirty log itself, on its thread `reims-vgpu.dirty`, from
+// its first harvest on, which calls the functions below, one at a time; none may wait for the
+// library, or take a lock the host holds while it calls the library (QEMU's BQL). Nothing else
+// may clear the log of the guest's RAM while the device lives (QEMU's migration blocker). A
+// source with `kvm_vm_fd` below 0, or without `for_each_slot`, is none. `destroy` runs once,
+// after its last call: at the device's end, or before the create returns where the device takes
+// none (no memory map, or a refusal).
+typedef struct {
+  // sizeof(RvgDirtySource) as the host was compiled.
+  uint32_t struct_size;
+  // The KVM VM's file descriptor, open while the device lives.
+  int32_t kvm_vm_fd;
+  void *ctx;
+  RvgDestroyFn destroy;
+  RvgDirtyStartFn start;
+  RvgDirtyFlushVcpusFn flush_vcpus;
+  RvgDirtyForEachSlotFn for_each_slot;
+  RvgDirtyTakeHostWritesFn take_host_writes;
+} RvgDirtySource;
+
 // The device's config.
 typedef struct {
   // sizeof(RvgDeviceConfig) as the host was compiled.
@@ -445,7 +542,8 @@ typedef struct {
   // Run each isolated guest task with the task service's semantics (needs a memory map).
   bool process_isolation;
   // Withhold argument buffers from the guest. They are offered only with process isolation, on
-  // a Metal device that can detach backing and is not itself paravirtual.
+  // a Metal device that can detach backing and is not itself paravirtual, and, with
+  // `process_isolation_follows_guest`, only while the IOSurface device has a descriptor table.
   bool disable_argument_buffers;
   // The guest's RAM, or NULL to reach it through the host callbacks.
   const RvgMemoryMap *memory_map;
@@ -462,6 +560,17 @@ typedef struct {
   // not a multiple of the host's page size: RVG_ERR_INVALID_ARGUMENT, in that order, before
   // any file is duplicated.
   const RvgMemoryRangeFile *memory_files;
+  // With `process_isolation`: isolate a guest task other than task 0 only when, as the guest
+  // defines it, the RvgIOSurfaceDevice the device maps through (`use_iosurface_mapper`) has a
+  // descriptor table base other than 0; otherwise the task runs as without isolation. The
+  // guest's mapper driver writes the base at its start, before Apple's arm64 GPU driver makes
+  // a task. Apple's x86-64 driver never touches the IOSurface device, and references
+  // IOSurfaces through task 0's backings, which an isolated task does not serve. Device info's
+  // argument-buffer answer follows the same rule, read when the guest asks, since only
+  // isolated tasks serve argument buffers. Without `process_isolation` it changes nothing.
+  bool process_isolation_follows_guest;
+  // With `memory_map`: the host's dirty source, or NULL for none.
+  const RvgDirtySource *dirty_source;
   // With `memory_map`, one Windows section per range, in the same order; NULL for none.
   // Windows refuses non-NULL `memory_files`; macOS and Linux refuse non-NULL sections.
   // Flags and reserved must be zero, the requested range must fit `length`, and each
@@ -665,12 +774,13 @@ typedef struct {
   // NULL is a table with every callback absent.
   const RvgWindowCallbacks *callbacks;
   // With RVG_WINDOW_MATCH_HOST_SCREEN, the mode the display offers first, in place of the
-  // host screen's own: it and the standard sizes within it, at the screen's highest refresh
-  // rate, with a size in millimetres at 110 pixels per inch and a scale factor of 1, so the
-  // guest runs a 1× desktop at that mode (measured up to 3811 pixels wide; 5832 ran HiDPI)
-  // and the window scales it to its size on the GPU; `mode_pixels_per_inch` tells another
-  // density. 0 in either is none: the screen's own modes, at its density. Ignored without
-  // the flag.
+  // host screen's own: it and the standard sizes within it, at the screen's refresh rate (the
+  // rate it is set to), with a size in millimetres at 110 pixels per inch and a scale factor
+  // of 1, so the guest runs a 1× desktop at that mode (measured up to 3811 pixels wide; 5832
+  // ran HiDPI) and the window scales it to its size on the GPU; `mode_pixels_per_inch` tells
+  // another density. 0 in either is none: the screen's own modes, at its density. Ignored
+  // without the flag. With no screen to match, the mode is offered at 60 Hz, and none is
+  // 1920 × 1080 at 1×.
   uint16_t mode_width;
   // As `mode_width`.
   uint16_t mode_height;
@@ -772,6 +882,98 @@ typedef struct {
   const RvgIOSurfaceCallbacks *callbacks;
 } RvgIOSurfaceDeviceConfig;
 
+// `send_to_guest(ctx, message, length)`: one host-to-guest message, the whole container, which
+// the host copies and writes into the next buffer the guest posts on queue 1, in the order the
+// calls come. `message` is borrowed for the call.
+//
+// Thread: a library thread, or the host's own inside rvg_video_device_deliver; calls are not
+// serialized with the host's calls. May call: rvg_status_message. It must not wait for a host
+// thread that is inside a call on the same device. Without it, host-to-guest messages are
+// dropped.
+typedef void (*RvgVideoSendToGuestFn)(void *ctx, const uint8_t *message, size_t length);
+
+// The video device's callbacks.
+typedef struct {
+  // sizeof(RvgVideoCallbacks) as the host was compiled.
+  uint32_t struct_size;
+  void *ctx;
+  // Runs once after the video device's end, when its send_to_guest runs no more.
+  RvgDestroyFn destroy;
+  RvgVideoSendToGuestFn send_to_guest;
+} RvgVideoCallbacks;
+
+// The video device's config.
+typedef struct {
+  // sizeof(RvgVideoDeviceConfig) as the host was compiled.
+  uint32_t struct_size;
+  // The IOSurface device whose mapping IDs the guest's messages name, borrowed for the call:
+  // the video device holds no reference to it, and finds no surface after its teardown. NULL
+  // is the process's latest IOSurface device at each lookup, as a device with
+  // `use_iosurface_mapper` finds it.
+  const RvgIOSurfaceDevice *iosurface_device;
+  // NULL is a table with every callback absent.
+  const RvgVideoCallbacks *callbacks;
+} RvgVideoDeviceConfig;
+
+// `is_ram(ctx, address, length)`: whether all of the guest-physical range is the guest's RAM; a
+// length of 0 asks of the address alone.
+//
+// Thread: the host's own, inside rvg_scaler_device_process. May call: nothing of this header.
+// Without it, nothing is RAM, and every request that names guest memory is refused.
+typedef bool (*RvgScalerIsRamFn)(void *ctx, uint64_t address, uint64_t length);
+
+// `read(ctx, address, bytes, length)`: reads `length` bytes of the guest's RAM at the
+// guest-physical `address` into `bytes`; false, reading nothing, unless all of them are RAM.
+//
+// Thread: as is_ram. Without it, nothing is read.
+typedef bool (*RvgScalerReadFn)(void *ctx, uint64_t address, uint8_t *bytes, size_t length);
+
+// `write(ctx, address, bytes, length)`: writes `length` bytes at `bytes` into the guest's RAM at
+// the guest-physical `address`; false, writing nothing, unless all of them are RAM.
+//
+// Thread: as is_ram. Without it, nothing is written.
+typedef bool (*RvgScalerWriteFn)(void *ctx, uint64_t address, const uint8_t *bytes, size_t length);
+
+// The guest's memory, as the scaler device reaches it: the capabilities a type 1 request
+// names, and a transform's side buffers. The addresses are the device's DMA addresses, which a
+// host without an IOMMU takes as guest-physical.
+typedef struct {
+  // sizeof(RvgScalerGuestMemory) as the host was compiled.
+  uint32_t struct_size;
+  void *ctx;
+  // Runs once after the scaler device's end, when its functions run no more.
+  RvgDestroyFn destroy;
+  RvgScalerIsRamFn is_ram;
+  RvgScalerReadFn read;
+  RvgScalerWriteFn write;
+} RvgScalerGuestMemory;
+
+// The scaler device's config.
+typedef struct {
+  // sizeof(RvgScalerDeviceConfig) as the host was compiled.
+  uint32_t struct_size;
+  // The IOSurface device whose mapping IDs the guest's transforms name, borrowed for the
+  // call, as RvgVideoDeviceConfig's: NULL is the process's latest at each lookup.
+  const RvgIOSurfaceDevice *iosurface_device;
+  // NULL is a table with every function absent.
+  const RvgScalerGuestMemory *guest_memory;
+} RvgScalerDeviceConfig;
+
+// What rvg_scaler_device_process tells the host to do with an element: one of the
+// `RVG_SCALER_*` outcomes.
+typedef uint32_t RvgScalerOutcome;
+
+// Write the request, which the call rewrote in place, into the element's writable part, with a
+// used length of the request's.
+#define RVG_SCALER_REPLY 0
+
+// Set DEVICE_NEEDS_RESET and raise the configuration interrupt, with no reply: Apple's host's
+// answer to an element it refuses.
+#define RVG_SCALER_NEEDS_RESET 1
+
+// End the VM, as Apple's host ends its process.
+#define RVG_SCALER_END_VM 2
+
 #ifdef __cplusplus
 extern "C" {
 #endif // __cplusplus
@@ -792,6 +994,22 @@ const char *rvg_status_message(RvgStatus status);
 // `handler` is NULL or a function the host keeps callable, with `ctx`, from any thread for
 // the rest of the process.
 void rvg_log_set_handler(RvgLogFn handler, void *ctx, RvgLogLevel max_level);
+
+// One memory slot of the host's KVM VM that logs dirty pages, which a dirty source's
+// `for_each_slot` reports with the `slot_ctx` it was given, inside that call
+// (RvgDirtyForEachSlotFn). `slot` is as KVM_GET_DIRTY_LOG and KVM_CLEAR_DIRTY_LOG take it, the
+// address space's ID << 16 | the slot's ID; `length` is a multiple of 4 KiB; `host_offset` is
+// where its first page lies in the host's own record of its writes (RvgDirtyTakeHostWritesFn):
+// QEMU's ram_addr_t. Called anywhere else, it is undefined behaviour.
+//
+// # Safety
+//
+// `slot_ctx` is the one `for_each_slot` was given, and the call is inside that call.
+void rvg_dirty_slot(void *slot_ctx,
+                    uint32_t slot,
+                    uint64_t guest_physical_address,
+                    uint64_t length,
+                    uint64_t host_offset);
 
 // A new device. Refusals, checked in this order: RVG_ERR_INVALID_ARGUMENT for the config
 // itself (the files behind its memory map's ranges among it), RVG_ERR_UNSUPPORTED,
@@ -925,7 +1143,8 @@ void rvg_device_did_resume(RvgDevice *device);
 // its scale factor and its first modes are those of the window's host screen, where there is
 // one, or, with the window config's mode, that mode's at a 1× density or the config's
 // `mode_pixels_per_inch`, and the screen's refresh rate; a later rvg_display_set_modes
-// replaces the modes.
+// replaces the modes. With no screen, the size, scale factor and first modes are those of the
+// config's mode, or of 1920 × 1080 at 1× without one, at 60 Hz.
 //
 // # Safety
 // `device` is NULL or a live device handle; `config` is NULL or a live config; `display` is
@@ -1121,6 +1340,123 @@ RvgTraceRangeHandler *rvg_trace_range_handler_retain(RvgTraceRangeHandler *handl
 // # Safety
 // `handler` is NULL or a live handler whose reference the caller owns.
 void rvg_trace_range_handler_release(RvgTraceRangeHandler *handler);
+
+// A new video device, with no host session until rvg_video_device_start, decoding and encoding
+// on the backend the library picks itself, and logs: VideoToolbox on macOS; on Linux, on the GPU
+// the library's GPU device runs on, NVIDIA's NVDEC and NVENC on an NVIDIA GPU, else VA-API, and a
+// hardware GPU of the host's where that GPU is a software rasterizer or offers no video. Where no
+// backend opens the guest is offered no codec. Refusals: RVG_ERR_INVALID_ARGUMENT,
+// RVG_ERR_UNSUPPORTED. Calls back: never, but a refusal's destroy.
+//
+// # Safety
+// `config` is NULL or a live config; `device` is NULL or writable.
+RvgStatus rvg_video_device_create(const RvgVideoDeviceConfig *config, RvgVideoDevice **device);
+
+// Drops the host's reference; the last one resets the device (rvg_video_device_reset), which
+// may wait for the host session's threads.
+//
+// # Safety
+// `device` is NULL or a live video device handle, not used again.
+void rvg_video_device_release(RvgVideoDevice *device);
+
+// The guest's DRIVER_OK: a new host session, which replaces the one there was, if any. A
+// session replaced ends as at rvg_video_device_reset, which may block on its threads. Calls
+// back: never.
+//
+// # Safety
+// `device` is a live video device handle.
+void rvg_video_device_start(RvgVideoDevice *device);
+
+// One guest-to-host message of queue 0, `length` bytes at `message`, borrowed for the call: the
+// IOSurfaces its leading `subs` atom names are retained through the IOSurface device while the
+// host session needs them, and the session answers the status the host writes into the
+// element's writable part. RVG_VIDEO_INVALID_SESSION while there is no session, and
+// RVG_VIDEO_ALLOCATION_FAILED for a message longer than RVG_VIDEO_MAX_MESSAGE_SIZE, which the
+// session never sees. May call back: send_to_guest, on this thread. May block on the IOSurface
+// device's thread, on a JPEG decode (`jdec`) and on a session's end (`-dec`, `-enc`, `-mep`),
+// 10 s at most each.
+//
+// # Safety
+// `device` is a live video device handle; `message` is readable for `length` bytes, or NULL
+// with `length` 0.
+int32_t rvg_video_device_deliver(RvgVideoDevice *device, const uint8_t *message, size_t length);
+
+// The first phase of a reset or a stop: the host session sends the guest nothing more. Each of
+// its decoder, encoder and motion-estimation sessions takes it on its thread, after the message
+// in hand there, and this waits for them, 10 s at most in all. Calls back: never.
+//
+// # Safety
+// `device` is a live video device handle.
+void rvg_video_device_invalidate(RvgVideoDevice *device);
+
+// A reset or a stop: the host session is invalidated, if it was not, its work drains and it
+// ends; the next message answers RVG_VIDEO_INVALID_SESSION until rvg_video_device_start. May
+// block on the session's threads: 10 s at most for them to take the invalidation, as
+// rvg_video_device_invalidate waits, then for those that took it to end; one left running
+// past the bound is left detached. Calls back: never.
+//
+// # Safety
+// `device` is a live video device handle.
+void rvg_video_device_reset(RvgVideoDevice *device);
+
+// A new scaler device, with no accelerator until rvg_scaler_device_start, transforming with a
+// kernel of the library's own on the GPU the library draws with, which it logs: Metal's on
+// macOS, the Vulkan platform's on Linux, any GPU, a software rasterizer included. Made on every
+// host: where that opens no device, or the device refuses the kernel, one that does not scale
+// (rvg_scaler_device_scales). Refusals: RVG_ERR_INVALID_ARGUMENT, RVG_ERR_UNSUPPORTED. Calls
+// back: never, but a refusal's destroy.
+//
+// # Safety
+// `config` is NULL or a live config; `device` is NULL or writable.
+RvgStatus rvg_scaler_device_create(const RvgScalerDeviceConfig *config, RvgScalerDevice **device);
+
+// Drops the host's reference; the last one resets the device and ends its guest-memory table.
+//
+// # Safety
+// `device` is NULL or a live scaler device handle, not used again.
+void rvg_scaler_device_release(RvgScalerDevice *device);
+
+// Whether the device transforms: false where the host has no GPU for it, which the library
+// logged at its create. The host then refuses the guest's features (FEATURES_OK
+// left unset), so that the guest's driver fails its start before DRIVER_OK and does without the
+// device, as in a VM without it; were the guest to go on, its start would be a needs-reset, as
+// Apple's host answers where it cannot make an accelerator. Calls back: never.
+//
+// # Safety
+// `device` is a live scaler device handle.
+bool rvg_scaler_device_scales(const RvgScalerDevice *device);
+
+// The guest's DRIVER_OK: a new accelerator, replacing the one there was. False where the host
+// cannot make one, which the library logs: the host then sets DEVICE_NEEDS_RESET, as Apple's
+// does. Calls back: never.
+//
+// # Safety
+// `device` is a live scaler device handle.
+bool rvg_scaler_device_start(RvgScalerDevice *device);
+
+// One element of the queue: `length` bytes at `request`, its readable part, which the call may
+// rewrite in place, and `writable`, the size of its writable part. Answers what the host does
+// with it (`RVG_SCALER_*`): on RVG_SCALER_REPLY, `request` holds the reply, `length` bytes. On
+// the others, Apple's reason goes into `reason`, NUL-terminated and cut to `reason_size`
+// bytes, where it is not NULL. May call back: the guest-memory functions, on this thread. May
+// block on the IOSurface device's thread and on the GPU.
+//
+// # Safety
+// `device` is a live scaler device handle; `request` is readable and writable for `length`
+// bytes, or NULL with `length` 0; `reason` is NULL or writable for `reason_size` bytes.
+RvgScalerOutcome rvg_scaler_device_process(RvgScalerDevice *device,
+                                           uint8_t *request,
+                                           size_t length,
+                                           size_t writable,
+                                           char *reason,
+                                           size_t reason_size);
+
+// A reset or a stop: the accelerator goes; the next request is a needs-reset until
+// rvg_scaler_device_start. Calls back: never.
+//
+// # Safety
+// `device` is a live scaler device handle.
+void rvg_scaler_device_reset(RvgScalerDevice *device);
 
 #ifdef __cplusplus
 }  // extern "C"

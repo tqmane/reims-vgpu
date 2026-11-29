@@ -21,10 +21,10 @@
 //! Modules:
 //! - what a window decides, with no AppKit in it, each unit-tested: [`geometry`] (the image's
 //!   rectangle and the pointer's position in it), [`keymap`] (macOS key codes to USB usages),
-//!   [`keys`] (modifiers and the keys held down), [`capture`] (who gets the keyboard),
-//!   [`scroll`] (wheel and trackpad deltas to notches or smooth scrolling), [`policy`] (the
-//!   modes and density the guest is offered for a host screen) and [`env`](mod@env) (the
-//!   `REIMS_VGPU_WINDOW_*` variables);
+//!   [`keys`] (modifiers and the keys held down), [`capture`] (who gets the keyboard, and where
+//!   the pointer may go), [`scroll`] (wheel and trackpad deltas to notches or smooth scrolling),
+//!   [`policy`] (the modes and density the guest is offered for a host screen) and
+//!   [`env`](mod@env) (the `REIMS_VGPU_WINDOW_*` variables);
 //! - the host's screens ([`screens`]), as the OS lists them;
 //! - the window itself: [`handle`] (the [`Window`] the display holds), and its OS side
 //!   (`native`, one directory per OS behind one file). On macOS (`native/macos/`) that is the
@@ -66,7 +66,7 @@ pub use config::{
     MomentumPhase, PointerFn, RelativePointerFn, ScrollEvent, ScrollFn, ScrollPhase, WheelFn,
     WindowCallbacks, WindowConfig,
 };
-pub use handle::{FrameSink, PixelRect, Window};
+pub use handle::{DrawnCursor, FrameSink, Glyph, PixelRect, Window};
 pub use policy::{Density, OfferedMode};
 pub use present::{Drawn, Presenter, VulkanTarget};
 pub use screens::HostScreen;

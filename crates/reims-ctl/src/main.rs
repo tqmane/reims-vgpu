@@ -9,11 +9,14 @@ mod gpu;
 mod host;
 mod install;
 mod logs;
+mod opencore;
 mod paths;
 mod qemu;
 mod qmp;
 mod reims_util;
 mod runtime;
+#[cfg(test)]
+mod testenv;
 mod tui;
 mod update;
 mod view;

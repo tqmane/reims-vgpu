@@ -37,6 +37,10 @@ libc.workspace = true
 # Windows always uses Vulkan, including when the C crate's default features are disabled.
 reims-vgpu = { workspace = true, features = ["vulkan"] }
 
+[target.'cfg(any(all(target_os = "linux", target_arch = "x86_64"), all(target_os = "macos", target_arch = "aarch64")))'.dependencies]
+# The library's global allocator on the two targets that ship (lib.rs).
+tikv-jemallocator.workspace = true
+
 [target.'cfg(target_os = "macos")'.dependencies]
 # `exception::catch` around every call of a host function (`ffi::host_call`, `ffi/catch/macos.rs`).
 objc2.workspace = true

@@ -11,13 +11,21 @@
 //!   `Depth16Unorm` texture where the device's maintenance8 copies are missing or wrong
 //!   (MoltenVK 1.4.1 among them). Such a refusal is one, its line naming the copy's shape
 //!   (`buffer_copy_shape`).
-//! - **The private fills** (`fillBuffer:range:pattern4:` and the two `fillTexture:...`) are
-//!   copies from a staging buffer of the bytes Metal writes ([`crate::gpu::fill`]), at most
-//!   [`STAGING_BYTES`] of them, copied again for the rest; a fill that writes nothing encodes
-//!   nothing. A texture fill of a format whose fill [`crate::gpu::fill`] does not measure
-//!   ([`crate::gpu::fill::texel_bytes`]) is the runtime's `fill_texture` of the pattern, or of the
-//!   colour packed as [`crate::gpu::fill`] packs it, at the level and slice and in the region
-//!   [`crate::gpu::fill::place`] gives, as Metal's fill writes it on this host:
+//! - **`fillBuffer:range:pattern4:`** is the runtime's `fill_buffer_pattern4`, which writes the
+//!   pattern as Metal does ([`crate::gpu::fill`]'s docs; `pattern_fills_are_the_metal_platforms`,
+//!   over more than the runtime stages at once).
+//! - **The private texture fills** (the two `fillTexture:...`) are the runtime's: a bytes fill
+//!   its `fill_texture` of the pattern, a colour fill its colour fill, which fills the texel it
+//!   packs as `fill_texture` fills a pattern ([`crate::gpu::fill`]), each copies from a staging
+//!   buffer outside the Metal address space, at the level and slice and in the region
+//!   [`crate::gpu::fill::place`] gives (a texture buffer's as the call gives them, the bytes
+//!   of its buffer written from the region's `x` whatever the level, slice and row, the pattern
+//!   running across them past the width, `texture_buffer_fills_are_the_metal_platforms` and
+//!   `texture_buffer_fills_metal_streams_are_metals`); a fill that writes nothing encodes
+//!   nothing. They write
+//!   what Metal's fill writes on this host (`texture_fills_are_the_metal_platforms`, of colour
+//!   and depth formats, levels, slices, cube faces, 3D depths, cut regions and a fill larger than
+//!   the runtime stages at once) and:
 //!   - a compressed format's blocks, each the pattern cut at its bytes or repeated to them, the
 //!     region counting blocks, which the runtime cuts at the level's blocks (the cut `place`
 //!     makes, at the level's texels, is no tighter): BC, 4 by 4 ASTC, ETC2 and EAC
@@ -42,19 +50,23 @@
 //!     `two_plane_fills_off_a_surface_keep_the_alpha_as_metals`).
 //!
 //!   It fills every texture type [`crate::gpu::fill::place`] measured, a compressed cube and
-//!   cube array too (`compressed_cube_fills_are_the_metal_platforms`). The runtime refuses what
-//!   it did not measure: a two-plane XR10 texture of its own memory of a width no multiple of 4
-//!   or of more than one level, whose texels Metal's blit rows move between rows, and a heap's of
-//!   more than one level or slice; and a format of none of these families (`X24_Stencil8`,
-//!   `Depth24Unorm_Stencil8`). That fill dies at its selector, naming the refusal, where Metal
-//!   fills (`fills_the_runtime_refuses_die`).
-//! - **A colour fill in a bfloat format, an extended-range `_sRGB` twin or an RGBX format**
-//!   ([`crate::gpu::fill::RUNTIME_PACKED`]) is the runtime's colour fill, which packs the colour
-//!   by its own measured rules, at the level and slice and in the region `place` gives
-//!   (`colours_the_runtime_packs_are_the_metal_platforms`), into a texture of the colour's own
-//!   format. Into a texture of another format it dies: a twin's bytes there follow no rule
-//!   measured on Metal, and a bfloat or RGBX colour's were not compared, where the runtime
-//!   repeats the packed texel.
+//!   cube array too (`compressed_cube_fills_are_the_metal_platforms`). The runtime fills the
+//!   rest of the formats Metal fills too: a two-plane XR10 texture of its own memory at any width
+//!   and level count, and a heap's of more than one level or slice, at level 0 of the slice's
+//!   words, rows `max(16, ⌊4 w / 16⌋ · 16)` bytes apart; the YCbCr and padded formats of a
+//!   texture over a surface or memory (`fills_of_ycbcr_and_padded_textures_are_metals`); and a
+//!   multisample texture's samples (`multisample_fills_are_the_metal_platforms`). It refuses a
+//!   multisample texture's fill only where the device cannot run its sample copies (sample-rate
+//!   shading, an integer attachment at the sample count), which dies naming the refusal.
+//! - **A colour fill** is the runtime's colour fill, which packs the colour in the call's pixel
+//!   format as Metal does ([`crate::gpu::fill`]) and fills that texel as its `fill_texture` fills
+//!   a pattern (above), at the level and slice and in the region `place` gives. A colour in a
+//!   format of [`crate::gpu::fill::OWN_FORMAT_PACKED`] (a bfloat format, an extended-range
+//!   `_sRGB` twin, an RGBX format) into a texture of another format is filled, relayed, and dies
+//!   in strict mode (`colours_the_runtime_packs_are_the_metal_platforms`): a twin's bytes there
+//!   follow no rule measured on Metal, and a bfloat or RGBX colour's were not compared, where the
+//!   runtime repeats the packed texel. A colour in a format Metal packs none in fills the bytes
+//!   of the command buffer's last packed texel, as Metal's do ([`crate::gpu::fill`]).
 //! - **The indirect command buffer blits** copy and reset the commands' records as the command
 //!   buffer runs, and what Metal answers of the commands beside their records
 //!   ([`crate::gpu::icb`]) once it completed; a range past a buffer's size, which Metal runs as
@@ -78,12 +90,16 @@
 //!   `two_plane_xr10_copies_of_any_region_are_the_metal_platforms`). Their copies to and from a
 //!   buffer move plane 0's colour words, as Metal's do on this host
 //!   (`two_plane_xr10_copies_are_the_metal_platforms`). Where the runtime's answer is not Metal's
-//!   measured one, it announces so, and the blit dies (`TwoPlaneTextureCopy` and
-//!   `TwoPlaneBufferBlit`, [`crate::answer::DIES`]): a copy within one texture, of a texture of
-//!   more than one level or slice, of rows that overlap in the destination, of a texture
-//!   narrower than 4 texels, or reading bytes outside the source's texels that an earlier blit
-//!   wrote or a heap's other resources hold, and a copy between a buffer and a level whose width
-//!   is no multiple of 4 (`two_plane_xr10_blits_metal_was_not_measured_at_die`). A copy into a
+//!   measured one, it announces so, which is relayed, a death in strict mode (`TwoPlaneTextureCopy`
+//!   and `TwoPlaneBufferBlit`, [`crate::answer::DIES`]): a copy within one texture, of a texture of
+//!   more than one level or slice, of rows that overlap in the destination, of a texture narrower
+//!   than 4 texels, or reading bytes outside the source's texels that an earlier blit wrote or a
+//!   heap's other resources hold, and a copy from a buffer into a level 32 texels wide or wider
+//!   whose width is no multiple of 4 whose rows meet at Metal's addresses, or out of such a level
+//!   after a copy from another texture wrote the bytes between them
+//!   (`two_plane_xr10_blits_metal_was_not_measured_at_die`); where a narrower level's rows meet
+//!   between Metal's groups of 32 rows, the earlier row's bytes stand, one of Metal's outcomes
+//!   (`two-plane-buffer-blit-order`, [`crate::answer`]). A copy into a
 //!   heap's texture writes the heap's bytes at Metal's blit rows, as Metal's blit does, the bytes
 //!   outside its texels and past its alpha plane over the heap's other resources included
 //!   (`two_plane_copies_into_a_heap_are_the_metal_platforms`).
@@ -110,7 +126,7 @@ use crate::answer::{
 use crate::gpu::command::{CommandBufferObject, Failing, Progress, VulkanCommandBuffer};
 use crate::gpu::fill;
 use crate::gpu::metal_space::{self, FirstUse};
-use crate::gpu::resource::{Named, VulkanTexture, reach};
+use crate::gpu::resource::VulkanTexture;
 use crate::gpu::{origin, range, size};
 use crate::platform::{Obj, VulkanPlatform};
 
@@ -123,15 +139,12 @@ pub struct EncoderObject<E> {
     open: Arc<AtomicUsize>,
     /// Its command buffer, held weakly: once it goes, nothing encoded here runs.
     command_buffer: Weak<CommandBufferObject>,
-    /// Metal's ID of the first indirect command buffer a compute encoder made resident for
-    /// writing whose ID is not the runtime's ([`crate::gpu::encode_compute`]).
-    pub(crate) icb_written: Mutex<Option<u64>>,
-    /// Whether the compute pipeline state a compute encoder set last can encode indirect
-    /// commands ([`crate::gpu::encode_compute`]).
+    /// Whether the pipeline state a compute or render encoder set last can encode indirect
+    /// commands (the runtime's `can_encode_indirect_commands`).
     pub(crate) encodes_icbs: AtomicBool,
-    /// The indirect command buffers a compute encoder made resident for writing, whose records a
-    /// dispatch of a kernel that can encode indirect commands may write
-    /// ([`crate::gpu::icb::IcbObject::may_be_written`]).
+    /// The indirect command buffers a compute or render encoder made resident for writing, whose
+    /// records work of a pipeline state that can encode indirect commands may write
+    /// ([`crate::gpu::command::executions::gpu_writes`]).
     pub(crate) writable_icbs: Mutex<Vec<crate::gpu::icb::VulkanIcb>>,
     /// The `uniqueIdentifier` of the pipeline state a compute or render encoder set last, 0 for
     /// none, which a slow command's debug line names ([`crate::gpu::timing::encoder_call`]).
@@ -150,6 +163,12 @@ impl<E> EncoderObject<E> {
         Obj::upgrade(&self.command_buffer)
     }
 
+    /// Whether its command buffer lives, as [`Self::command_buffer`] answers, without taking a
+    /// reference to it.
+    pub(crate) fn has_command_buffer(&self) -> bool {
+        self.command_buffer.strong_count() != 0
+    }
+
     /// An open encoder of `command_buffer`, which counts it among its open encoders and the
     /// encoders it made, under its protection options.
     pub fn new(raw: E, command_buffer: &VulkanCommandBuffer) -> EncoderObject<E> {
@@ -160,7 +179,6 @@ impl<E> EncoderObject<E> {
             raw: Mutex::new(Some(raw)),
             open: Arc::clone(open),
             command_buffer: command_buffer.downgrade(),
-            icb_written: Mutex::new(None),
             encodes_icbs: AtomicBool::new(false),
             writable_icbs: Mutex::new(Vec::new()),
             pipeline: AtomicU64::new(0),
@@ -169,15 +187,16 @@ impl<E> EncoderObject<E> {
         }
     }
 
-    /// Fails its command buffer from this encoder on with `code`, its event signals firing where
-    /// `signals` says, as Metal's GPU fails it ([`Failing`]); nothing once core let go of the
-    /// command buffer, which it can then commit no more.
-    pub(crate) fn fail(&self, code: u64, signals: bool) {
+    /// Tells its command buffer that a draw of primitive type 9 in it fails it with `code`, as
+    /// the runtime does, its event signals firing
+    /// ([`CommandBufferObject::fails_at_type_9`]); nothing once core let go of the command
+    /// buffer, which it can then commit no more.
+    pub(crate) fn fails_at_type_9(&self, code: u64) {
         if let Some(cb) = Obj::upgrade(&self.command_buffer) {
-            cb.fail(Failing {
+            cb.fails_at_type_9(Failing {
                 code,
                 from: self.at,
-                signals,
+                signals: true,
             });
         }
     }
@@ -249,7 +268,10 @@ impl<E> Drop for EncoderObject<E> {
 }
 
 /// `id<MTLBlitCommandEncoder>`.
-pub type VulkanBlitEncoder = Obj<EncoderObject<rt::BlitCommandEncoder>>;
+///
+/// The runtime's encoder is boxed: its handle is about 1.2 KiB, which each move between its making
+/// and its end would copy.
+pub type VulkanBlitEncoder = Obj<EncoderObject<Box<rt::BlitCommandEncoder>>>;
 
 /// A raw `MTLBlitOption` of a copy between a buffer and a texture, sent with `sel`: none, depth
 /// or stencil of a combined texture, or a PVRTC texture's blocks row by row. The runtime copies
@@ -280,114 +302,62 @@ fn indices(
     range(r).unwrap_or_else(|| unrepresentable(sel, &format!("the range {r:?}")))
 }
 
-/// The most bytes a fill stages at once: a larger fill copies them again.
-pub const STAGING_BYTES: u64 = 4 << 20;
-
-/// `n`, a length in this address space, for `sel`.
-fn to_usize(sel: &'static str, n: u64) -> usize {
-    usize::try_from(n).unwrap_or_else(|_| unrepresentable(sel, "a length past the address space"))
-}
-
-/// A Shared buffer of `device` holding `bytes`, which a fill sent with `sel` copies from; the
-/// encoder retains it until its command buffer completes. It lies outside the Metal address space
-/// ([`crate::gpu::own_buffer`]).
-fn staging(sel: &'static str, device: &rt::Device, bytes: &[u8]) -> RaiseResult<rt::Buffer> {
-    let length = u64::try_from(bytes.len()).unwrap_or(u64::MAX);
-    send(sel, Policy::Dies, || {
-        let contents = rt::BufferContents::Copy(bytes);
-        crate::gpu::own_buffer(device, length, rt::ResourceOptions::shared(), contents)
-    })
-}
-
 impl VulkanBlitEncoder {
-    /// A fill of `region` of `texture` at `level` and `slice` with `pattern`, for `sel`: where
-    /// [`fill::place`] says, each texel `pattern` repeated or cut at the format's block bytes; of
-    /// a texture of a format whose fill nothing here measured ([`fill::texel_bytes`]), the
-    /// runtime's fill there, which cuts the pattern at its unit and refuses what it did not
-    /// measure (the module's docs).
+    /// A fill of `region` of `texture` at `level` and `slice` with the pattern `bytes`, for
+    /// `sel`: the runtime's fill, where [`fill_place`] says, which cuts the pattern at its unit
+    /// or repeats it to it, or runs it across a texture buffer's bytes (the module's docs), of the
+    /// pattern's bytes it reads ([`crate::gpu::resource::fill_bytes`]); a texture buffer's of a
+    /// pattern past the bytes Metal fills dies, as Metal's process ends there
+    /// ([`fill::streamed_pattern`]). An empty pattern (a length of 0 at a readable address, which
+    /// nothing measured on Metal) fills zeroes.
     fn fill_texture(
         &self,
         sel: &'static str,
         texture: &VulkanTexture,
-        level: u64,
-        slice: u64,
-        region: MtlRegion,
-        pattern: &[u8],
+        (level, slice, region): (u64, u64, MtlRegion),
+        bytes: reims_vgpu_core::platform::HostRange<'_>,
     ) -> RaiseResult<()> {
         let raw = texture.copied(sel);
-        let (format, shape) = plain(|| {
-            let shape = fill::Shape {
-                texture_type: raw.texture_type(),
-                extent: [raw.width(), raw.height(), raw.depth()],
-                levels: raw.mipmap_level_count(),
-                array_length: raw.array_length(),
-            };
-            (raw.pixel_format(), shape)
+        let shape = plain(|| fill::Shape {
+            texture_type: raw.texture_type(),
+            extent: [raw.width(), raw.height(), raw.depth()],
+            levels: raw.mipmap_level_count(),
+            array_length: raw.array_length(),
         });
-        let Some(texel_bytes) = fill::texel_bytes(sel, format) else {
-            let Some(place) = fill::place(sel, &shape, level, slice, region) else {
-                return self.nothing(sel);
-            };
-            let ([x, y, z], [w, h, d]) = (place.origin, place.size);
-            let region = rt::Region::new_3d(x, y, z, w, h, d);
-            return send(sel, Policy::Dies, || {
-                self.with(sel, |e| {
-                    e.fill_texture(raw, place.level, place.slice, region, pattern)
-                })
-            });
+        let streamed = shape.texture_type == metal2vulkan::metal::TextureType::TextureBuffer;
+        let most = match streamed {
+            true => fill::MOST_STREAMED_PATTERN_BYTES,
+            false => fill::MOST_PATTERN_BYTES,
         };
-        let texel = fill::texel(pattern, texel_bytes);
-        let Some(place) = fill::place(sel, &shape, level, slice, region) else {
+        let pattern = crate::gpu::resource::fill_bytes(sel, region, bytes, most);
+        if streamed {
+            fill::streamed_pattern(sel, bytes.len());
+        }
+        let pattern = if pattern.is_empty() {
+            &[0][..]
+        } else {
+            &pattern[..]
+        };
+        let Some((level, slice, region)) = fill_place(sel, &shape, (level, slice, region)) else {
             return self.nothing(sel);
         };
-        let [width, height, depth] = place.size;
-        let row = texel.repeat(to_usize(sel, width));
-        let row_bytes = u64::try_from(row.len()).unwrap_or(u64::MAX);
-        let rows = (STAGING_BYTES / row_bytes).clamp(1, height);
-        let staging = staging(
-            sel,
-            plain(|| raw.device()),
-            &row.repeat(to_usize(sel, rows)),
-        )?;
-        let [x, y, z] = place.origin;
-        for image in 0..depth {
-            let mut done = 0;
-            while done < height {
-                let n = rows.min(height - done);
-                send(sel, Policy::Dies, || {
-                    self.with(sel, |e| {
-                        e.copy_from_buffer_to_texture(
-                            &staging,
-                            0,
-                            row_bytes,
-                            row_bytes * n,
-                            rt::Size::new(width, n, 1),
-                            raw,
-                            place.slice,
-                            place.level,
-                            rt::Origin::new(x, y + done, z + image),
-                            rt::BlitOption::None,
-                        )
-                    })
-                })?;
-                done += n;
-            }
-        }
-        Ok(())
+        send(sel, Policy::Dies, || {
+            self.with(sel, |e| e.fill_texture(raw, level, slice, region, pattern))
+        })
     }
 }
 
 impl VulkanBlitEncoder {
     /// A colour fill of `region` of `texture` at `level` and `slice` with `color` packed in
-    /// `format`, one of [`fill::RUNTIME_PACKED`], for `sel`: the runtime's colour fill, which
-    /// packs it, where [`fill::place`] says. A colour into a texture of another format is
-    /// filled, the runtime repeating the packed texel, relayed, and dies in strict mode
-    /// ([`crate::answer::Inexact::FillFormat`]): an extended-range `_sRGB` twin's bytes there
-    /// follow no rule measured on Metal (into an `RGBA32Uint` texel, a colour filled alone
-    /// repeats; colours filled one after another in one encoder each left their packed bytes,
-    /// then `01` and zeroes), and a bfloat or RGBX colour's were not compared with Metal's here,
-    /// until a comparison across formats holds them.
-    fn fill_texture_packed(
+    /// `format`, one of [`fill::colour_format`]'s, for `sel`: the runtime's colour fill, which
+    /// packs it, where [`fill_place`] says. A colour in a format of [`fill::OWN_FORMAT_PACKED`]
+    /// into a texture of another format is filled, the runtime repeating the packed texel,
+    /// relayed, and dies in strict mode ([`crate::answer::Inexact::FillFormat`]): an
+    /// extended-range `_sRGB` twin's bytes there follow no rule measured on Metal (into an
+    /// `RGBA32Uint` texel, a colour filled alone repeats; colours filled one after another in one
+    /// encoder each left their packed bytes, then `01` and zeroes), and a bfloat or RGBX colour's
+    /// were not compared with Metal's here, until a comparison across formats holds them.
+    fn fill_texture_color(
         &self,
         sel: &'static str,
         texture: &VulkanTexture,
@@ -405,26 +375,22 @@ impl VulkanBlitEncoder {
             };
             (raw.pixel_format(), shape)
         });
-        if own != format {
+        if own != format && fill::OWN_FORMAT_PACKED.contains(&format) {
             let twin = matches!(format, PixelFormat::BGRA10XRSRGB | PixelFormat::BGR10XRSRGB);
             let why = match twin {
                 true => "follow no rule measured",
                 false => "were not compared with the runtime's",
             };
-            crate::answer::inexact(
-                sel,
-                crate::answer::Inexact::FillFormat,
-                &format!(
+            crate::answer::inexact(sel, crate::answer::Inexact::FillFormat, || {
+                format!(
                     "a colour in pixel format {format:?} into a texture of {own:?}, whose bytes \
                      on Metal {why}"
-                ),
-            );
+                )
+            });
         }
-        let Some(place) = fill::place(sel, &shape, level, slice, region) else {
+        let Some((level, slice, region)) = fill_place(sel, &shape, (level, slice, region)) else {
             return self.nothing(sel);
         };
-        let ([x, y, z], [w, h, d]) = (place.origin, place.size);
-        let region = rt::Region::new_3d(x, y, z, w, h, d);
         let color = rt::ClearColor {
             red: color.red,
             green: color.green,
@@ -433,52 +399,44 @@ impl VulkanBlitEncoder {
         };
         send(sel, Policy::Dies, || {
             self.with(sel, |e| {
-                e.fill_texture_color(raw, place.level, place.slice, region, color, Some(format))
+                e.fill_texture_color(raw, level, slice, region, color, Some(format))
             })
         })
     }
 }
 
-/// The buffers `cmd` copies from, copies into or fills, each with the bytes it reaches where
-/// they are exact: a fill's range and a copy between buffers' bytes; all of the buffer for a copy
-/// to or from a texture. Each is a use of those bytes
-/// ([`crate::gpu::resource::BufferObject::used`]).
-fn named_buffers<'a>(cmd: &BlitCmd<'a, VulkanPlatform>) -> Vec<Named<'a>> {
-    match *cmd {
-        BlitCmd::CopyBufferToTexture { source_buffer, .. }
-        | BlitCmd::CopyTextureToBuffer {
-            destination_buffer: source_buffer,
-            ..
-        } => vec![(Some(source_buffer), None)],
-        BlitCmd::FillBufferPattern4 { buffer, range, .. }
-        | BlitCmd::FillBuffer { buffer, range, .. } => {
-            vec![(Some(buffer), reach(range.location, range.length))]
-        }
-        BlitCmd::CopyBufferToTextureOptions { source_buffer, .. }
-        | BlitCmd::CopyTextureToBufferOptions {
-            destination_buffer: source_buffer,
-            ..
-        } => vec![(source_buffer, None)],
-        BlitCmd::CopyBufferToBuffer {
-            source_buffer,
-            source_offset,
-            destination_buffer,
-            destination_offset,
-            size,
-        } => vec![
-            (source_buffer, reach(source_offset, size)),
-            (destination_buffer, reach(destination_offset, size)),
-        ],
-        _ => Vec::new(),
+/// The level, slice and region a fill of `region` at `level` and `slice` of a texture of `shape`
+/// gives the runtime's fill, for `sel`: [`fill::place`]'s; a texture buffer's as they are, which
+/// the runtime fills as Metal does, whatever the level, slice, row and depth
+/// ([`fill::texture_buffer_writes`]). `None` where the fill writes nothing.
+fn fill_place(
+    sel: &'static str,
+    shape: &fill::Shape,
+    (level, slice, region): (u64, u64, MtlRegion),
+) -> Option<(u64, u64, rt::Region)> {
+    if shape.texture_type == metal2vulkan::metal::TextureType::TextureBuffer {
+        let (o, s) = (region.origin, region.size);
+        return fill::texture_buffer_writes(sel, region).then(|| {
+            let region = rt::Region::new_3d(o.x, o.y, o.z, s.width, s.height, s.depth);
+            (level, slice, region)
+        });
     }
+    let place = fill::place(sel, shape, level, slice, region)?;
+    let ([x, y, z], [w, h, d]) = (place.origin, place.size);
+    Some((
+        place.level,
+        place.slice,
+        rt::Region::new_3d(x, y, z, w, h, d),
+    ))
 }
 
-/// The memory a blit `cmd` writes: its destination's ([`crate::gpu::writes::Memory`]).
-fn written_memory(cmd: &BlitCmd<'_, VulkanPlatform>) -> crate::gpu::writes::Memory {
-    use crate::gpu::writes::{buffer_memory, texture_memory};
-    let texture = |t: Option<&VulkanTexture>| t.map(|t| texture_memory(t)).unwrap_or_default();
+/// What a blit `cmd` writes: its destination's memory, as a bind keeps it
+/// ([`crate::gpu::writes::Bound`]).
+fn written_memory(cmd: &BlitCmd<'_, VulkanPlatform>) -> crate::gpu::writes::Bound {
+    use crate::gpu::writes::{buffer_bound, texture_bound};
+    let texture = |t: Option<&VulkanTexture>| t.map(|t| texture_bound(t)).unwrap_or_default();
     let buffer = |b: Option<&crate::gpu::resource::VulkanBuffer>| {
-        b.map(|b| buffer_memory(b)).unwrap_or_default()
+        b.map(|b| buffer_bound(b)).unwrap_or_default()
     };
     match cmd {
         BlitCmd::CopyBufferToTexture {
@@ -664,11 +622,6 @@ impl BlitEncoder<VulkanPlatform> for VulkanBlitEncoder {
     /// ([`FirstUse::TilerBlit`]).
     fn encode(&self, _on: OnFault, cmd: BlitCmd<'_, VulkanPlatform>) -> RaiseResult<()> {
         let sel = cmd.selector();
-        for (buffer, bytes) in named_buffers(&cmd) {
-            if let Some(buffer) = buffer {
-                buffer.used(sel, bytes);
-            }
-        }
         let written = written_memory(&cmd);
         if let Some(options) = self.aborts {
             metal_aborts(
@@ -688,7 +641,7 @@ impl BlitEncoder<VulkanPlatform> for VulkanBlitEncoder {
             BlitCmd::ResetCommandsInBuffer { .. } | BlitCmd::CopyIndirectCommandBuffer { .. } => {
                 metal_space::first_use(FirstUse::BlitCommand);
                 if let Some(cb) = self.command_buffer() {
-                    cb.tiler_work(FirstUse::TilerBlit);
+                    cb.tiler_work(sel, FirstUse::TilerBlit);
                 }
             }
             _ => metal_space::first_use(FirstUse::BlitCommand),
@@ -983,7 +936,6 @@ impl BlitEncoder<VulkanPlatform> for VulkanBlitEncoder {
                         destination_index,
                     )
                 })?;
-                self.hold(sel, (source.range(), destination.range()));
                 let progress = self.progress(sel);
                 if fitting < count {
                     destination.overrun(sel, progress.clone(), 0..destination_index);
@@ -1009,7 +961,6 @@ impl BlitEncoder<VulkanPlatform> for VulkanBlitEncoder {
                 if !range.is_empty() {
                     crate::gpu::command::executions::gpu_writes(sel, buffer);
                 }
-                self.hold(sel, buffer.range());
                 buffer.reset(self.progress(sel), range);
                 Ok(())
             }
@@ -1018,30 +969,8 @@ impl BlitEncoder<VulkanPlatform> for VulkanBlitEncoder {
                 range,
                 pattern,
             } => {
-                if range.length == 0 {
-                    return self.nothing(sel);
-                }
                 let range = indices(sel, range);
-                let head = fill::pattern4_head(range.start, range.end - range.start);
-                let body = range.end - range.start - head;
-                let chunk = body.min(STAGING_BYTES);
-                let mut bytes = fill::pattern4(pattern, to_usize(sel, head));
-                bytes.extend(fill::pattern4(pattern, to_usize(sel, chunk)));
-                let staging = staging(sel, plain(|| buffer.raw.device()), &bytes)?;
-                if head > 0 {
-                    caught(&mut |e| {
-                        e.copy_from_buffer_to_buffer(&staging, 0, &buffer.raw, range.start, head)
-                    })?;
-                }
-                let mut at = range.start + head;
-                while at < range.end {
-                    let n = chunk.min(range.end - at);
-                    caught(&mut |e| {
-                        e.copy_from_buffer_to_buffer(&staging, head, &buffer.raw, at, n)
-                    })?;
-                    at += n;
-                }
-                Ok(())
+                caught(&mut |e| e.fill_buffer_pattern4(&buffer.raw, range.clone(), pattern))
             }
             BlitCmd::FillTexture {
                 texture,
@@ -1049,10 +978,7 @@ impl BlitEncoder<VulkanPlatform> for VulkanBlitEncoder {
                 slice,
                 region,
                 bytes,
-            } => {
-                let pattern = crate::gpu::resource::fill_bytes(sel, region, bytes);
-                self.fill_texture(sel, texture, level, slice, region, &pattern)
-            }
+            } => self.fill_texture(sel, texture, (level, slice, region), bytes),
             BlitCmd::FillTextureColor {
                 texture,
                 level,
@@ -1061,14 +987,11 @@ impl BlitEncoder<VulkanPlatform> for VulkanBlitEncoder {
                 color,
                 pixel_format,
             } => {
-                if let Some(format) = fill::runtime_packed(pixel_format) {
-                    let place = (level, slice, region);
-                    return self.fill_texture_packed(sel, texture, place, color, format);
-                }
-                let pattern = fill::color_bytes(sel, color, pixel_format);
-                self.fill_texture(sel, texture, level, slice, region, &pattern)
+                let format = fill::colour_format(sel, pixel_format);
+                let place = (level, slice, region);
+                self.fill_texture_color(sel, texture, place, color, format)
             }
-            BlitCmd::EndEncoding => self.end(sel, rt::BlitCommandEncoder::end_encoding),
+            BlitCmd::EndEncoding => self.end(sel, |e| e.end_encoding()),
             BlitCmd::FillBuffer {
                 buffer,
                 range,
@@ -1301,10 +1224,20 @@ mod tests {
 
     /// A copy with no blit option between a buffer and a Depth32Float_Stencil8 texture copies
     /// its depth, 4 bytes a texel, both ways, as Metal's does on this host (the same bytes, with
-    /// the stencil left 0)
+    /// the stencil left 0). A device that may clamp a depth outside `[0, 1]` (neither
+    /// `VK_EXT_depth_range_unrestricted` nor the runtime's `DepthImageKeepsValuesOutsideUnitRange`:
+    /// ANV) dies at the upload in strict mode, naming `restricted-depth-upload`, and copies depths
+    /// in `[0, 1]` both ways, by default, where any other device copies any bytes
     #[test]
     fn no_option_copies_a_combined_textures_depth() {
+        use metal2vulkan::device::VkExtension;
+        const UPLOAD: &str = "copyFromBuffer:sourceOffset:sourceBytesPerRow:sourceBytesPerImage:\
+                              sourceSize:toTexture:destinationSlice:destinationLevel:\
+                              destinationOrigin:";
         let d = dev();
+        let keeps = (d.raw.enabled().extensions).contains(&VkExtension::ExtDepthRangeUnrestricted)
+            || (d.raw.properties().driver_facts)
+                .contains(&rt::DriverFact::DepthImageKeepsValuesOutsideUnitRange);
         let desc = crate::platform::tests::platform().texture_descriptor(
             &reims_vgpu_core::platform::values::TextureDesc {
                 pixel_format: 260,
@@ -1317,15 +1250,22 @@ mod tests {
         );
         let t = d.new_texture(OnFault::Return, &desc).unwrap().unwrap();
         let source = shared(128);
-        let p: Vec<u8> = (0..128u8)
-            .map(|i| i.wrapping_mul(7).wrapping_add(1))
-            .collect();
+        let p: Vec<u8> = if keeps {
+            (0..128u8)
+                .map(|i| i.wrapping_mul(7).wrapping_add(1))
+                .collect()
+        } else {
+            // Normal depths in [0, 1], which a device that clamps stores as they are.
+            (0..32u8)
+                .flat_map(|i| (0.25 + f32::from(i) / 64.0).to_le_bytes())
+                .collect()
+        };
         // SAFETY: the buffer's Shared bytes, written before any command uses them.
         unsafe { std::ptr::copy_nonoverlapping(p.as_ptr(), source.contents().as_ptr(), 128) };
         let (depth, stencil, none) = (shared(64), shared(16), shared(128));
         let cb = buffer();
         let e = cb.blit_encoder(OnFault::Return).unwrap().unwrap();
-        let up = BlitCmd::CopyBufferToTexture {
+        let up = || BlitCmd::CopyBufferToTexture {
             source_buffer: &source,
             source_offset: 0,
             source_bytes_per_row: 32,
@@ -1336,7 +1276,14 @@ mod tests {
             destination_level: 0,
             destination_origin: MtlOrigin::new(0, 0, 0),
         };
-        e.encode(OnFault::Return, up).unwrap();
+        if keeps {
+            e.encode(OnFault::Return, up()).unwrap();
+        } else {
+            let restricted = rt::Degradation::RestrictedDepthUpload;
+            let site = crate::answer::dies_of(restricted, || e.encode(OnFault::Return, up()));
+            assert_eq!(site.file, UPLOAD);
+            crate::answer::relaxed(|| e.encode(OnFault::Return, up())).unwrap();
+        }
         for (options, to, row) in [(1, &depth, 16), (2, &stencil, 4), (0, &none, 32)] {
             let down = BlitCmd::CopyTextureToBufferOptions {
                 source_texture: Some(&t),
@@ -1373,9 +1320,9 @@ mod tests {
     /// two levels, and of a 2D array of two slices; one whose rows overlap in the destination
     /// (5 texels into rows of 6, which Metal's blit addresses 16 bytes apart); one reading bytes
     /// outside the source's texels where they may hold other bytes than 0: written there by an
-    /// earlier blit, and a placement heap's; and a copy to a buffer from a level whose width is no
-    /// multiple of 4, which Metal's blit moves between rows. Each case's last blit is the one
-    /// that dies
+    /// earlier blit, and a placement heap's; and a copy from a buffer into a level 34 texels wide,
+    /// whose rows meet at Metal's addresses (128 bytes apart, 136 long), where Metal's GPU writes
+    /// them in an order that varies from run to run. Each case's last blit is the one that dies
     #[test]
     fn two_plane_xr10_blits_metal_was_not_measured_at_die() {
         use reims_vgpu_core::platform::resource::Heap as _;
@@ -1398,7 +1345,7 @@ mod tests {
             })
         };
         let at = MtlOrigin::new(0, 0, 0);
-        let (wide, narrow, odd) = (texture(16, 4), texture(2, 4), texture(6, 4));
+        let (wide, narrow, odd) = (texture(16, 4), texture(2, 4), texture(34, 4));
         let (narrow_into, six) = (texture(2, 4), texture(6, 4));
         let (first, second, third) = (texture(16, 4), texture(16, 4), texture(16, 4));
         let levels = || {
@@ -1504,17 +1451,17 @@ mod tests {
                 vec![region(&placed, (0, 0), (16, 8), &wide_into, (0, 0))],
             ),
             (
-                "6 texels wide, to a buffer",
-                vec![BlitCmd::CopyTextureToBuffer {
-                    source_texture: &odd,
-                    source_slice: 0,
-                    source_level: 0,
-                    source_origin: at,
-                    source_size: MtlSize::new(6, 4, 1),
-                    destination_buffer: &b,
-                    destination_offset: 0,
-                    destination_bytes_per_row: 24,
-                    destination_bytes_per_image: 96,
+                "34 texels wide, from a buffer",
+                vec![BlitCmd::CopyBufferToTexture {
+                    source_buffer: &b,
+                    source_offset: 0,
+                    source_bytes_per_row: 136,
+                    source_bytes_per_image: 544,
+                    source_size: MtlSize::new(34, 4, 1),
+                    destination_texture: &odd,
+                    destination_slice: 0,
+                    destination_level: 0,
+                    destination_origin: at,
                 }],
             ),
         ];
@@ -1588,61 +1535,6 @@ mod tests {
         })
         .unwrap_err();
         assert_eq!(site.file, "fillBuffer:range:value:");
-    }
-
-    /// A fill the runtime's fill refuses, which Metal makes, dies at its selector, naming the
-    /// refusal: of a two-plane XR10 texture of its own memory whose width is no multiple of 4,
-    /// whose texels Metal's blit rows move between rows
-    #[test]
-    fn fills_the_runtime_refuses_die() {
-        let d = dev();
-        let p = crate::platform::tests::platform();
-        let (format, texture_type, width) = (550, 2, 6);
-        let t = d
-            .new_texture(
-                OnFault::Return,
-                &p.texture_descriptor(&TextureDesc {
-                    texture_type,
-                    pixel_format: format,
-                    width,
-                    height: width,
-                    usage: 1,
-                    resource_options: Some(0x20),
-                    ..TextureDesc::default()
-                }),
-            )
-            .unwrap()
-            .unwrap();
-        let q = d.new_command_queue().unwrap();
-        let cb = q.command_buffer(OnFault::Return).unwrap().unwrap();
-        let e = cb.blit_encoder(OnFault::Return).unwrap().unwrap();
-        let pattern = [1u8, 2, 3, 4];
-        let site = catch_death(|| {
-            e.encode(
-                OnFault::Return,
-                BlitCmd::FillTexture {
-                    texture: &t,
-                    level: 0,
-                    slice: 0,
-                    region: MtlRegion::new(MtlOrigin::new(0, 0, 0), MtlSize::new(1, 1, 1)),
-                    bytes: reims_vgpu_core::platform::HostRange::of_slice(&pattern),
-                },
-            )
-        })
-        .unwrap_err();
-        assert_eq!(
-            (site.kind, site.file),
-            (
-                reims_vgpu_core::raise::death::DeathKind::Abort,
-                "fillTexture:level:slice:region:bytes:length:"
-            ),
-            "{format}"
-        );
-        let line = crate::answer::LAST_LINE.lock().clone().unwrap();
-        assert!(
-            line.starts_with("the Vulkan runtime refused it"),
-            "{format}: {line}"
-        );
     }
 
     #[cfg(target_os = "macos")]

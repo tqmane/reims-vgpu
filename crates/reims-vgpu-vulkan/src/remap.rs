@@ -18,8 +18,10 @@
 //!   mapping's teardown, core's detach temporaries among them (`deallocate`, before the call:
 //!   one Mach refuses reports pages that did not change, which only has a later buffer over
 //!   them import them anew), and fresh ranges, which may lie where others were freed
-//!   (`allocate_anywhere`). Each reports the pages the call changes, from the page of its first
-//!   byte to the page past its last. `protect_max` changes no pages.
+//!   (`allocate_anywhere`). Each reports the pages the call changes, as Mach takes them
+//!   ([`length_pages`], [`pages`]): a fixed overwrite's and a remap's length rounded up to whole
+//!   pages from the page of the address, a deallocate's every page its bytes touch; a call of no
+//!   bytes changes none. `protect_max` changes no pages.
 //! - **The host's task and memory blocks** in a device without a memory map ([`reporting`],
 //!   `Platform::host_blocks`), where the host does the mapping work: `createTask` reports its
 //!   task's whole range, as the host may hand back addresses it freed before; `mapMemory` the
@@ -31,13 +33,16 @@
 //!   buffer's deallocator among them.
 //!
 //! The platform's own Mach VM calls in [`crate::gpu::backing`] report nothing: an alias's
-//! mapping (`gather`), the block of zeros, and an alias's release. Each range is a fresh one of
-//! the platform's own, which backs a heap, a rebind, or the no-copy buffers over a surface at an
-//! offset into its allocation or whose GPU writes never reach its memory
-//! (`buffer_over_surface_at` in [`crate::gpu::device`]). The runtime lets no buffer lie in the
-//! import of a heap's bytes or of the memory a rebound buffer takes, and a surface's alias is
-//! released by the keep-alive of the last buffer over it, which the runtime drops after it freed
-//! that buffer's import, so no buffer made later at the address could lie in one.
+//! mapping (`gather`), the block of zeros, and an alias's release; nor do those of Linux's
+//! surface stand-in (`os::linux::surface`), whose view of the guest's pages is the alias of a
+//! surface over several ranges of them. Each range is a fresh one of the platform's own, which
+//! backs a heap, a rebind, or the no-copy buffers over a surface at an offset into its allocation
+//! or whose GPU writes never reach its memory (`buffer_over_surface_at` in
+//! [`crate::gpu::device`]). The runtime lets no buffer lie in the import of a heap's bytes or of
+//! the memory a rebound buffer takes, and a surface's alias is released by the keep-alive of the
+//! last buffer over it, which the runtime drops after it freed that buffer's import, or, where it
+//! is the surface's view, by the surface's last release where that comes later, so no buffer made
+//! later at the address could lie in one.
 //!
 //! **Not reported**: the pages of the host's own RAM a memory map names, which core reads at the
 //! host's addresses with no mapping of its own. The host changes those without the library: no call
@@ -50,19 +55,15 @@
 //! then is not measured. An isolated task's detached buffers and heaps lie in aliases of their own,
 //! fresh at each attach ([`crate::gpu::backing`]), never there.
 //!
-//! **Core's mappings of the guest's pages** ([`GuestMappings`]): every remap through [`VulkanVm`]
-//! is one of core's memory map's guest pages, which it maps afresh for a no-copy buffer over a
-//! task's pages (the transfer buffers of paged textures and buffers, a legacy heap's, the XR10
-//! plane views' and a task's shared buffers without detach backing). Heaps and buffers over
-//! address ranges and surfaces over the guest's pages name those pages by the memory map's own
-//! host addresses, where a mapping names them by its own. [`VulkanVm`] keeps which of its ranges
-//! show which pages, from the remap to the unmap, so [`crate::gpu::over_pages`] can name a
-//! buffer's bytes in such a mapping by the memory map's addresses ([`as_guests`]), and keep a
-//! command's uses of them ([`shows_guest_pages`]).
-//!
 //! **Unmaps an import waits for** ([`UnmapHold`]). The runtime runs a no-copy buffer's
 //! deallocator, given with a keep-alive, as the buffer is released, Metal's moment, and then
 //! frees the device's import of its pages (`vkFreeMemory`), dropping the keep-alive after that.
+//! A command buffer that uses the buffer holds that release: Metal runs the deallocator of a
+//! no-copy buffer released while a blit of a command buffer reads it, behind a running kernel,
+//! only once the command buffer's completed handler has run, and before `waitUntilCompleted`
+//! returns but in 3 of 600 under load, those within 1 µs after (measured on an Apple M3 Max,
+//! macOS 27.0.1, 2026-10-26, with Metal itself: 300 trials without other load, 600 beside 16 CPU
+//! spinners and another process's kernels; never while the kernel ran).
 //! Vulkan requires imported pages to stay mapped while the import lives
 //! (`VK_EXT_external_memory_host`). A deallocator of core's unmaps core's mapping of the guest's
 //! pages through [`VulkanVm`] (a memory map's `Mapping`, core's detach temporaries), so each
@@ -90,23 +91,41 @@
 //! - **What it keeps.** The pages stay mapped, at their address, until the hold goes: the kernel
 //!   gives no range over them meanwhile. Core deallocates only whole ranges it made and never
 //!   reaches again, so nothing maps over a waiting unmap but a fixed overwrite, which takes those
-//!   pages out of it (`Holds::replaced`).
+//!   pages out of it (`Holds::replaced`). A released hold's unmaps run from the decision to the
+//!   unmap in one order with the fixed overwrites ([`OVERWRITES`]), so an overwrite never lands
+//!   between them, to be unmapped with the pages that waited there.
 //! - **What is not ours to unmap**: memory a no-copy buffer lies in whose unmap is the host's or
 //!   the system's, which no hold defers: the host's own mapping in a device without a memory map
 //!   (`unmapMemory`, the blocks setup; QEMU passes a memory map, so a guest under QEMU never
-//!   reaches it, and only the suite's runner makes the blocks setup), an IOSurface's memory that
-//!   a buffer over it at no offset imports as it is (core's buffer over a guest's IOSurface,
-//!   `MapperRef`, whichever guest maps one), and on Linux the surface stand-in's own memory and
-//!   views (`os::linux::surface`). There the deallocator (the host's unmap, the surface's
-//!   release) may unmap the pages before the free, in the same release, or, where a command
-//!   buffer submitted before a texture over them was released still holds the import, until it
-//!   completes. Ground: MoltenVK's no-copy buffer keeps the
-//!   pages it was made over, which Metal wires as it makes the buffer (`tests/no_copy_remap.rs`
-//!   measures a remap under one), and NVIDIA's host-pointer import pins its
-//!   pages as it imports them (Linux drivers pin imported pages, the runtime's `host_memory`), so
-//!   on this platform's devices the GPU still reads the pages it imported, as Metal's reads those
-//!   it wired. A driver that validates such pages again at each submission (ANV's and i915's
-//!   userptr) would fail a submission that lists the import in that window.
+//!   reaches it, and only the suite's runner makes the blocks setup), and on macOS an IOSurface's
+//!   memory that a buffer over it at no offset imports as it is (core's buffer over a guest's
+//!   IOSurface, `MapperRef`, whichever guest maps one). There the deallocator (the host's unmap,
+//!   the surface's release) may unmap the pages before the free, in the same release, or, where
+//!   a command buffer submitted before a texture over them was released still holds the import,
+//!   until it completes. Ground: MoltenVK's no-copy buffer keeps the pages it was made over,
+//!   which Metal wires as it makes the buffer (`tests/no_copy_remap.rs` measures a remap under
+//!   one), and so do NVIDIA's host-pointer import and an import of dma-bufs of a file's pages,
+//!   which the dma-buf pinned (RADV's, for any page with a file behind it):
+//!   `tests/no_copy_remap_linux.rs` measures a remap under each, on an RTX 5080 Laptop GPU and
+//!   on RADV's Radeon 780M and RX 7900 XTX. On those devices the GPU still reads the pages it
+//!   imported, as Metal's reads those it wired. Other drivers' host-pointer imports follow their
+//!   address (the runtime's `DriverFact::PointerImportsFollowTheirAddress`: ANV on i915, RADV,
+//!   lavapipe), and one that validates the pages again at each submission fails a submission
+//!   that lists the import in that window. RADV's pointer imports take only pages with no file
+//!   behind them (amdgpu's userptr), and it lists every import in every submission: once a file's
+//!   pages are mapped under one, every submission of the device fails, the runtime answering
+//!   `DeviceLost`, and other pages with no file behind them are what the GPU reads from then
+//!   (measured on both, Mesa 26.2.4). So on RADV a host of the blocks setup whose task memory
+//!   has no file behind it has the GPU read what it maps under a live buffer, and loses the
+//!   device where that is a file's pages. On Linux the surface stand-in's own memory and views
+//!   (`os::linux::surface`) are held until the free, by the keep-alive of a buffer over a surface
+//!   at no offset (`surface_memory_hold`). A surface over a single range of the guest's pages
+//!   maps nothing: core makes one only over a page of the host's own RAM ("Not reported",
+//!   above), which no hold defers, and the [`UnmapHold`] its hold carries defers an unmap only of
+//!   pages [`VulkanVm`] maps.
+//!   Measured on an Iris Xe (Mesa 26.2.4's ANV, i915) before that hold: ANV lists every live
+//!   import in each execbuffer, and one listing an import whose pages a surface's release had
+//!   unmapped failed with `EFAULT`, which ANV answers as the device lost.
 //!
 //! What a report costs, measured on the M3 Max (release build, 100,000 calls, three runs): with
 //! no no-copy buffer live, about 11 ns per wrapped block call, the task lookup and the runtime's
@@ -114,7 +133,9 @@
 //! live no-copy buffers the runtime imported, 40 to 62 ns per `deallocate` and 57 to 70 ns per
 //! wrapped `mapMemory` or `unmapMemory`, beside the host's own call.
 
-use std::collections::{BTreeMap, HashMap};
+#[cfg(test)]
+use std::collections::BTreeMap;
+use std::collections::HashMap;
 use std::ops::Range;
 use std::ptr::NonNull;
 use std::sync::Arc;
@@ -135,28 +156,47 @@ use holds::Holds;
 /// What a report tells: the pages under the given host bytes were replaced.
 pub(crate) type Report = Arc<dyn Fn(HostPtr, u64) + Send + Sync>;
 
-/// The pages a Mach VM call over `len` bytes at `addr` changes: from the page of `addr` to the
-/// page past its last byte, as the kernel takes the range.
+/// The pages `len` bytes at `addr` touch, as Mach's `deallocate` takes them: from the page of
+/// `addr` to the page past its last byte; none for no bytes.
 fn pages(addr: HostAddr, len: u64, page: u64) -> (HostPtr, u64) {
     let mask = page.wrapping_sub(1);
     let start = addr.addr().to_u64();
     let first = start & !mask;
-    let end = start.saturating_add(len).saturating_add(mask) & !mask;
+    let end = match len {
+        0 => first,
+        _ => start.saturating_add(len).saturating_add(mask) & !mask,
+    };
     (
         HostPtr::from_addr(first.to_usize()),
         end.saturating_sub(first),
     )
 }
 
-/// Core's mappings of the guest's pages (module docs): each run of a mapping's host bytes, keyed
-/// by its first byte, with its end and the first byte of the pages it shows, as the memory map
-/// names them. The runs share no byte. A leaf lock: nothing is called under it.
+/// The pages Mach's fixed overwrite and remap of `len` bytes at `addr` change: `len` rounded up
+/// to whole pages from the page of `addr`, though the bytes run into the page after (measured on
+/// the M3 Max, macOS 27.0.1: `crate::os`'s `the_vm_spans_its_calls_as_mach_does`); none for no
+/// bytes.
+fn length_pages(addr: HostAddr, len: u64, page: u64) -> (HostPtr, u64) {
+    let mask = page.wrapping_sub(1);
+    let first = addr.addr().to_u64() & !mask;
+    let length = len.saturating_add(mask) & !mask;
+    (HostPtr::from_addr(first.to_usize()), length)
+}
+
+/// Core's mappings of the guest's pages, for tests ([`guest_mappings_of`]): every remap through
+/// [`VulkanVm`] is one of core's memory map's guest pages, which it maps afresh for a no-copy
+/// buffer over a task's pages. Each run of a mapping's host bytes, keyed by its first byte, with
+/// its end and the first byte of the pages it shows, as the memory map names them, from the remap
+/// to the unmap. The runs share no byte. A leaf lock: nothing is called under it.
+#[cfg(test)]
 #[derive(Debug, Default)]
-pub(crate) struct GuestMappings(BTreeMap<u64, (u64, u64)>);
+struct GuestMappings(BTreeMap<u64, (u64, u64)>);
 
 /// The process's [`GuestMappings`], which [`VulkanVm`] keeps.
+#[cfg(test)]
 static GUEST_MAPPINGS: Mutex<GuestMappings> = Mutex::new(GuestMappings::new());
 
+#[cfg(test)]
 impl GuestMappings {
     /// None.
     const fn new() -> GuestMappings {
@@ -202,60 +242,32 @@ impl GuestMappings {
             }
         }
     }
-
-    /// `memory`'s ranges named by the memory map's addresses where they lie in a mapping, each
-    /// cut where a run starts or ends; any other byte as it is.
-    fn named(&self, memory: Vec<Range<u64>>) -> Vec<Range<u64>> {
-        if self.0.is_empty() {
-            return memory;
-        }
-        let mut named = Vec::with_capacity(memory.len());
-        for range in memory {
-            let mut at = range.start;
-            while at < range.end {
-                match self.holding(at) {
-                    Some((first, end, source)) => {
-                        let to = end.min(range.end);
-                        named.push(source + (at - first)..source + (to - first));
-                        at = to;
-                    }
-                    None => {
-                        let next = self.0.range(at..).next().map(|(&first, _)| first);
-                        let to = next.unwrap_or(u64::MAX).min(range.end);
-                        named.push(at..to);
-                        at = to;
-                    }
-                }
-            }
-        }
-        named
-    }
-
-    /// Whether a byte of `memory` lies in a mapping.
-    fn shows(&self, memory: &Range<u64>) -> bool {
-        self.holding(memory.start).is_some()
-            || (self.0.range(memory.start..).next()).is_some_and(|(&first, _)| first < memory.end)
-    }
-}
-
-/// `memory`'s ranges named as the memory map names the guest's pages, where they lie in one of
-/// core's mappings of them, so that they meet the ranges of a heap or buffer over the same pages
-/// (module docs); any other byte as it is.
-pub(crate) fn as_guests(memory: Vec<Range<u64>>) -> Vec<Range<u64>> {
-    GUEST_MAPPINGS.lock().named(memory)
-}
-
-/// Whether a byte of the `length` bytes at `first` lies in one of core's mappings of the
-/// guest's pages.
-pub(crate) fn shows_guest_pages(first: HostPtr, length: u64) -> bool {
-    let first = first.addr().to_u64();
-    let memory = first..first.saturating_add(length);
-    !memory.is_empty() && GUEST_MAPPINGS.lock().shows(&memory)
 }
 
 /// The process's holds on pages runtime imports cover, and the unmaps that wait for them
 /// ([`UnmapHold`]). A leaf lock: nothing is called under it.
 static HOLDS: Mutex<Holds> = Mutex::new(Holds::new());
+
+/// The order of [`VulkanVm`]'s fixed overwrites, each with the waiting unmaps it takes its pages
+/// out of, and a released hold's unmaps, each from the decision to the unmap (module docs, "What
+/// it keeps"): an overwrite between those would be unmapped with the pages that waited. Taken
+/// before [`HOLDS`], around the OS's calls alone; a hold's release with no unmap waiting skips it.
+static OVERWRITES: Mutex<()> = Mutex::new(());
+
+/// `call`, a fixed overwrite of the `length` pages at `at`, then what waited to be unmapped there
+/// taken out of the waiting unmaps, in [`OVERWRITES`]' order.
+fn overwrite<T>(
+    (at, length): (HostPtr, u64),
+    call: impl FnOnce() -> Result<T, KernReturn>,
+) -> Result<T, KernReturn> {
+    let _order = OVERWRITES.lock();
+    let made = call()?;
+    let first = at.addr().to_u64();
+    HOLDS
+        .lock()
+        .replaced(&(first..first.saturating_add(length)));
+    Ok(made)
+}
 
 /// A hold on the host pages a runtime import covers, which the runtime is given in a no-copy
 /// buffer's keep-alive: while it lives, [`VulkanVm`]'s `deallocate` of pages it meets leaves them
@@ -281,12 +293,18 @@ impl UnmapHold {
 }
 
 impl Drop for UnmapHold {
-    /// Unmaps what waited for this hold and no other: under no lock, calling nothing else.
+    /// Unmaps what waited for this hold and no other, in [`OVERWRITES`]' order where an unmap
+    /// waits, calling nothing else.
     fn drop(&mut self) {
-        let free = HOLDS.lock().release(self.first, self.id);
-        if free.is_empty() {
-            return;
+        {
+            let mut holds = HOLDS.lock();
+            if !holds.unmaps_wait() {
+                holds.release(self.first, self.id);
+                return;
+            }
         }
+        let _order = OVERWRITES.lock();
+        let free = HOLDS.lock().release(self.first, self.id);
         let vm = OsVm::new();
         for pages in free {
             let at = HostPtr::from_addr(pages.start.to_usize());
@@ -295,12 +313,26 @@ impl Drop for UnmapHold {
     }
 }
 
-/// Whether an unmap of a page of the `length` bytes at `at` waits for a hold, for tests.
+/// Whether an unmap of a page of the `length` bytes at `at` waits for a hold, for tests: read in
+/// [`OVERWRITES`]' order, so a hold whose release has begun has unmapped what waited for it
+/// before this answers `false` (its drop takes the unmaps out of [`HOLDS`], then makes them).
 #[cfg(test)]
 pub(crate) fn unmap_waits(at: HostPtr, length: u64) -> bool {
+    let _order = OVERWRITES.lock();
     let (at, length) = pages(at, length, OsVm::new().page_size());
     let first = at.addr().to_u64();
     HOLDS.lock().waits(&(first..first.saturating_add(length)))
+}
+
+/// The host bytes of each run of core's mappings of the guest's pages that shows a page of
+/// `source` (named by the memory map's host addresses), for tests: a run leaves at the unmap of
+/// its pages through [`VulkanVm`], whether or not that unmap waits for a hold.
+#[cfg(test)]
+pub(crate) fn guest_mappings_of(source: Range<u64>) -> Vec<Range<u64>> {
+    (GUEST_MAPPINGS.lock().0.iter())
+        .filter(|&(&first, &(end, from))| from < source.end && source.start < from + (end - first))
+        .map(|(&first, &(end, _))| first..end)
+        .collect()
 }
 
 /// The platform's `HostVm`: the OS's ([`OsVm`]: Mach VM on macOS, its calls over `mmap` on
@@ -323,16 +355,17 @@ impl VulkanVm {
         }
     }
 
-    /// Reports the pages a call over `len` bytes at `addr` changed, which show none of the
-    /// guest's pages from now on unless a remap says so after ([`GuestMappings`]): their range.
-    fn changed(&self, addr: HostAddr, len: u64) -> Range<u64> {
-        let (at, length) = pages(addr, len, self.vm.page_size());
+    /// Reports `length` pages at `at`, which a call changed: their range. None reports nothing.
+    fn changed(&self, (at, length): (HostPtr, u64)) -> Range<u64> {
         let first = at.addr().to_u64();
-        GUEST_MAPPINGS
-            .lock()
-            .unmapped(first, first.saturating_add(length));
+        let changed = first..first.saturating_add(length);
+        if changed.is_empty() {
+            return changed;
+        }
+        #[cfg(test)]
+        GUEST_MAPPINGS.lock().unmapped(changed.start, changed.end);
         (self.report)(at, length);
-        first..first.saturating_add(length)
+        changed
     }
 }
 
@@ -353,14 +386,22 @@ impl HostVm for VulkanVm {
 
     fn allocate_anywhere(&self, len: u64) -> Result<HostAddr, KernReturn> {
         let at = self.vm.allocate_anywhere(len)?;
-        self.changed(at, len);
+        self.changed(pages(at, len, self.page_size()));
+        Ok(at)
+    }
+
+    /// A range a view can be made of ([`crate::os::allocate_aliasable`]): Mach's allocation on
+    /// macOS, a file's on Linux, whose anonymous memory no view can be made of.
+    fn allocate_aliasable(&self, len: u64) -> Result<HostAddr, KernReturn> {
+        let at = crate::os::allocate_aliasable(len)?;
+        self.changed(pages(at, len, self.page_size()));
         Ok(at)
     }
 
     fn allocate_fixed_overwrite(&self, addr: HostAddr, len: u64) -> Result<(), KernReturn> {
-        self.vm.allocate_fixed_overwrite(addr, len)?;
-        let pages = self.changed(addr, len);
-        HOLDS.lock().replaced(&pages);
+        let pages = length_pages(addr, len, self.page_size());
+        overwrite(pages, || self.vm.allocate_fixed_overwrite(addr, len))?;
+        self.changed(pages);
         Ok(())
     }
 
@@ -370,21 +411,54 @@ impl HostVm for VulkanVm {
         src: HostAddr,
         len: u64,
     ) -> Result<HostAddr, KernReturn> {
-        let at = self.vm.remap_shared_overwrite(dst, src, len)?;
-        // The kernel maps the source's pages, from the page of its first byte: as many bytes
-        // past `dst` as the source's offset in its page, and `len` more.
-        let mask = self.vm.page_size().wrapping_sub(1);
-        let offset = src.addr().to_u64() & mask;
-        let replaced = self.changed(dst, len.saturating_add(offset));
-        HOLDS.lock().replaced(&replaced);
-        // Those pages are one of core's mappings of the guest's (module docs).
-        let (first, length) = pages(dst, len.saturating_add(offset), self.vm.page_size());
-        let first = first.addr().to_u64();
-        let source = src.addr().to_u64() & !mask;
-        GUEST_MAPPINGS
-            .lock()
-            .mapped(first, first.saturating_add(length), source);
+        let pages = length_pages(dst, len, self.page_size());
+        let at = overwrite(pages, || self.vm.remap_shared_overwrite(dst, src, len))?;
+        self.changed(pages);
+        #[cfg(test)]
+        {
+            // The kernel maps as many of the source's pages, from the page of its first byte.
+            let (source, _) = length_pages(src, len, self.page_size());
+            let first = pages.0.addr().to_u64();
+            (GUEST_MAPPINGS.lock()).mapped(first, first + pages.1, source.addr().to_u64());
+        }
         Ok(at)
+    }
+
+    /// The OS's view of the runs at once, reported as their remaps one at a time are: the pages
+    /// of the runs it mapped, the runs before a refusal's, taken out of the waiting unmaps in
+    /// [`OVERWRITES`]' order and then reported changed.
+    fn remap_runs_shared_overwrite(
+        &self,
+        dst: HostAddr,
+        runs: &[(HostAddr, u64)],
+    ) -> Result<(), (usize, KernReturn)> {
+        let page = self.page_size();
+        let order = OVERWRITES.lock();
+        let made = self.vm.remap_runs_shared_overwrite(dst, runs);
+        let done = match made {
+            Ok(()) => runs.len(),
+            Err((failed, _)) => failed,
+        };
+        let mapped = (runs[..done].iter()).fold(0u64, |sum, &(_, len)| {
+            sum.saturating_add(len.saturating_add(page - 1) & !(page - 1))
+        });
+        let pages = length_pages(dst, mapped, page);
+        let first = pages.0.addr().to_u64();
+        HOLDS
+            .lock()
+            .replaced(&(first..first.saturating_add(pages.1)));
+        drop(order);
+        self.changed(pages);
+        #[cfg(test)]
+        {
+            let mut at = first;
+            for &(src, len) in &runs[..done] {
+                let (source, length) = length_pages(src, len, page);
+                (GUEST_MAPPINGS.lock()).mapped(at, at + length, source.addr().to_u64());
+                at += length;
+            }
+        }
+        made
     }
 
     fn protect_max(&self, addr: HostAddr, len: u64, prot: VmProt) -> Result<(), KernReturn> {
@@ -393,7 +467,7 @@ impl HostVm for VulkanVm {
 
     fn deallocate(&self, addr: HostAddr, len: u64) -> KernReturn {
         // At the unmap (module docs).
-        let pages = self.changed(addr, len);
+        let pages = self.changed(pages(addr, len, self.page_size()));
         // Pages a runtime import holds are unmapped once its hold goes (module docs).
         if HOLDS.lock().unmap(pages) {
             return KernReturn::SUCCESS;
@@ -511,10 +585,14 @@ mod tests {
         SEEN.with(|s| std::mem::take(&mut *s.borrow_mut()))
     }
 
-    /// Each Mach VM call that changes pages reports them, from the page of its first byte to
-    /// the page past its last: one that maps after it, `deallocate` at the unmap, its pages still
-    /// mapped; `protect_max` and a refused remap report nothing
+    /// Each Mach VM call that changes pages reports them as Mach takes them: a fixed overwrite's
+    /// and a remap's length in whole pages from the page of the address, though the bytes run
+    /// into the next, the remap's mapping of as many of the source's pages from the page of its
+    /// first byte; a fresh range's and a deallocate's every page the bytes touch. One that maps
+    /// reports after it, `deallocate` at the unmap, its pages still mapped; `protect_max`, a
+    /// refused remap and a call of no bytes off a page's start report nothing
     #[test]
+    #[expect(clippy::single_range_in_vec_init, reason = "lists of host ranges")]
     fn the_vm_reports_the_pages_its_calls_change() {
         let vm = VulkanVm {
             vm: OsVm::new(),
@@ -526,13 +604,26 @@ mod tests {
         vm.allocate_fixed_overwrite(at.wrapping_add(page + 0x80), 0x100)
             .unwrap();
         assert_eq!(take(), [(at.wrapping_add(page), page, true)]);
+        vm.allocate_fixed_overwrite(at.wrapping_add(page - 0x80), 0x100)
+            .unwrap();
+        assert_eq!(take(), [(at, page, true)]);
         let src = crate::os::allocate_aliasable(2 * page).unwrap();
         vm.remap_shared_overwrite(at, src.wrapping_add(0x200), page)
             .unwrap();
-        assert_eq!(take(), [(at, 2 * page, true)]);
+        assert_eq!(take(), [(at, page, true)]);
+        let (first, mapped) = (src.addr().to_u64(), at.addr().to_u64());
+        assert_eq!(
+            guest_mappings_of(first..first + 2 * page),
+            [mapped..mapped + page]
+        );
         vm.protect_max(at, page, VmProt::READ | VmProt::WRITE)
             .unwrap();
         assert_eq!(take(), []);
+        vm.allocate_fixed_overwrite(at.wrapping_add(0x80), 0)
+            .unwrap();
+        assert!(vm.deallocate(at.wrapping_add(0x80), 0).is_success());
+        assert_eq!(take(), []);
+        assert!(crate::os::mapped(at));
         assert!(vm.deallocate(at, 2 * page).is_success());
         assert_eq!(take(), [(at, 2 * page, true)]);
         assert!(!crate::os::mapped(at));
@@ -542,75 +633,37 @@ mod tests {
         assert!(OsVm::new().deallocate(src, 2 * page).is_success());
     }
 
-    /// A mapping's runs name its bytes by the pages they show, cut where a run starts or ends,
-    /// and any other byte as it is; an unmap of part of a run keeps the rest, and a map over a
-    /// run replaces it; a mapping of a mapping names the first's pages
+    /// Core's aliasable range (the detach heap's temporary) reports its pages as a fresh range
+    /// does, and a view can be made of it, as Mach's remap of any allocation: on Linux a range
+    /// of `allocate_anywhere`'s has no file behind it, and a view of it is refused
     #[test]
-    #[expect(clippy::single_range_in_vec_init, reason = "lists of host ranges")]
-    fn guest_mappings_name_the_pages_they_show() {
-        let mut m = GuestMappings::new();
-        assert_eq!(m.named(vec![0x1000..0x2000]), [0x1000..0x2000]);
-        m.mapped(0x10_0000, 0x10_8000, 0x90_0000);
-        assert_eq!(m.named(vec![0x10_1000..0x10_1010]), [0x90_1000..0x90_1010]);
-        assert_eq!(
-            m.named(vec![0xf_c000..0x10_4000, 0x10_6000..0x10_a000]),
-            [
-                0xf_c000..0x10_0000,
-                0x90_0000..0x90_4000,
-                0x90_6000..0x90_8000,
-                0x10_8000..0x10_a000
-            ]
-        );
-        assert!(m.shows(&(0xf_c000..0x10_0001)));
-        assert!(!m.shows(&(0xf_c000..0x10_0000)));
-        assert!(!m.shows(&(0x10_8000..0x10_9000)));
-        m.unmapped(0x10_2000, 0x10_4000);
-        assert_eq!(
-            m.named(vec![0x10_1000..0x10_5000]),
-            [
-                0x90_1000..0x90_2000,
-                0x10_2000..0x10_4000,
-                0x90_4000..0x90_5000
-            ]
-        );
-        m.mapped(0x10_4000, 0x10_6000, 0x70_0000);
-        assert_eq!(
-            m.named(vec![0x10_4000..0x10_7000]),
-            [0x70_0000..0x70_2000, 0x90_6000..0x90_7000]
-        );
-        m.mapped(0x20_0000, 0x20_1000, 0x10_1000);
-        assert_eq!(m.named(vec![0x20_0000..0x20_0010]), [0x90_1000..0x90_1010]);
-        m.unmapped(0, u64::MAX);
-        assert_eq!(m.named(vec![0x10_1000..0x10_1010]), [0x10_1000..0x10_1010]);
-        assert!(m.0.is_empty());
-    }
-
-    /// The platform's remap names its range by the source's pages from the remap, and a
-    /// deallocate of the range ends it: a buffer over it then lies over memory of its own
-    #[test]
-    #[expect(clippy::single_range_in_vec_init, reason = "lists of host ranges")]
-    fn a_remap_names_its_range_by_the_sources_pages() {
+    fn an_aliasable_range_reports_its_pages_and_takes_a_view() {
         let vm = VulkanVm {
             vm: OsVm::new(),
             report: seen,
         };
         let page = vm.page_size();
-        let source = crate::os::allocate_aliasable(2 * page).unwrap();
-        let first = source.addr().to_u64();
-        let at = vm.allocate_anywhere(page).unwrap();
-        let mapped = at.addr().to_u64();
-        assert_eq!(as_guests(vec![mapped..mapped + 16]), [mapped..mapped + 16]);
-        assert!(!shows_guest_pages(at, 16));
-        vm.remap_shared_overwrite(at, source.wrapping_add(page), page)
-            .unwrap();
-        let named = first + page;
-        assert_eq!(as_guests(vec![mapped..mapped + 16]), [named..named + 16]);
-        assert!(shows_guest_pages(at.wrapping_add(8), 1));
-        assert!(vm.deallocate(at, page).is_success());
-        assert_eq!(as_guests(vec![mapped..mapped + 16]), [mapped..mapped + 16]);
-        assert!(!shows_guest_pages(at, 16));
-        assert!(OsVm::new().deallocate(source, 2 * page).is_success());
-        take();
+        let at = vm.allocate_aliasable(page + 0x100).unwrap();
+        assert_eq!(take(), [(at, 2 * page, true)]);
+        let view = vm.allocate_anywhere(2 * page).unwrap();
+        let _ = take();
+        vm.remap_shared_overwrite(view, at, 2 * page).unwrap();
+        // SAFETY: both ranges are mapped, read and write, and show the same pages.
+        unsafe {
+            at.wrapping_add(page + 5)
+                .as_ptr::<u8>()
+                .write_volatile(0x3c);
+            assert_eq!(
+                view.wrapping_add(page + 5).as_ptr::<u8>().read_volatile(),
+                0x3c
+            );
+        }
+        let anonymous = vm.allocate_anywhere(page).unwrap();
+        let refused = vm.remap_shared_overwrite(view, anonymous, page);
+        assert_eq!(refused.is_err(), cfg!(target_os = "linux"));
+        for (range, length) in [(view, 2 * page), (at, 2 * page), (anonymous, page)] {
+            assert!(vm.deallocate(range, length).is_success());
+        }
     }
 
     /// What the host's fake blocks were called with, in order.

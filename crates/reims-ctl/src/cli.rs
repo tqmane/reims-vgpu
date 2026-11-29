@@ -3,12 +3,11 @@
 use crate::create::{self, DiskSource, ImportMode, Spec};
 use crate::host::{Host, Profile};
 use crate::vm::{self, Registry, Vm, format_mib, parse_size_mib};
-use crate::{gpu, install, logs, paths, qemu, reims_util, runtime, update, view};
+use crate::{gpu, install, logs, opencore, paths, qemu, reims_util, runtime, update, view};
 use anyhow::{Context, Result, anyhow, bail};
 use clap::{Args, Parser, Subcommand};
 use std::io::Write;
 use std::path::{Path, PathBuf};
-use std::time::Duration;
 
 #[derive(Parser)]
 #[command(
@@ -55,7 +54,8 @@ pub enum Cmd {
         /// Power off at once
         #[arg(long)]
         force: bool,
-        /// Seconds to wait for the guest (the VM's own setting by default)
+        /// Seconds to wait for the guest before powering it off; 0 for no limit, waiting until
+        /// the guest shuts down (the VM's own setting by default)
         #[arg(long)]
         timeout: Option<u64>,
     },
@@ -89,6 +89,16 @@ pub enum Cmd {
     Insert { name: String, path: PathBuf },
     /// Take the installer out of a VM (x86-64)
     Eject { name: String },
+    /// Replace a VM's OpenCore image (x86-64) with one the installed reims-util makes, presenting
+    /// the same Mac
+    #[command(name = "update-opencore", after_help = UPDATE_OPENCORE_HELP)]
+    UpdateOpencore {
+        name: String,
+        /// OpenCore's boot picker at each start, to pick Recovery or another disk (default: as
+        /// the old image has it)
+        #[arg(long, num_args = 0..=1, default_missing_value = "true")]
+        boot_selection: Option<bool>,
+    },
     /// List the GPUs a VM can be given (Linux)
     Gpus,
     /// Print the end of a VM's QEMU log, or its serial console's
@@ -149,6 +159,16 @@ go to the guest as a US keyboard's and a tablet's.
 
 Ctrl-] disconnects; the VM keeps running. Alt+key is Cmd+key. The Cmd, Opt, Ctrl and Shift \
 buttons on the top row hold that key for the next key or click.";
+
+const UPDATE_OPENCORE_HELP: &str = "\
+An image an older reims-util made lacks what a newer one's carries, such as ReimsVgpu.kext, which \
+macOS 26 needs for a display wider than 2048 pixels and for GPU-accelerated Chrome. The new image \
+presents the same Mac (its model, serial number, MLB, UUID and ROM, read from the old image's \
+config.plist), so macOS sees no new machine, and the VM keeps its OVMF variables, which hold its \
+boot entries. Its boot selection, OpenCore's picker, is carried over unless --boot-selection \
+gives it; hidden, OpenCore boots macOS's startup disk at once. Whatever else was changed in the \
+old image is not carried over. The VM must be stopped; reims-ctl update installs the reims-util \
+this reims-ctl needs.";
 
 /// `--flag`, `--flag=true`, `--flag false`.
 fn bool_arg() -> clap::Arg {
@@ -237,7 +257,7 @@ pub struct CreateArgs {
     /// it (default: a new one made for the VM, with OVMF and a Mac identity of its own)
     #[arg(long)]
     pub opencore: Option<PathBuf>,
-    /// The network card's MAC
+    /// The network card's MAC, such as 52:54:00:12:34:56 (default: a random one)
     #[arg(long)]
     pub mac: Option<String>,
     /// arm64: install macOS from this IPSW, or `latest` to download the newest this Mac supports
@@ -273,10 +293,11 @@ pub struct CreateArgs {
     /// Keep the library's log and the serial console
     #[arg(long, num_args = 0..=1, default_missing_value = "true")]
     pub logs: Option<bool>,
-    /// A USB audio device on the host's sound
+    /// A virtio sound device on the host's sound, with a microphone (on x86-64, also the HDA
+    /// controller OpenCore's boot chime plays on)
     #[arg(long, num_args = 0..=1, default_missing_value = "true")]
     pub audio: Option<bool>,
-    /// Forward this port on 127.0.0.1 to the guest's SSH port
+    /// Forward this port on 127.0.0.1 to the guest's SSH port; 0 for none
     #[arg(long)]
     pub ssh_port: Option<u16>,
     /// Start it once made
@@ -292,6 +313,15 @@ pub struct SetArgs {
     /// RAM, such as 8G
     #[arg(long)]
     pub memory: Option<String>,
+    /// x86-64: reims-vgpu, or vmware-svga for QEMU's VMware SVGA: one display with no GPU
+    /// acceleration, in QEMU's own window
+    #[arg(long)]
+    pub graphics: Option<String>,
+    /// x86-64: the system disk's controller: ahci (SATA), or nvme once macOS is installed (an
+    /// installer may find no disk on NVMe). Once it is installed, eject the installer before a
+    /// move, or OpenCore may start it
+    #[arg(long)]
+    pub disk_controller: Option<String>,
     #[arg(long)]
     pub displays: Option<u32>,
     /// WIDTHxHEIGHT, or host
@@ -307,6 +337,10 @@ pub struct SetArgs {
     /// auto, a number or name from `reims-ctl gpus`, or a Vulkan ICD JSON file
     #[arg(long)]
     pub gpu: Option<String>,
+    /// On reims-vgpu: the host's hardware video decode, encode and scaling for the guest. Off,
+    /// the guest does them in software
+    #[arg(long, num_args = 0..=1, default_missing_value = "true")]
+    pub video_acceleration: Option<bool>,
     #[arg(long, num_args = 0..=1, default_missing_value = "true")]
     pub logs: Option<bool>,
     /// REIMS_VGPU_LOG's filter, such as info or warn,reims_vgpu_core=debug
@@ -322,15 +356,18 @@ pub struct SetArgs {
     /// 0 for none
     #[arg(long)]
     pub ssh_port: Option<u16>,
+    /// The network card's MAC, such as 52:54:00:12:34:56
     #[arg(long)]
     pub mac: Option<String>,
-    /// Seconds stop waits for the guest before it powers the VM off
+    /// Seconds stop waits for the guest to shut down before it powers the VM off; 0 for no
+    /// limit: stop waits until the guest shuts down, and only stop --force powers it off
     #[arg(long)]
     pub stop_timeout: Option<u64>,
     /// More QEMU arguments, as one shell-quoted string; empty for none
     #[arg(long, allow_hyphen_values = true)]
     pub extra_args: Option<String>,
-    /// KEY=VALUE for QEMU's environment; KEY= removes it (repeatable)
+    /// KEY=VALUE for QEMU's environment, KEY letters, digits and _, not starting with a digit;
+    /// KEY= removes it (repeatable)
     #[arg(long = "env")]
     pub env: Vec<String>,
 }
@@ -363,7 +400,7 @@ pub fn main(cli: Cli) -> Result<i32> {
             timeout,
         } => {
             let vm = Registry::load()?.open(&name)?;
-            let t = Duration::from_secs(timeout.unwrap_or(vm.config.stop_timeout_secs));
+            let t = timeout.map_or(vm.config.stop_timeout(), vm::stop_timeout);
             runtime::stop(&vm, force, t, |s| println!("{name}: {s}"))?;
         }
         Cmd::Show { name } => show(&Registry::load()?.open(&name)?, host),
@@ -409,6 +446,16 @@ pub fn main(cli: Cli) -> Result<i32> {
         Cmd::Eject { name } => {
             let mut vm = Registry::load()?.open(&name)?;
             println!("{}", set_installer(&mut vm, None, &mut |_| {})?);
+        }
+        Cmd::UpdateOpencore {
+            name,
+            boot_selection,
+        } => {
+            let mut vm = Registry::load()?.open(&name)?;
+            println!(
+                "{}",
+                opencore::renew(&mut vm, boot_selection, &mut |p| println!("{name}: {p}"))?
+            );
         }
         Cmd::Gpus => gpus(host),
         Cmd::Logs {
@@ -457,9 +504,14 @@ pub fn main(cli: Cli) -> Result<i32> {
                 installed_at: runtime::now_stamp("%Y-%m-%d %H:%M:%S %z"),
             }
             .save()?;
-            // What makes a new x86-64 VM's OpenCore image and installer (reims_util.rs).
-            if host.default_profile() == Some(Profile::Q35X86_64) {
-                println!("==> Installing reims-util (cargo install)");
+            // What makes a new x86-64 VM's OpenCore image and installer, and on any host one
+            // already beside reims-ctl, moved to the commit reims-ctl pins (reims_util.rs).
+            if host.default_profile() == Some(Profile::Q35X86_64) || reims_util::beside().is_some()
+            {
+                println!(
+                    "==> Installing reims-util at {} (cargo install)",
+                    &reims_util::REV[..7]
+                );
                 reims_util::install(&repo)?;
             }
         }
@@ -469,8 +521,15 @@ pub fn main(cli: Cli) -> Result<i32> {
 }
 
 pub fn script_comment(vm: &Vm) -> String {
+    let screen = match vm.config.graphics {
+        vm::Graphics::ReimsVgpu => "Its window opens under -display none",
+        vm::Graphics::VmwareSvga if crate::host::has_screen(&vm.config.extra_env) => {
+            "Its window is QEMU's own, under -display gtk"
+        }
+        vm::Graphics::VmwareSvga => "With no screen here, it runs headless under -display none",
+    };
     format!(
-        "{}: the QEMU command reims-ctl {} runs for this VM.\nIts window opens under -display none; QMP is at the -qmp socket.",
+        "{}: the QEMU command reims-ctl {} runs for this VM.\n{screen}; QMP is at the -qmp socket.",
         vm.name(),
         env!("CARGO_PKG_VERSION")
     )
@@ -518,7 +577,12 @@ fn list(json: bool) -> Result<()> {
                     state,
                     c.cpus,
                     format_mib(c.memory_mib),
-                    format!("{}x {}", c.display.count, c.display.resolution),
+                    match c.graphics {
+                        vm::Graphics::ReimsVgpu => {
+                            format!("{}x {}", c.display.count, c.display.resolution)
+                        }
+                        g => g.describe().into(),
+                    },
                     paths::tilde(&e.dir)
                 );
             }
@@ -663,10 +727,21 @@ pub fn delete_vm(name: &str, keep_files: bool) -> Result<String> {
         .find(name)
         .cloned()
         .with_context(|| format!("no VM named {name}"))?;
-    if let Ok(vm) = Vm::load(&entry.dir)
-        && runtime::running(&vm)
+    // From its pid file alone: a VM whose vm.toml does not read (a typo, or a downgrade's) may
+    // still run.
+    if let Some(p) = runtime::pid_at(&vm::pidfile_in(&entry.dir)) {
+        bail!("{name} is running (pid {p}): stop it first");
+    }
+    if !keep_files
+        && entry.dir.join(vm::CONFIG_FILE).is_file()
+        && let Some((other, file)) = used_inside(&reg, name, &entry.dir)
     {
-        bail!("{name} is running: stop it first");
+        bail!(
+            "{} also holds {other}'s files ({}), which deleting {name} with its files would \
+             delete too: delete {other} first, or delete {name} and keep its files",
+            paths::tilde(&entry.dir),
+            paths::tilde(&file)
+        );
     }
     reg.remove(name);
     reg.save()?;
@@ -686,6 +761,20 @@ pub fn delete_vm(name: &str, keep_files: bool) -> Result<String> {
             paths::tilde(&entry.dir)
         ))
     }
+}
+
+/// A VM other than `name` that `dir` holds, or one of whose files it holds (a disk used in
+/// place, say): the VM, and its directory or that file.
+fn used_inside(reg: &Registry, name: &str, dir: &Path) -> Option<(String, PathBuf)> {
+    let real = |p: &Path| std::fs::canonicalize(p).unwrap_or_else(|_| p.to_path_buf());
+    let dir = real(dir);
+    reg.vms.iter().filter(|e| e.name != name).find_map(|e| {
+        let files = Vm::load(&e.dir).map(|vm| vm.files()).unwrap_or_default();
+        std::iter::once(e.dir.clone())
+            .chain(files)
+            .find(|p| real(p).starts_with(&dir))
+            .map(|p| (e.name.clone(), p))
+    })
 }
 
 fn delete(name: &str, keep_files: bool, yes: bool) -> Result<()> {
@@ -731,7 +820,17 @@ pub fn describe(vm: &Vm, host: Host) -> Vec<(String, String)> {
         Ok(rel) => rel.display().to_string(),
         Err(_) => paths::tilde(&disk),
     };
-    add("disk", format!("{disk_name} ({})", c.disk_format.as_str()));
+    match &c.q35 {
+        Some(q) => add(
+            "disk",
+            format!(
+                "{disk_name} ({}, {})",
+                c.disk_format.as_str(),
+                q.disk_controller.describe()
+            ),
+        ),
+        None => add("disk", format!("{disk_name} ({})", c.disk_format.as_str())),
+    }
     let mut disp = format!("{} x {}", c.display.count, c.display.resolution);
     if c.display.hidpi {
         disp.push_str(" HiDPI");
@@ -745,8 +844,14 @@ pub fn describe(vm: &Vm, host: Host) -> Vec<(String, String)> {
     if let Some(r) = c.display.refresh {
         disp.push_str(&format!(", {r} Hz"));
     }
-    add("displays", disp);
-    if c.profile.gpu_choice(host) {
+    match c.graphics {
+        vm::Graphics::ReimsVgpu => add("displays", disp),
+        vm::Graphics::VmwareSvga => add(
+            "graphics",
+            "VMware SVGA, no GPU acceleration, in QEMU's window".into(),
+        ),
+    }
+    if c.graphics == vm::Graphics::ReimsVgpu && c.profile.gpu_choice(host) {
         add(
             "gpu",
             match (&c.gpu.name, &c.gpu.driver_file) {
@@ -754,6 +859,17 @@ pub fn describe(vm: &Vm, host: Host) -> Vec<(String, String)> {
                 (None, Some(f)) => paths::tilde(f),
                 _ => "automatic (discrete first)".into(),
             },
+        );
+    }
+    if c.graphics == vm::Graphics::ReimsVgpu {
+        add(
+            "video",
+            if c.video_acceleration {
+                "on (the host's hardware)"
+            } else {
+                "off (the guest's software)"
+            }
+            .into(),
         );
     }
     if let Some(q) = &c.q35 {
@@ -797,7 +913,13 @@ pub fn describe(vm: &Vm, host: Host) -> Vec<(String, String)> {
             "off".into()
         },
     );
-    add("stop timeout", format!("{} s", c.stop_timeout_secs));
+    add(
+        "stop timeout",
+        match c.stop_timeout() {
+            Some(t) => format!("{} s", t.as_secs()),
+            None => "none: stop waits until the guest shuts down".into(),
+        },
+    );
     if !c.extra_args.is_empty() {
         add(
             "extra args",
@@ -823,7 +945,9 @@ fn show(vm: &Vm, host: Host) {
 
 /// Sets the installer, for the VM's next start. Returns what happened. A DMG is converted into
 /// the VM's directory first (`create::installer_media`), and the VM's copy of the installer it
-/// replaces is deleted.
+/// replaces is deleted. The installer is set in the VM's settings as they are once that is
+/// done, which `vm` becomes: a DMG takes seconds to convert, in which others may be saved (the
+/// interface's edit form or logs toggle, reims-ctl set).
 pub fn set_installer(
     vm: &mut Vm,
     path: Option<PathBuf>,
@@ -835,27 +959,35 @@ pub fn set_installer(
     let q = vm
         .config
         .q35
-        .as_mut()
+        .as_ref()
         .context("only x86-64 VMs take installer media")?;
-    let old = q.installer.clone();
     if let Some(p) = &path
         && !p.is_file()
     {
         bail!("{} does not exist", p.display());
     }
-    // The VM's copy, named again by its path (the TUI shows it so), stays as it is.
-    let copy = old
-        .as_ref()
-        .filter(|o| o.is_relative())
-        .map(|o| dir.join(o));
+    // The VM's copy, named again by its path (the TUI shows it so), stays as it is. Any other
+    // installer is the user's, though written relative to the VM's directory by hand.
+    let copy = |old: &Option<PathBuf>| {
+        old.as_ref()
+            .filter(|o| *o == Path::new(create::INSTALLER_COPY))
+            .map(|o| dir.join(o))
+    };
     let installer = match &path {
-        Some(p) if copy.as_deref().is_some_and(|c| same_file(c, p)) => old.clone(),
+        Some(p) if copy(&q.installer).is_some_and(|c| same_file(&c, p)) => q.installer.clone(),
         Some(p) => Some(create::installer_media(p, &dir, progress)?),
         None => None,
     };
-    q.installer = installer.clone();
-    vm.save()?;
-    if let Some(c) = &copy
+    let mut now = Vm::load(&dir)?;
+    let q = now
+        .config
+        .q35
+        .as_mut()
+        .context("only x86-64 VMs take installer media")?;
+    let old = std::mem::replace(&mut q.installer, installer.clone());
+    now.save()?;
+    *vm = now;
+    if let Some(c) = copy(&old)
         && installer != old
     {
         let _ = std::fs::remove_file(c);
@@ -891,6 +1023,16 @@ fn set(a: SetArgs, host: Host) -> Result<()> {
     if let Some(m) = &a.memory {
         c.memory_mib = parse_size_mib(m)?;
     }
+    if let Some(g) = &a.graphics {
+        c.graphics = vm::Graphics::parse(g)?;
+    }
+    if let Some(d) = &a.disk_controller {
+        let d = vm::DiskController::parse(d)?;
+        match &mut c.q35 {
+            Some(q) => q.disk_controller = d,
+            None => bail!("{}: --disk-controller is for x86-64 VMs", c.name),
+        }
+    }
     if let Some(n) = a.displays {
         c.display.count = n;
     }
@@ -909,6 +1051,9 @@ fn set(a: SetArgs, host: Host) -> Result<()> {
     if let Some(g) = &a.gpu {
         c.gpu = resolve_gpu(g)?;
     }
+    if let Some(b) = a.video_acceleration {
+        c.video_acceleration = b;
+    }
     if let Some(b) = a.logs {
         c.logs.enabled = b;
     }
@@ -925,7 +1070,7 @@ fn set(a: SetArgs, host: Host) -> Result<()> {
         c.network.enabled = b;
     }
     if let Some(p) = a.ssh_port {
-        c.network.ssh_port = (p != 0).then_some(p);
+        c.network.ssh_port = vm::ssh_port(p);
     }
     if let Some(m) = &a.mac {
         c.network.mac = m.clone();
@@ -1072,8 +1217,15 @@ fn doctor(host: Host) -> Result<i32> {
                     ),
                 },
             );
+            let udmabuf = runtime::udmabuf_problem();
+            line(
+                udmabuf.is_none(),
+                "/dev/udmabuf",
+                udmabuf.clone().unwrap_or_else(|| "usable".into()),
+            );
             if let Some(n) = runtime::host_max_map_count() {
-                // Enough for the largest VM, or a new one.
+                // A speed-up only, on NVIDIA where udmabuf opens (runtime::max_map_count): for
+                // the largest VM, or a new one.
                 let memory_mib = Registry::load()
                     .map(|reg| {
                         reg.vms
@@ -1085,18 +1237,15 @@ fn doctor(host: Host) -> Result<i32> {
                     })
                     .unwrap_or(0)
                     .max(create::default_memory_mib());
-                let (want, raise) = runtime::max_map_count(memory_mib);
+                let note = (udmabuf.is_none() && runtime::host_has_nvidia())
+                    .then(|| runtime::map_count_note(n, memory_mib))
+                    .flatten();
                 line(
-                    n >= want,
+                    true,
                     "vm.max_map_count",
-                    if n >= want {
-                        n.to_string()
-                    } else {
-                        format!(
-                            "{n}: a {} GiB guest needs about {want}: sudo sysctl -w \
-                             vm.max_map_count={raise}, and a file in /etc/sysctl.d to keep it",
-                            memory_mib / 1024
-                        )
+                    match note {
+                        Some(note) => format!("{n}: {note}"),
+                        None => n.to_string(),
                     },
                 );
             }
@@ -1169,6 +1318,85 @@ fn doctor(host: Host) -> Result<i32> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::testenv::Env;
+
+    /// `name`, registered with `dir`, its settings `config`.
+    fn register(name: &str, dir: &Path, config: &str) {
+        std::fs::create_dir_all(dir).unwrap();
+        std::fs::write(dir.join(vm::CONFIG_FILE), config).unwrap();
+        let mut reg = Registry::load().unwrap();
+        reg.add(name, dir).unwrap();
+        reg.save().unwrap();
+    }
+
+    #[test]
+    fn a_running_vm_whose_settings_do_not_read_is_not_deleted() {
+        let env = Env::new("delete-running");
+        let dir = env.root.join("vms/x");
+        register("x", &dir, "name = ");
+        let pidfile = vm::pidfile_in(&dir);
+        // A process whose command line names the pid file, as QEMU's does.
+        let mut qemu = std::process::Command::new("sh")
+            .args(["-c", "sleep 30; :"])
+            .arg(&pidfile)
+            .spawn()
+            .unwrap();
+        std::fs::write(&pidfile, format!("{}\n", qemu.id())).unwrap();
+        let r = delete_vm("x", false);
+        let _ = qemu.kill();
+        let _ = qemu.wait();
+        let e = format!("{:#}", r.unwrap_err());
+        assert!(e.contains("x is running"), "{e}");
+        assert!(dir.join(vm::CONFIG_FILE).is_file());
+        assert!(Registry::load().unwrap().find("x").is_some());
+    }
+
+    /// A VM deleted with its files takes no other VM's with it: one made in a directory inside
+    /// its own (`--dir ~/VMs` for the first VM, `--dir ~/VMs/b` for the next), or one using a
+    /// disk in it in place.
+    #[test]
+    fn deleting_a_vms_files_spares_other_vms() {
+        let env = Env::new("delete-nested");
+        let config = |name: &str, disk: &str| {
+            format!(
+                r#"
+                name = "{name}"
+                profile = "vmapple-arm64"
+                cpus = 2
+                memory_mib = 4096
+                disk = "{disk}"
+                [vmapple]
+                aux = "aux.img"
+                ecid = 1
+                "#
+            )
+        };
+        let a = env.root.join("VMs");
+        register("a", &a, &config("a", "disk.img"));
+        let b = a.join("b");
+        register("b", &b, &config("b", "disk.img"));
+        let shared = a.join("shared.img");
+        std::fs::write(&shared, "c's disk").unwrap();
+        register(
+            "c",
+            &env.root.join("c"),
+            &config("c", &shared.to_string_lossy()),
+        );
+
+        let e = format!("{:#}", delete_vm("a", false).unwrap_err());
+        assert!(e.contains("b's files"), "{e}");
+        assert!(b.join(vm::CONFIG_FILE).is_file());
+        assert!(Registry::load().unwrap().find("a").is_some());
+        delete_vm("b", false).unwrap();
+        assert!(!b.exists());
+        let e = format!("{:#}", delete_vm("a", false).unwrap_err());
+        assert!(e.contains("c's files"), "{e}");
+        assert_eq!(std::fs::read_to_string(&shared).unwrap(), "c's disk");
+        // Kept, its files may hold others'.
+        delete_vm("a", true).unwrap();
+        assert!(Registry::load().unwrap().find("a").is_none());
+        assert!(shared.is_file());
+    }
 
     #[test]
     fn a_change_of_installer_deletes_only_the_vms_own_copy() {
@@ -1190,6 +1418,7 @@ mod tests {
             dir: d.join("vm"),
             config: toml::from_str(config).unwrap(),
         };
+        vm.save().unwrap();
         let copy = d.join("vm").join(create::INSTALLER_COPY);
         let user = d.join("BaseSystem.img");
         std::fs::write(&copy, [0u8; 4096]).unwrap();
@@ -1208,6 +1437,31 @@ mod tests {
         set_installer(&mut vm, None, &mut quiet).unwrap();
         assert_eq!(installer(&vm), None);
         assert!(user.is_file());
+
+        // What was saved while it ran stays: here, while a DMG would convert.
+        let mut stale = vm.clone();
+        vm.config.memory_mib = 8192;
+        vm.save().unwrap();
+        set_installer(&mut stale, Some(user.clone()), &mut quiet).unwrap();
+        let saved = Vm::load(&d.join("vm")).unwrap();
+        assert_eq!(saved.config.memory_mib, 8192);
+        assert_eq!(installer(&saved), Some(user.clone()));
+        assert_eq!(stale.config, saved.config);
+
+        // An installer of the user's, named relative to the VM's directory by hand, is the
+        // user's, not the VM's copy: neither a change nor an eject deletes it.
+        let other = d.join("Other.img");
+        std::fs::write(&other, [0u8; 4096]).unwrap();
+        for own in ["BaseSystem.img", "../BaseSystem.img"] {
+            let file = vm.dir.join(own);
+            std::fs::write(&file, [0u8; 4096]).unwrap();
+            for to in [Some(other.clone()), None] {
+                vm.config.q35.as_mut().unwrap().installer = Some(own.into());
+                vm.save().unwrap();
+                set_installer(&mut vm, to.clone(), &mut quiet).unwrap();
+                assert!(file.is_file(), "{own} to {to:?}");
+            }
+        }
         std::fs::remove_dir_all(&d).unwrap();
     }
 }

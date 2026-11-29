@@ -2,25 +2,68 @@
 //! prints as a shell script, so a printed script runs the VM exactly as reims-ctl does.
 //!
 //! Every profile gets:
-//! - the library's window for each display: `-display none` with `REIMS_VGPU_WINDOW` unset
-//!   (`0` would keep apple-gfx headless), never a window of QEMU's own;
+//! - on reims-vgpu, the library's window for each display: `-display none` with
+//!   `REIMS_VGPU_WINDOW` unset (`0` would keep apple-gfx headless), never a window of QEMU's own;
 //! - a QMP socket (`-qmp`), through which reims-ctl stops the VM;
 //! - QEMU's pid file;
-//! - user networking with virtio-net, and an optional SSH port forward;
-//! - a USB Audio Class device on the host's audio backend: x86-64 macOS 26 has no Intel HDA
-//!   driver, and Safari's Media Source players fail without an output device;
-//! - with logs on: the library's log (`REIMS_VGPU_LOG`), the serial console, timestamps.
+//! - user networking with virtio-net, and an optional SSH port forward; with networking off,
+//!   `-nic none`, without which QEMU gives the machine its default NIC on user networking (on
+//!   q35 an e1000e in the first free slot, 1, where the root port's address is);
+//! - a virtio sound device on the host's audio backend, one output stream and one input stream,
+//!   which arm64 macOS's AppleVirtIOSound drives (x86-64 macOS's is unchecked): Safari's Media
+//!   Source players fail without an output device;
+//! - on `q35-x86_64`, also an ICH9 Intel HDA controller with a line-out codec on that backend,
+//!   for OpenCore's boot chime: its AudioDxe drives HDA, not virtio sound, and x86-64 macOS 26
+//!   has no HDA driver, so the guest's only output is the virtio device;
+//! - the library's log (`REIMS_VGPU_LOG`) in QEMU's: with logs on at their level, with the
+//!   serial console and timestamps; with logs off its warnings and device resets alone
+//!   ([`LOGS_OFF`]), which reims-ctl's warnings read.
 //!
 //! `q35-x86_64` follows the command line the x86-64 guests were measured on (docs/qemu.md):
 //! RAM as a shared memfd, which the library on Linux requires; the keyboard and tablet on a
 //! qemu-xhci controller, since on ICH9's EHCI the guest stops re-arming a device's interrupt
-//! transfers under GPU load and its input freezes; fixed PCI addresses (the AHCI controller at
-//! slot 2, where OpenCore's boot entries name it); `isa-applesmc` with Apple's SMC key, [`OSK`].
+//! transfers under GPU load and its input freezes; fixed PCI addresses (the AHCI controller, which
+//! holds OpenCore's image, the installer and, on SATA, the system disk, at slot 2, where
+//! OpenCore's boot entries name it; on NVMe, the system disk's controller at slot 10,
+//! [`DiskController`]); `isa-applesmc` with Apple's SMC key, [`OSK`];
+//! VMX in the guest's CPU where the host's KVM offers it, for the guest's own VMs;
+//! `dump-guest-core=off`, which leaves guest RAM out of a core dump of QEMU: with it in, a
+//! crash's core takes the process tens of seconds to end. QEMU refuses the
+//! option where the OS cannot leave memory out of a core (macOS has no `MADV_DONTDUMP`); and no
+//! ACPI S3 (`ICH9-LPC.disable_s3`): a guest in S3 never wakes again with its display. Only PS/2
+//! input wakes QEMU from S3, not the USB keyboard and tablet, and QEMU's wake resets every
+//! device, where the guest's GPU driver restores none of the device's state, so the display
+//! stays dark and WindowServer waits on the GPU for good. Without S3, macOS's sleep stops at a
+//! dark wake, from which input wakes the display (docs/qemu.md).
 //!
-//! `vmapple-arm64` follows scripts/run_vmapple.sh.
+//! On reims-vgpu, an x86-64 VM has `apple-gfx-iosurface-pci` after its `apple-gfx-pci`, at slot
+//! 6: the IOSurface device a guest running Apple's arm64 GPU driver, ported, waits for, and the
+//! one switch for what that driver needs. The library isolates a task, and device info offers
+//! argument buffers, only while the mapper has a descriptor table, which the port's mapper
+//! driver writes at its start. Apple's x86-64 driver never touches the mapper, so its tasks run
+//! in process as without the device (docs/qemu.md, "The IOSurface device over PCI").
+//!
+//! An x86-64 VM may have QEMU's `vmware-svga` in apple-gfx's slot instead (`graphics =
+//! "vmware-svga"`), with the device's id, `gfx`, which the terminal viewer's screendumps name.
+//! The library then draws nothing, so the window's and the GPU's variables are left out, and
+//! QEMU's own window, GTK's (`-display gtk`), shows the display. Where QEMU's environment names
+//! no Wayland compositor or X server, GTK's window would end QEMU as it starts, so it is
+//! `-display none` there, and the guest runs headless, as on the library's window.
+//!
+//! Every VM on reims-vgpu also has the VideoToolbox device (`apple-videotoolbox-pci`, 106b:1a03)
+//! and the M2 scaler device (`apple-m2scaler-pci`, 106b:1a0b). arm64 macOS ships their guest
+//! drivers, which link the IOSurface mapper vmapple builds in. x86-64 macOS ships none:
+//! reims-util's images carry ports of them for macOS 26.7 (reims_util.rs), which link the port's
+//! mapper driver, so an x86-64 VM has the devices at slots 8 and 9, after its mapper, and one on
+//! `vmware-svga`, which has no mapper, has neither. A guest without the drivers leaves both
+//! devices without one (docs/qemu.md, "The VideoToolbox device" and "The M2 scaler device").
+//! A VM whose settings turn video acceleration off (`video_acceleration = false`) has neither,
+//! and its guest decodes, encodes and scales video in software.
+//!
+//! `vmapple-arm64` follows scripts/internal/run_vmapple.sh, with the video devices besides.
 
 use crate::host::{Host, Os, Profile};
-use crate::vm::Vm;
+use crate::vm::{DiskController, Graphics, Vm};
 use anyhow::{Context, Result};
 use std::path::{Path, PathBuf};
 
@@ -46,6 +89,10 @@ pub struct Ctx {
     pub qemu: PathBuf,
     /// The audio backend for a VM that names none.
     pub audio_backend: String,
+    /// Whether the host's KVM offers VMX to guests ([`crate::host::kvm_nested_vmx`]).
+    pub nested_vmx: bool,
+    /// Whether QEMU's own window can open ([`crate::host::has_screen`]).
+    pub screen: bool,
 }
 
 /// A value inside a QEMU option list: commas doubled.
@@ -71,18 +118,22 @@ pub fn invocation(vm: &Vm, ctx: &Ctx) -> Result<Invocation> {
 
     let mut env = Vec::new();
     let mut unset = vec!["REIMS_VGPU_WINDOW".to_string()];
+    let library = c.graphics == Graphics::ReimsVgpu;
     if c.logs.enabled {
         env.push(("REIMS_VGPU_LOG".into(), c.logs.level.clone()));
+    } else if library {
+        env.push(("REIMS_VGPU_LOG".into(), LOGS_OFF.into()));
     } else {
         unset.push("REIMS_VGPU_LOG".into());
     }
-    if c.display.borderless {
+    if library && c.display.borderless {
         env.push(("REIMS_VGPU_WINDOW_BORDERLESS".into(), "1".into()));
     }
-    if let Some(r) = c.display.refresh {
+    if library && let Some(r) = c.display.refresh {
         env.push(("REIMS_VGPU_WINDOW_REFRESH".into(), r.to_string()));
     }
-    if c.profile.gpu_choice(ctx.host)
+    if library
+        && c.profile.gpu_choice(ctx.host)
         && let Some(f) = &c.gpu.driver_file
     {
         // The loader reads VK_DRIVER_FILES; loaders before 1.3.207 read VK_ICD_FILENAMES.
@@ -94,6 +145,8 @@ pub fn invocation(vm: &Vm, ctx: &Ctx) -> Result<Invocation> {
         }
     }
     for (k, v) in &c.extra_env {
+        // A name the shell's export takes, so the printed script runs as start does.
+        crate::vm::check_env_name(k)?;
         env.retain(|(ek, _)| ek != k);
         unset.retain(|u| u != k);
         env.push((k.clone(), v.clone()));
@@ -106,13 +159,18 @@ pub fn invocation(vm: &Vm, ctx: &Ctx) -> Result<Invocation> {
     })
 }
 
+/// `REIMS_VGPU_LOG` with logs off: the library's warnings, and its `device reset` lines, into
+/// QEMU's log beside QEMU's own errors. [`crate::runtime::warnings`] counts the warnings that
+/// name an emptied object entry since the guest's last reset.
+const LOGS_OFF: &str = "warn,reims_vgpu_core::device::lifecycle=info";
+
 fn q35(vm: &Vm, ctx: &Ctx, a: &mut Vec<String>) -> Result<()> {
     let c = &vm.config;
     let q = c.q35.as_ref().context("no [q35] settings")?;
     let mem = format!("{}M", c.memory_mib);
     let mut push = |xs: &[&str]| a.extend(xs.iter().map(|s| s.to_string()));
     if c.profile.memfd_ram(ctx.host) {
-        push(&["-machine", "q35,memory-backend=ram"]);
+        push(&["-machine", "q35,memory-backend=ram,dump-guest-core=off"]);
         push(&[
             "-object",
             &format!("memory-backend-memfd,id=ram,size={mem},share=on"),
@@ -125,6 +183,13 @@ fn q35(vm: &Vm, ctx: &Ctx, a: &mut Vec<String>) -> Result<()> {
         "{},kvm=on,vendor=GenuineIntel,+invtsc,vmware-cpuid-freq=on",
         q.cpu_model
     );
+    // VMX lets the guest run VMs of its own (Hypervisor.framework, Docker). It is given only where
+    // KVM offers it, so `check` never drops it with a warning. It is `vmx=on`, not `+vmx`, so a
+    // VM's `-vmx` or `vmx=off` in `cpu_flags` takes it away: QEMU applies `name=value` flags in
+    // order, and `+` and `-` ones after them, so a `+vmx` here would outlive a `vmx=off`.
+    if ctx.nested_vmx {
+        cpu.push_str(",vmx=on");
+    }
     if !q.cpu_flags.trim().is_empty() {
         cpu.push(',');
         cpu.push_str(q.cpu_flags.trim());
@@ -138,6 +203,7 @@ fn q35(vm: &Vm, ctx: &Ctx, a: &mut Vec<String>) -> Result<()> {
         "-global",
         "ICH9-LPC.acpi-pci-hotplug-with-bridge-support=off",
     ]);
+    push(&["-global", "ICH9-LPC.disable_s3=1"]);
     push(&[
         "-device",
         "pcie-root-port,bus=pcie.0,addr=0x1,slot=1,x-speed=16,x-width=32",
@@ -168,21 +234,34 @@ fn q35(vm: &Vm, ctx: &Ctx, a: &mut Vec<String>) -> Result<()> {
         ),
     ]);
     push(&["-device", "ide-hd,bus=sata.2,drive=opencore,bootindex=1"]);
-    push(&[
-        "-drive",
-        &format!(
-            "id=disk,if=none,format={},file={}",
-            c.disk_format.as_str(),
-            optp(&vm.disk())
-        ),
-    ]);
-    push(&[
-        "-device",
-        &format!("ide-hd,bus=sata.{},drive=disk,rotation_rate=1", q.disk_port),
-    ]);
-    // The installer, on the next port after the disk's, past OpenCore's.
+    let disk = format!(
+        "id=disk,if=none,format={},file={}",
+        c.disk_format.as_str(),
+        optp(&vm.disk())
+    );
+    match q.disk_controller {
+        // `discard=unmap` passes the guest's TRIMs to the image, which frees their space. QEMU's
+        // NVMe controller needs a serial, and without an address takes slot 3, virtio-net's.
+        DiskController::Nvme => push(&[
+            "-drive",
+            &format!("{disk},discard=unmap"),
+            "-device",
+            "nvme,drive=disk,serial=reims-ctl,addr=0xa",
+        ]),
+        DiskController::Ahci => push(&[
+            "-drive",
+            &disk,
+            "-device",
+            &format!("ide-hd,bus=sata.{},drive=disk,rotation_rate=1", q.disk_port),
+        ]),
+    }
+    // The installer, on port 4, past OpenCore's, or on 5 past an AHCI disk on 4.
     if let Some(p) = q.installer.as_deref().map(|p| vm.path(p)) {
-        let port = if q.disk_port == 4 { 5 } else { 4 };
+        let port = if q.disk_controller == DiskController::Ahci && q.disk_port == 4 {
+            5
+        } else {
+            4
+        };
         push(&[
             "-drive",
             &format!(
@@ -206,12 +285,31 @@ fn q35(vm: &Vm, ctx: &Ctx, a: &mut Vec<String>) -> Result<()> {
         ]);
     }
     push(&["-vga", "none"]);
-    let mut gfx = format!(
-        "apple-gfx-pci,id=gfx,bus=pcie.0,addr=0x4,displays={}",
-        c.display.count
-    );
-    gfx.push_str(&format!(",resolution={}", c.display.qemu_resolution()?));
+    let gfx = match c.graphics {
+        Graphics::ReimsVgpu => format!(
+            "apple-gfx-pci,id=gfx,bus=pcie.0,addr=0x4,displays={},resolution={}",
+            c.display.count,
+            c.display.qemu_resolution()?
+        ),
+        Graphics::VmwareSvga => "vmware-svga,id=gfx,bus=pcie.0,addr=0x4".into(),
+    };
     push(&["-device", &gfx]);
+    // After the GPU it names, which realizes first.
+    if c.graphics == Graphics::ReimsVgpu {
+        push(&[
+            "-device",
+            "apple-gfx-iosurface-pci,id=iosfc,gpu=gfx,bus=pcie.0,addr=0x6",
+        ]);
+        // The video devices, whose guest drivers link the mapper's (the module doc).
+        if c.video_acceleration {
+            push(&[
+                "-device",
+                "apple-videotoolbox-pci,id=video,bus=pcie.0,addr=0x8",
+                "-device",
+                "apple-m2scaler-pci,id=scaler,bus=pcie.0,addr=0x9",
+            ]);
+        }
+    }
     push(&[
         "-device",
         "qemu-xhci,id=xhci,addr=0x5,conditional-intr-mapping=on",
@@ -224,7 +322,13 @@ fn q35(vm: &Vm, ctx: &Ctx, a: &mut Vec<String>) -> Result<()> {
     ]);
     if c.audio.enabled {
         push(&["-audiodev", &audiodev(vm, ctx)]);
-        push(&["-device", "usb-audio,id=audio,audiodev=snd0,bus=xhci.0"]);
+        push(&[
+            "-device",
+            "virtio-sound-pci,id=audio,audiodev=snd0,addr=0x7",
+        ]);
+        // At ICH9's own slot for it.
+        push(&["-device", "ich9-intel-hda,id=hda,addr=0x1b"]);
+        push(&["-device", "hda-output,bus=hda.0,audiodev=snd0"]);
     }
     Ok(())
 }
@@ -277,10 +381,18 @@ fn vmapple(vm: &Vm, ctx: &Ctx, a: &mut Vec<String>) -> Result<()> {
         "-global",
         &format!("apple-gfx-mmio.resolution={}", c.display.qemu_resolution()?),
     ]);
+    // The video devices, whose guest drivers arm64 macOS ships (the module doc).
+    if c.video_acceleration {
+        push(&[
+            "-device",
+            "apple-videotoolbox-pci,id=video",
+            "-device",
+            "apple-m2scaler-pci,id=scaler",
+        ]);
+    }
     if c.audio.enabled {
-        // On the USB bus of the machine's own xHCI controller, its only one.
         push(&["-audiodev", &audiodev(vm, ctx)]);
-        push(&["-device", "usb-audio,id=audio,audiodev=snd0"]);
+        push(&["-device", "virtio-sound-pci,id=audio,audiodev=snd0"]);
     }
     Ok(())
 }
@@ -306,7 +418,11 @@ fn audiodev(vm: &Vm, ctx: &Ctx) -> String {
 fn common(vm: &Vm, ctx: &Ctx, a: &mut Vec<String>) -> Result<()> {
     let c = &vm.config;
     let mut push = |xs: &[&str]| a.extend(xs.iter().map(|s| s.to_string()));
-    push(&["-display", "none"]);
+    if !c.network.enabled {
+        push(&["-nic", "none"]);
+    }
+    let qemu_window = c.graphics == Graphics::VmwareSvga && ctx.screen;
+    push(&["-display", if qemu_window { "gtk" } else { "none" }]);
     if c.logs.enabled {
         push(&["-serial", &format!("file:{}", vm.serial_log().display())]);
         push(&["-msg", "timestamp=on"]);
@@ -319,7 +435,6 @@ fn common(vm: &Vm, ctx: &Ctx, a: &mut Vec<String>) -> Result<()> {
         &format!("unix:{},server=on,wait=off", optp(&vm.qmp_socket())),
     ]);
     push(&["-pidfile", &vm.pidfile().to_string_lossy()]);
-    let _ = ctx;
     Ok(())
 }
 
@@ -420,6 +535,8 @@ mod tests {
                 disk_format: ImageFormat::Qcow2,
                 stop_timeout_secs: 90,
                 extra_args: vec![],
+                graphics: Graphics::ReimsVgpu,
+                video_acceleration: true,
                 display: Display::default(),
                 gpu: Gpu::default(),
                 audio: Audio::default(),
@@ -437,6 +554,7 @@ mod tests {
                     installer: None,
                     cpu_model: default_cpu_model(),
                     cpu_flags: default_cpu_flags(),
+                    disk_controller: DiskController::Ahci,
                     disk_port: 3,
                 }),
                 vmapple: None,
@@ -450,6 +568,8 @@ mod tests {
             host,
             qemu: "/q/bin/qemu".into(),
             audio_backend: "pipewire".into(),
+            nested_vmx: false,
+            screen: true,
         }
     }
 
@@ -463,7 +583,7 @@ mod tests {
         let inv = invocation(&q35_vm(), &ctx(linux())).unwrap();
         let a = &inv.args;
         for pair in [
-            &["-machine", "q35,memory-backend=ram"][..],
+            &["-machine", "q35,memory-backend=ram,dump-guest-core=off"][..],
             &[
                 "-object",
                 "memory-backend-memfd,id=ram,size=12288M,share=on",
@@ -477,7 +597,12 @@ mod tests {
             ],
             &["-device", "ich9-ahci,id=sata,addr=0x2"],
             &["-device", "ide-hd,bus=sata.2,drive=opencore,bootindex=1"],
-            &["-device", "ide-hd,bus=sata.3,drive=disk,rotation_rate=1"],
+            &[
+                "-drive",
+                "id=disk,if=none,format=qcow2,file=/vms/t/disk.qcow2",
+                "-device",
+                "ide-hd,bus=sata.3,drive=disk,rotation_rate=1",
+            ],
             &[
                 "-netdev",
                 "user,id=net0,ipv6=off,hostfwd=tcp:127.0.0.1:2326-:22",
@@ -488,10 +613,27 @@ mod tests {
             ],
             &[
                 "-device",
+                "apple-gfx-iosurface-pci,id=iosfc,gpu=gfx,bus=pcie.0,addr=0x6",
+            ],
+            &[
+                "-device",
+                "apple-videotoolbox-pci,id=video,bus=pcie.0,addr=0x8",
+            ],
+            &[
+                "-device",
+                "apple-m2scaler-pci,id=scaler,bus=pcie.0,addr=0x9",
+            ],
+            &[
+                "-device",
                 "qemu-xhci,id=xhci,addr=0x5,conditional-intr-mapping=on",
             ],
             &["-audiodev", "pipewire,id=snd0"],
-            &["-device", "usb-audio,id=audio,audiodev=snd0,bus=xhci.0"],
+            &[
+                "-device",
+                "virtio-sound-pci,id=audio,audiodev=snd0,addr=0x7",
+            ],
+            &["-device", "ich9-intel-hda,id=hda,addr=0x1b"],
+            &["-device", "hda-output,bus=hda.0,audiodev=snd0"],
             &["-display", "none"],
             &["-qmp", "unix:/vms/t/qmp.sock,server=on,wait=off"],
             &["-pidfile", "/vms/t/qemu.pid"],
@@ -499,9 +641,161 @@ mod tests {
             assert!(has(a, pair), "missing {pair:?} in {a:?}");
         }
         assert!(!a.iter().any(|x| x == "-usb"), "no EHCI");
+        assert!(
+            !a.iter().any(|x| x.starts_with("nvme,")),
+            "the disk on SATA alone"
+        );
+        assert!(!a.iter().any(|x| x.contains("usb-audio")));
+        let at = |device: &str| a.iter().position(|x| x.starts_with(device)).unwrap();
+        assert!(
+            at("apple-gfx-pci,") < at("apple-gfx-iosurface-pci,"),
+            "the mapper after the GPU it names"
+        );
         assert!(!a.iter().any(|x| x.contains("installer")), "no installer");
         assert!(inv.unset.contains(&"REIMS_VGPU_WINDOW".to_string()));
-        assert!(inv.unset.contains(&"REIMS_VGPU_LOG".to_string()));
+        assert!(!inv.unset.contains(&"REIMS_VGPU_LOG".to_string()));
+    }
+
+    /// With logs off the library still logs its warnings and device resets, which
+    /// [`crate::runtime::warnings`] reads from QEMU's log; with logs on, at their level.
+    #[test]
+    fn the_librarys_warnings_are_logged_with_logs_off() {
+        let mut vm = q35_vm();
+        let level = |vm: &Vm| {
+            let inv = invocation(vm, &ctx(linux())).unwrap();
+            assert!(!inv.unset.contains(&"REIMS_VGPU_LOG".to_string()));
+            let env: BTreeMap<_, _> = inv.env.into_iter().collect();
+            env["REIMS_VGPU_LOG"].clone()
+        };
+        assert!(!vm.config.logs.enabled);
+        assert_eq!(level(&vm), "warn,reims_vgpu_core::device::lifecycle=info");
+        vm.config.logs = Logs {
+            enabled: true,
+            level: "debug".into(),
+        };
+        assert_eq!(level(&vm), "debug");
+    }
+
+    /// A guest that enters S3 keeps a dark display (the module doc), so q35 offers it none.
+    #[test]
+    fn q35_offers_the_guest_no_s3_sleep() {
+        let inv = invocation(&q35_vm(), &ctx(linux())).unwrap();
+        assert!(has(&inv.args, &["-global", "ICH9-LPC.disable_s3=1"]));
+    }
+
+    #[test]
+    fn network_off_gives_the_machine_no_nic() {
+        let mut q35 = q35_vm();
+        q35.config.network.enabled = false;
+        let mut vmapple = q35.clone();
+        vmapple.config.profile = Profile::VmappleArm64;
+        vmapple.config.q35 = None;
+        vmapple.config.vmapple = Some(Vmapple {
+            aux: "aux.img".into(),
+            ecid: 1234,
+        });
+        for (vm, host) in [(&q35, linux()), (&vmapple, mac())] {
+            let a = invocation(vm, &ctx(host)).unwrap().args;
+            assert!(has(&a, &["-nic", "none"]), "{a:?}");
+            assert!(!a.iter().any(|x| x == "-netdev" || x.contains("net-pci")));
+        }
+        let a = invocation(&q35_vm(), &ctx(linux())).unwrap().args;
+        assert!(!a.iter().any(|x| x == "-nic"));
+    }
+
+    #[test]
+    fn vmx_only_where_kvm_offers_it() {
+        let cpu = |nested_vmx| {
+            let inv = invocation(
+                &q35_vm(),
+                &Ctx {
+                    nested_vmx,
+                    ..ctx(linux())
+                },
+            )
+            .unwrap();
+            let i = inv.args.iter().position(|x| x == "-cpu").unwrap();
+            inv.args[i + 1].clone()
+        };
+        assert_eq!(
+            cpu(true),
+            format!(
+                "{},kvm=on,vendor=GenuineIntel,+invtsc,vmware-cpuid-freq=on,vmx=on,{}",
+                default_cpu_model(),
+                default_cpu_flags()
+            )
+        );
+        assert!(!cpu(false).contains("vmx"));
+    }
+
+    #[test]
+    fn q35_without_audio_has_no_sound_devices() {
+        let mut vm = q35_vm();
+        vm.config.audio.enabled = false;
+        let inv = invocation(&vm, &ctx(linux())).unwrap();
+        for x in ["-audiodev", "usb-audio", "ich9-intel-hda", "hda-output"] {
+            assert!(
+                !inv.args.iter().any(|a| a.contains(x)),
+                "{x} in {:?}",
+                inv.args
+            );
+        }
+        assert!(!inv.args.iter().any(|a| a.contains("virtio-sound")));
+    }
+
+    /// With video acceleration off, a VM's command line is the one with it on less the two video
+    /// devices, on q35 and on vmapple.
+    #[test]
+    fn video_acceleration_off_leaves_out_both_video_devices() {
+        let mut vmapple = q35_vm();
+        vmapple.config.profile = Profile::VmappleArm64;
+        vmapple.config.q35 = None;
+        vmapple.config.vmapple = Some(Vmapple {
+            aux: "aux.img".into(),
+            ecid: 1234,
+        });
+        for (vm, host) in [(q35_vm(), linux()), (vmapple, mac())] {
+            let mut on = invocation(&vm, &ctx(host)).unwrap().args;
+            let i = on
+                .iter()
+                .position(|x| x.starts_with("apple-videotoolbox-pci,"))
+                .unwrap();
+            assert!(
+                on[i - 1] == "-device"
+                    && on[i + 1] == "-device"
+                    && on[i + 2].starts_with("apple-m2scaler-pci,"),
+                "{on:?}"
+            );
+            on.drain(i - 1..i + 3);
+            let mut off = vm.clone();
+            off.config.video_acceleration = false;
+            assert_eq!(invocation(&off, &ctx(host)).unwrap().args, on);
+        }
+    }
+
+    /// A disk moved to NVMe is on a controller of its own, off the AHCI controller.
+    #[test]
+    fn a_disk_on_nvme_has_a_controller_of_its_own() {
+        let mut vm = q35_vm();
+        vm.config.q35.as_mut().unwrap().disk_controller = DiskController::Nvme;
+        let a = invocation(&vm, &ctx(linux())).unwrap().args;
+        assert!(has(
+            &a,
+            &[
+                "-drive",
+                "id=disk,if=none,format=qcow2,file=/vms/t/disk.qcow2,discard=unmap",
+                "-device",
+                "nvme,drive=disk,serial=reims-ctl,addr=0xa",
+            ]
+        ));
+        assert!(
+            !a.iter().any(|x| x.ends_with("drive=disk,rotation_rate=1")),
+            "{a:?}"
+        );
+        // The installer stays on AHCI, on port 4.
+        vm.config.q35.as_mut().unwrap().installer = Some("/isos/BaseSystem.img".into());
+        let a = invocation(&vm, &ctx(linux())).unwrap().args;
+        assert!(has(&a, &["-device", "ide-hd,bus=sata.4,drive=installer"]));
     }
 
     #[test]
@@ -518,6 +812,11 @@ mod tests {
             ]
         ));
         assert!(has(&a, &["-device", "ide-hd,bus=sata.4,drive=installer"]));
+        // Past an AHCI disk on port 4.
+        let q = vm.config.q35.as_mut().unwrap();
+        q.disk_port = 4;
+        let a = invocation(&vm, &ctx(linux())).unwrap().args;
+        assert!(has(&a, &["-device", "ide-hd,bus=sata.5,drive=installer"]));
         // The VM's copy of a DMG, in its directory.
         let q = vm.config.q35.as_mut().unwrap();
         q.installer = Some("installer.img".into());
@@ -561,6 +860,41 @@ mod tests {
     }
 
     #[test]
+    fn vmware_svga_takes_apple_gfx_slot_in_qemus_window() {
+        let mut vm = q35_vm();
+        vm.config.graphics = Graphics::VmwareSvga;
+        vm.config.display.count = 2;
+        vm.config.display.borderless = true;
+        vm.config.display.refresh = Some(120);
+        vm.config.gpu.driver_file = Some("/icd/nvidia.json".into());
+        let inv = invocation(&vm, &ctx(linux())).unwrap();
+        let a = &inv.args;
+        assert!(has(a, &["-vga", "none"]));
+        assert!(has(
+            a,
+            &["-device", "vmware-svga,id=gfx,bus=pcie.0,addr=0x4"]
+        ));
+        assert!(has(a, &["-display", "gtk"]));
+        assert!(!a.iter().any(|x| x.contains("apple-gfx")), "{a:?}");
+        assert!(
+            !a.iter()
+                .any(|x| x.starts_with("apple-videotoolbox") || x.starts_with("apple-m2scaler")),
+            "no video devices without the mapper their drivers link: {a:?}"
+        );
+        assert!(inv.env.is_empty(), "{:?}", inv.env);
+        // Without a screen for the window, headless.
+        let headless = Ctx {
+            screen: false,
+            ..ctx(linux())
+        };
+        let a = invocation(&vm, &headless).unwrap().args;
+        assert!(has(&a, &["-display", "none"]));
+        // On reims-vgpu, the library's window, never QEMU's.
+        let a = invocation(&q35_vm(), &ctx(linux())).unwrap().args;
+        assert!(has(&a, &["-display", "none"]));
+    }
+
+    #[test]
     fn vmapple_follows_run_vmapple_sh() {
         let mut vm = q35_vm();
         vm.config.profile = Profile::VmappleArm64;
@@ -584,11 +918,37 @@ mod tests {
             &["-device", "vmapple-virtio-blk-pci,variant=root,drive=root"],
             &["-global", "apple-gfx-mmio.displays=2"],
             &["-global", "apple-gfx-mmio.resolution=1920x1080"],
+            &["-device", "apple-videotoolbox-pci,id=video"],
+            &["-device", "apple-m2scaler-pci,id=scaler"],
             &["-audiodev", "coreaudio,id=snd0"],
+            &["-device", "virtio-sound-pci,id=audio,audiodev=snd0"],
         ] {
             assert!(has(&a, pair), "missing {pair:?} in {a:?}");
         }
+        assert!(
+            !a.iter()
+                .any(|x| x.contains("usb-audio") || x.contains("hda"))
+        );
         assert!(!a.iter().any(|x| x.contains("memfd")));
+        assert!(!a.iter().any(|x| x.contains("dump-guest-core")));
+        assert!(!a.iter().any(|x| x.contains("ICH9-LPC")));
+    }
+
+    /// A variable for QEMU's environment is named as the printed script's export takes it: a
+    /// space or a `;` in its name would break the script or run more than QEMU.
+    #[test]
+    fn an_environment_variable_is_named_as_the_shell_takes_it() {
+        let mut vm = q35_vm();
+        let ctx = ctx(linux());
+        for bad in ["A B", "X;touch /tmp/x;Y", "1A", "", "A-B", "A=B"] {
+            vm.config.extra_env = BTreeMap::from([(bad.to_string(), "1".to_string())]);
+            assert!(vm.config.check().is_err(), "{bad:?}");
+            assert!(invocation(&vm, &ctx).is_err(), "{bad:?}");
+        }
+        vm.config.extra_env = BTreeMap::from([("_Ab_9".to_string(), "1 2".to_string())]);
+        assert!(vm.config.check().is_ok());
+        let script = invocation(&vm, &ctx).unwrap().shell_script("");
+        assert!(script.contains("\nexport _Ab_9='1 2'\n"), "{script}");
     }
 
     #[test]

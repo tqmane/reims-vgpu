@@ -138,7 +138,9 @@ fn pump(receivers: &mut [Receiver]) -> usize {
                 if new == Some(id) {
                     receiver.input.focus_gained(unsafe { SDL_GetTicksNS() });
                 }
-                input::send(&receiver.callbacks, receiver.input.take());
+                for event in receiver.input.take() {
+                    input::send(&receiver.callbacks, event);
+                }
             }
         }
         if !ready {
@@ -161,7 +163,9 @@ fn pump(receivers: &mut [Receiver]) -> usize {
                     && let Some(usage) = keymap::usb_usage(key.scancode.0)
                 {
                     receiver.input.key(usage, key.down, key.repeat);
-                    input::send(&receiver.callbacks, receiver.input.take());
+                    for event in receiver.input.take() {
+                    input::send(&receiver.callbacks, event);
+                }
                 }
             }
         }

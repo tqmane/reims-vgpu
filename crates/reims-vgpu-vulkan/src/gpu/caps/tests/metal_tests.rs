@@ -135,7 +135,9 @@ fn device_info_key_33_is_metals_but_the_simd_bits() {
     }
 }
 
-/// Every stand-in is the Metal platform's answer on this host
+/// Every stand-in is the Metal platform's answer on this host, and `supportsMemoryOrderAtomics`
+/// is Metal's, true, where the runtime takes the atomics on this device
+/// ([`memory_order_atomics`])
 #[test]
 fn stand_ins_are_the_metal_platforms_here() {
     let Some(metal) = MetalPlatform::system_default_device() else {
@@ -143,22 +145,8 @@ fn stand_ins_are_the_metal_platforms_here() {
     };
     let m = metal.caps();
     let ours = dev().caps();
-    for (theirs, name) in [
-        (
-            m.limits.device_linear_texture_alignment_bytes,
-            "device linear",
-        ),
-        (m.limits.linear_texture_alignment_bytes, "linear"),
-        (m.limits.iosurface_texture_alignment_bytes, "iosurface"),
-        (
-            m.limits.iosurface_read_only_texture_alignment_bytes,
-            "iosurface read-only",
-        ),
-    ] {
-        assert_eq!(theirs, stand_in::TEXTURE_ALIGNMENT_BYTES, "{name}");
-    }
     let f = &m.flags;
-    assert_eq!(f.is_large_mrt_supported, stand_in::LARGE_MRT);
+    assert_eq!(f.is_large_mrt_supported, ours.flags.is_large_mrt_supported);
     assert_eq!(f.is_rgb10a2_gamma_supported, stand_in::RGB10A2_GAMMA);
     assert_eq!(
         (
@@ -173,19 +161,23 @@ fn stand_ins_are_the_metal_platforms_here() {
     );
     assert_eq!(
         f.supports_compute_compressed_texture_write,
-        stand_in::COMPUTE_COMPRESSED_TEXTURE_WRITE
+        ours.flags.supports_compute_compressed_texture_write
     );
     assert_eq!(
         f.supports_conditional_load_store,
-        stand_in::CONDITIONAL_LOAD_STORE
+        ours.flags.supports_conditional_load_store
     );
     assert_eq!(
         f.supports_float16_bcubic_filtering,
         stand_in::FLOAT16_BCUBIC_FILTERING
     );
+    let metals = true;
     assert_eq!(
-        f.supports_memory_order_atomics,
-        stand_in::MEMORY_ORDER_ATOMICS
+        (
+            f.supports_memory_order_atomics,
+            ours.flags.supports_memory_order_atomics
+        ),
+        (metals, metals)
     );
     assert_eq!(
         f.supports_texture_2d_multisample_array,
@@ -197,11 +189,11 @@ fn stand_ins_are_the_metal_platforms_here() {
     );
     assert_eq!(
         m.limits.max_compute_threadgroup_memory,
-        stand_in::MAX_COMPUTE_THREADGROUP_MEMORY
+        ours.limits.max_compute_threadgroup_memory
     );
     assert_eq!(
         m.max_vertex_amplification_count,
-        stand_in::MAX_VERTEX_AMPLIFICATION_COUNT
+        ours.max_vertex_amplification_count
     );
     assert_eq!(
         (f.supports_tile_shaders, f.supports_non_square_tile_shaders),
@@ -218,8 +210,8 @@ fn stand_ins_are_the_metal_platforms_here() {
         stand_in::EXTENDED_XR10_FORMATS
     );
     assert_eq!(
-        m.write_rounding_modes,
-        stand_in::WRITE_ROUNDING_MODES.map(Ok)
+        ours.write_rounding_modes, m.write_rounding_modes,
+        "the runtime's answer"
     );
     // The answers both platforms take from the device agree where the runtime reproduces
     // Metal's, and `gpuCoreCount` is Metal's own for this GPU.
@@ -239,7 +231,107 @@ fn stand_ins_are_the_metal_platforms_here() {
     );
     assert_eq!(ours.limits.max_texture_layers, m.limits.max_texture_layers);
     assert_eq!(
+        (
+            ours.limits.device_linear_texture_alignment_bytes,
+            ours.limits.linear_texture_alignment_bytes,
+            ours.limits.iosurface_texture_alignment_bytes,
+            ours.limits.iosurface_read_only_texture_alignment_bytes,
+        ),
+        (
+            m.limits.device_linear_texture_alignment_bytes,
+            m.limits.linear_texture_alignment_bytes,
+            m.limits.iosurface_texture_alignment_bytes,
+            m.limits.iosurface_read_only_texture_alignment_bytes,
+        ),
+        "the runtime's alignments"
+    );
+    assert_eq!(
         ours.limits.max_threadgroup_memory_length,
         m.limits.max_threadgroup_memory_length
+    );
+}
+
+/// Every answer of `caps`, by its selector, in the order core's `DeviceCaps` holds them.
+fn answers(caps: &DeviceCaps) -> Vec<(String, String)> {
+    let mut out = vec![
+        ("name".to_owned(), format!("{:?}", caps.name)),
+        ("registryID".to_owned(), format!("{:#x}", caps.registry_id)),
+        (
+            "gpuCoreCount".to_owned(),
+            format!("{:?}", caps.gpu_core_count),
+        ),
+        (
+            "maxThreadsPerThreadgroup".to_owned(),
+            format!("{:?}", caps.max_threads_per_threadgroup),
+        ),
+        (
+            "maxVertexAmplificationCount".to_owned(),
+            caps.max_vertex_amplification_count.to_string(),
+        ),
+    ];
+    // `Debug` of the structs names every field: one answer a field.
+    let fields = |debug: String| {
+        let body = debug
+            .split_once('{')
+            .and_then(|(_, rest)| rest.rsplit_once('}'))
+            .map(|(body, _)| body.to_owned())
+            .unwrap_or_default();
+        body.split(',')
+            .filter_map(|f| f.split_once(':'))
+            .map(|(k, v)| (k.trim().to_owned(), v.trim().to_owned()))
+            .collect::<Vec<_>>()
+    };
+    out.extend(fields(format!("{:?}", caps.limits)));
+    out.extend(fields(format!("{:?}", caps.flags)));
+    for (count, answer) in SAMPLE_COUNTS.iter().zip(&caps.sample_counts) {
+        out.push((
+            format!("supportsTextureSampleCount:{count}"),
+            format!("{answer:?}"),
+        ));
+    }
+    for (t, answer) in caps.primitive_types.iter().enumerate() {
+        out.push((format!("supportsPrimitiveType:{t}"), format!("{answer:?}")));
+    }
+    for (family, answer) in FAMILIES.iter().zip(&caps.families) {
+        out.push((format!("supportsFamily:{family}"), format!("{answer:?}")));
+    }
+    for (mode, answer) in WRITE_ROUNDING_MODES.iter().zip(&caps.write_rounding_modes) {
+        out.push((
+            format!("supportsTextureWriteRoundingMode:{mode}"),
+            format!("{answer:?}"),
+        ));
+    }
+    out.push((
+        "heapBufferSizeAndAlignWithLength:options:".to_owned(),
+        format!("{:?}", caps.heap_buffer_page_private),
+    ));
+    out.push((
+        "minimumLinearTextureAlignmentForPixelFormat:".to_owned(),
+        format!("{:?}", caps.min_linear_alignment_bgra8),
+    ));
+    out
+}
+
+/// Every answer of the device's caps is the Metal platform's on this host, field for field:
+/// every limit, flag, sample count, primitive type, family and rounding mode core asks, and the
+/// heap-buffer and linear-alignment queries
+#[test]
+fn every_cap_is_the_metal_platforms_here() {
+    let Some(metal) = MetalPlatform::system_default_device() else {
+        return;
+    };
+    let (ours, theirs) = (answers(&dev().caps()), answers(&metal.caps()));
+    assert_eq!(ours.len(), theirs.len());
+    let differ: Vec<String> = ours
+        .iter()
+        .zip(&theirs)
+        .filter(|(o, t)| o != t)
+        .map(|((name, o), (_, t))| format!("{name}: ours {o}, Metal's {t}"))
+        .collect();
+    assert!(
+        differ.is_empty(),
+        "{} differ:\n{}",
+        differ.len(),
+        differ.join("\n")
     );
 }

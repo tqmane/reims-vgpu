@@ -307,13 +307,20 @@ fn the_feature_level_reaches_the_guest() {
     assert_eq!(infos[0], infos[4]);
 }
 
-/// The first two configs retain their 48/56-byte layouts; sections append at byte 56
+/// The config's first version ends at `callbacks`, 48 bytes; `memory_files` makes it 56,
+/// `process_isolation_follows_guest` 64, `dirty_source` 72, and `memory_sections` 80.
 #[test]
 fn a_first_version_device_config_is_48_bytes() {
     assert_eq!(<RvgDeviceConfig as HostStruct>::V1_SIZE, 48);
     assert_eq!(std::mem::offset_of!(RvgDeviceConfig, memory_files), 48);
-    assert_eq!(std::mem::offset_of!(RvgDeviceConfig, memory_sections), 56);
-    assert_eq!(size_of::<RvgDeviceConfig>(), 64);
+    assert_eq!(
+        std::mem::offset_of!(RvgDeviceConfig, process_isolation_follows_guest),
+        56
+    );
+    assert_eq!(std::mem::offset_of!(RvgDeviceConfig, dirty_source), 64);
+    assert_eq!(std::mem::offset_of!(RvgDeviceConfig, memory_sections), 72);
+    assert_eq!(size_of::<RvgDeviceConfig>(), 80);
+    assert_eq!(size_of::<RvgDirtySource>(), 56);
     assert_eq!(size_of::<RvgMemoryRangeSection>(), 32);
     assert_eq!(size_of::<RvgMemoryRangeFile>(), 16);
     assert_eq!(std::mem::offset_of!(RvgMemoryRangeFile, flags), 4);
@@ -367,3 +374,360 @@ fn a_48_byte_device_config_is_accepted() {
 mod unix;
 #[cfg(windows)]
 mod windows;
+
+/// An isolated device over a memory map is made with isolation following the guest and
+/// without, and from a host built before the field (56 bytes), which reads it as false
+#[test]
+fn isolation_following_the_guest_is_accepted() {
+    let p = test_platform();
+    let rec = Rec::new();
+    let table = only_destroy(&rec);
+    let range = fake_range(&p, 0x1_0000);
+    let map = RvgMemoryMap {
+        ranges: &range,
+        range_count: 1,
+    };
+    for (size, follows) in [(64, true), (64, false), (56, true)] {
+        let mut c = config(1, &table);
+        c.struct_size = size;
+        c.memory_map = &map;
+        c.process_isolation = true;
+        c.process_isolation_follows_guest = follows;
+        let (s, d) = create(&c);
+        assert_eq!(s, RVG_OK, "{size} bytes, following {follows}");
+        // SAFETY: the device made above.
+        unsafe { rvg_device_release(d) };
+    }
+    assert_eq!(rec.destroys().len(), 3);
+}
+
+/// Each file refusal in the header's order, the first range's first, each with its line and no
+/// descriptor duplicated
+#[test]
+fn memory_file_refusals() {
+    let p = test_platform();
+    let page = host_page_size().get();
+    let file = TempFile::new("refusals", 0x1_0000);
+    let range = fake_range(&p, 0x8000);
+    let ranges = [range, range];
+    let map = RvgMemoryMap {
+        ranges: ranges.as_ptr(),
+        range_count: 2,
+    };
+    let ok = RvgMemoryRangeFile {
+        fd: file.fd(),
+        flags: 0,
+        offset: 0x8000,
+    };
+    let none = RvgMemoryRangeFile {
+        fd: -1,
+        flags: 0,
+        offset: 1,
+    };
+    let entry = |fd: i32, flags: u32, offset: u64| RvgMemoryRangeFile { fd, flags, offset };
+    let logs = reims_vgpu_core::testkit::logs::capture();
+    let fds = open_fds();
+    let refused = |files: [RvgMemoryRangeFile; 2]| -> String {
+        // SAFETY: a live map of two ranges, and two entries.
+        let r = unsafe { memory_map(&map, files.as_ptr()) };
+        assert_eq!(r.err(), Some(RVG_ERR_INVALID_ARGUMENT));
+        let lines = logs.take();
+        assert_eq!(lines.len(), 1, "{lines:?}");
+        lines[0].2.clone()
+    };
+    // Files without a map.
+    // SAFETY: no map; the entry is live.
+    let r = unsafe { memory_map(std::ptr::null(), &ok) };
+    assert_eq!(r.err(), Some(RVG_ERR_INVALID_ARGUMENT));
+    assert_eq!(
+        logs.take()[0].2,
+        "device not created: memory files without a memory map"
+    );
+    // Each check, on range 1 after a range 0 that passes.
+    assert_eq!(
+        refused([ok, entry(-2, 1, 0x10)]),
+        "device not created: the file of memory range 1 has fd -2, below -1"
+    );
+    assert_eq!(
+        refused([ok, entry(i32::MAX, 1, 0x10)]),
+        "device not created: the file of memory range 1 has flags 0x1, not 0"
+    );
+    assert_eq!(
+        refused([ok, entry(-1, 2, 0)]),
+        "device not created: the file of memory range 1 has flags 0x2, not 0"
+    );
+    let unreadable = refused([ok, entry(i32::MAX, 0, 0x10)]);
+    assert!(
+        unreadable.starts_with(
+            "device not created: the file of memory range 1 has fd 2147483647, which fstat \
+             cannot read: "
+        ),
+        "{unreadable}"
+    );
+    assert_eq!(
+        refused([ok, entry(file.fd(), 0, 0x8010)]),
+        "device not created: the file of memory range 1 holds 0x10000 bytes, fewer than its \
+         offset 0x8010 and the range's 0x8000"
+    );
+    assert_eq!(
+        refused([ok, entry(file.fd(), 0, u64::MAX - 1)]),
+        "device not created: the file of memory range 1 holds 0x10000 bytes, fewer than its \
+         offset 0xfffffffffffffffe and the range's 0x8000"
+    );
+    assert_eq!(
+        refused([ok, entry(file.fd(), 0, 0x10)]),
+        format!(
+            "device not created: the file of memory range 1 has offset 0x10, not a multiple of \
+             the page size {page:#x}"
+        )
+    );
+    // The first range's refusal comes first.
+    assert_eq!(
+        refused([entry(file.fd(), 0, 0x10), entry(-2, 0, 0)]),
+        format!(
+            "device not created: the file of memory range 0 has offset 0x10, not a multiple of \
+             the page size {page:#x}"
+        )
+    );
+    // No refusal duplicated a descriptor; a range without a file takes no offset check.
+    assert_eq!(open_fds(), fds);
+    // SAFETY: a live map of two ranges, and two entries.
+    let m = unsafe { memory_map(&map, [none, none].as_ptr()) }.unwrap();
+    assert!(m.unwrap().files().iter().all(Option::is_none));
+    assert!(logs.take().is_empty());
+}
+
+/// The files the map takes: each a duplicate of the host's descriptor, close-on-exec, of the
+/// same file, at the host's offset, in the ranges' order; none for -1 or NULL; the duplicates
+/// close with the last map that holds them
+#[test]
+fn memory_files_are_duplicated() {
+    let p = test_platform();
+    let file = TempFile::new("duplicated", 0x2_0000);
+    let range = fake_range(&p, 0x8000);
+    let ranges = [range, range];
+    let map = RvgMemoryMap {
+        ranges: ranges.as_ptr(),
+        range_count: 2,
+    };
+    let files = [
+        RvgMemoryRangeFile {
+            fd: -1,
+            flags: 0,
+            offset: 0,
+        },
+        RvgMemoryRangeFile {
+            fd: file.fd(),
+            flags: 0,
+            offset: 0x1_0000,
+        },
+    ];
+    let fds = open_fds();
+    // SAFETY: a live map of two ranges, and two entries.
+    let m = unsafe { memory_map(&map, files.as_ptr()) }
+        .unwrap()
+        .unwrap();
+    assert_eq!(open_fds(), fds + 1);
+    assert!(m.files()[0].is_none());
+    let f = m.files()[1].as_ref().unwrap();
+    assert_eq!(f.offset, 0x1_0000);
+    let dup = std::os::fd::AsRawFd::as_raw_fd(&*f.fd);
+    assert_ne!(dup, file.fd());
+    // SAFETY: a query of a descriptor the map holds open.
+    let flags = unsafe { libc::fcntl(dup, libc::F_GETFD) };
+    assert_eq!(flags & libc::FD_CLOEXEC, libc::FD_CLOEXEC);
+    let ino = |fd: i32| {
+        let mut st = MaybeUninit::<libc::stat>::zeroed();
+        // SAFETY: `st` is a writable `struct stat`, and `fd` is open.
+        assert_eq!(unsafe { libc::fstat(fd, st.as_mut_ptr()) }, 0);
+        // SAFETY: filled by the call above.
+        let st = unsafe { st.assume_init() };
+        (st.st_dev, st.st_ino)
+    };
+    assert_eq!(ino(dup), ino(file.fd()));
+    // NULL files: none.
+    // SAFETY: a live map of two ranges.
+    let bare = unsafe { memory_map(&map, std::ptr::null()) }
+        .unwrap()
+        .unwrap();
+    assert!(bare.files().iter().all(Option::is_none));
+    let copy = m.clone();
+    drop(m);
+    assert_eq!(open_fds(), fds + 1);
+    drop(copy);
+    assert_eq!(open_fds(), fds);
+}
+
+/// The fake host's slots: two, each passed to `rvg_dirty_slot`, and the host's writes, page 1 of
+/// each take.
+unsafe extern "C-unwind" fn t_slots(ctx: *mut c_void, slot_ctx: *mut c_void) -> bool {
+    Rec::push(ctx, "for_each_slot".into());
+    // SAFETY: the library's function over its own slot_ctx, inside this call.
+    unsafe {
+        rvg_dirty_slot(slot_ctx, 1 << 16 | 3, 0x10_0000, 0x4_0000, 0x8_0000);
+        rvg_dirty_slot(slot_ctx, 4, 0x20_0000, 0x8_0000, 0);
+    }
+    true
+}
+
+unsafe extern "C-unwind" fn t_take(ctx: *mut c_void, offset: u64, length: u64, words: *mut u64) {
+    Rec::push(ctx, format!("take {offset:#x} {length:#x}"));
+    // SAFETY: the library's words, a bit a page of `length`.
+    unsafe { *words |= 2 };
+}
+
+unsafe extern "C-unwind" fn t_flush(ctx: *mut c_void, timeout_ns: u64) -> bool {
+    Rec::push(ctx, format!("flush {timeout_ns}"));
+    true
+}
+
+unsafe extern "C-unwind" fn t_start(ctx: *mut c_void) {
+    Rec::push(ctx, "start".into());
+}
+
+fn dirty_table(rec: &Arc<Rec>, fd: i32) -> RvgDirtySource {
+    RvgDirtySource {
+        struct_size: crate::sized::size_u32::<RvgDirtySource>(),
+        kvm_vm_fd: fd,
+        ctx: rec.ctx(),
+        destroy: Some(t_destroy),
+        start: Some(t_start),
+        flush_vcpus: Some(t_flush),
+        for_each_slot: Some(t_slots),
+        take_host_writes: Some(t_take),
+    }
+}
+
+/// A source's functions reach the host with its ctx, each slot's fields in order, and the
+/// host's writes into the library's words.
+#[test]
+fn a_dirty_source_calls_the_host() {
+    let rec = Rec::new();
+    let d = dirty_table(&rec, 7);
+    let table = Table::new(d.ctx, d.destroy);
+    let source = dirty_source(&table, &d).unwrap();
+    assert_eq!(source.kvm_vm_fd, 7);
+    source.host.start();
+    assert!(source.host.flush_vcpus(Duration::from_millis(4)));
+    let mut slots = Vec::new();
+    assert!(source.host.for_each_slot(&mut |s| slots.push(s)));
+    assert_eq!(
+        slots,
+        [
+            KvmSlot {
+                slot: 1 << 16 | 3,
+                guest_physical_address: 0x10_0000,
+                length: 0x4_0000,
+                host_offset: 0x8_0000,
+            },
+            KvmSlot {
+                slot: 4,
+                guest_physical_address: 0x20_0000,
+                length: 0x8_0000,
+                host_offset: 0,
+            },
+        ]
+    );
+    let mut words = [0u64; 2];
+    source.host.take_host_writes(0x4_0000, 0x8_0000, &mut words);
+    assert_eq!(words, [2, 0]);
+    assert_eq!(
+        rec.lines(),
+        [
+            "start",
+            "flush 4000000",
+            "for_each_slot",
+            "take 0x40000 0x80000"
+        ]
+    );
+    drop(source);
+    assert!(rec.destroys().is_empty());
+    drop(table);
+    assert_eq!(rec.destroys().len(), 1);
+
+    let d = RvgDirtySource {
+        kvm_vm_fd: -1,
+        ..dirty_table(&rec, 0)
+    };
+    assert!(dirty_source(&Table::new(d.ctx, d.destroy), &d).is_none());
+    let d = RvgDirtySource {
+        for_each_slot: None,
+        ..dirty_table(&rec, 0)
+    };
+    assert!(dirty_source(&Table::new(d.ctx, d.destroy), &d).is_none());
+}
+
+/// A device over a memory map keeps its dirty source until its end; one without a map, a source
+/// that is none and a refusal end it before the create returns, and a source the create cannot
+/// read is refused, ending neither table.
+#[test]
+fn a_dirty_source_lives_with_its_device() {
+    let p = test_platform();
+    let rec = Rec::new();
+    let src = Rec::new();
+    let table = only_destroy(&rec);
+    let range = fake_range(&p, 0x10_0000);
+    let map = RvgMemoryMap {
+        ranges: &range,
+        range_count: 1,
+    };
+    let d = dirty_table(&src, 9);
+    let mut c = config(1, &table);
+    c.memory_map = &map;
+    c.dirty_source = &d;
+    let (s, dev) = create(&c);
+    assert_eq!(s, RVG_OK);
+    assert!(src.destroys().is_empty());
+    // SAFETY: the device made above.
+    unsafe { rvg_device_release(dev) };
+    assert_eq!(src.wait_destroys(1).len(), 1);
+    assert!(src.lines().is_empty(), "no harvest was wanted");
+
+    c.memory_map = std::ptr::null();
+    let (s, dev) = create(&c);
+    assert_eq!(s, RVG_OK);
+    assert_eq!(
+        src.destroys().len(),
+        2,
+        "no map: ended before the create returned"
+    );
+    // SAFETY: the device made above.
+    unsafe { rvg_device_release(dev) };
+
+    c.memory_map = &map;
+    let none = RvgDirtySource { kvm_vm_fd: -1, ..d };
+    c.dirty_source = &none;
+    let (s, dev) = create(&c);
+    assert_eq!(s, RVG_OK);
+    assert_eq!(
+        src.destroys().len(),
+        3,
+        "none: ended before the create returned"
+    );
+    // SAFETY: the device made above.
+    unsafe { rvg_device_release(dev) };
+
+    c.dirty_source = &d;
+    c.display_port_count = 0;
+    assert_eq!(create(&c).0, RVG_ERR_DISPLAY_PORT_COUNT);
+    assert_eq!(src.destroys().len(), 4, "a refusal ends it");
+    c.display_port_count = 1;
+
+    let small = RvgDirtySource {
+        struct_size: 4,
+        ..d
+    };
+    c.dirty_source = &small;
+    let before = rec.destroys().len();
+    assert_eq!(create(&c).0, RVG_ERR_INVALID_ARGUMENT);
+    assert_eq!(src.destroys().len(), 4);
+    assert_eq!(rec.destroys().len(), before);
+
+    c.dirty_source = &d;
+    c.struct_size = 64;
+    let (s, dev) = create(&c);
+    assert_eq!(s, RVG_OK, "a third-version config has no source");
+    assert_eq!(src.destroys().len(), 4);
+    // SAFETY: the device made above.
+    unsafe { rvg_device_release(dev) };
+}

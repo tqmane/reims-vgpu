@@ -21,7 +21,8 @@ use crate::table::{RvgDestroyFn, Table};
 /// host screen the window opens on, in place of the config's size; rvg_display_set_modes still
 /// replaces the modes. With RvgWindowConfig's `mode_width` and `mode_height`, the modes are that
 /// mode and the standard sizes within it, at a 1× density or `mode_pixels_per_inch`'s; without,
-/// the screen's own, at its density.
+/// the screen's own, at its density. With no screen to match (as with no window system to
+/// reach), they are those of the config's mode, or of 1920 × 1080 at 1× without one, at 60 Hz.
 pub const RVG_WINDOW_MATCH_HOST_SCREEN: u32 = 1;
 
 /// Hide the native host cursor only over this window's captured image. Default off.
@@ -250,12 +251,13 @@ pub struct RvgWindowConfig {
     /// NULL is a table with every callback absent.
     pub callbacks: *const RvgWindowCallbacks,
     /// With RVG_WINDOW_MATCH_HOST_SCREEN, the mode the display offers first, in place of the
-    /// host screen's own: it and the standard sizes within it, at the screen's highest refresh
-    /// rate, with a size in millimetres at 110 pixels per inch and a scale factor of 1, so the
-    /// guest runs a 1× desktop at that mode (measured up to 3811 pixels wide; 5832 ran HiDPI)
-    /// and the window scales it to its size on the GPU; `mode_pixels_per_inch` tells another
-    /// density. 0 in either is none: the screen's own modes, at its density. Ignored without
-    /// the flag.
+    /// host screen's own: it and the standard sizes within it, at the screen's refresh rate (the
+    /// rate it is set to), with a size in millimetres at 110 pixels per inch and a scale factor
+    /// of 1, so the guest runs a 1× desktop at that mode (measured up to 3811 pixels wide; 5832
+    /// ran HiDPI) and the window scales it to its size on the GPU; `mode_pixels_per_inch` tells
+    /// another density. 0 in either is none: the screen's own modes, at its density. Ignored
+    /// without the flag. With no screen to match, the mode is offered at 60 Hz, and none is
+    /// 1920 × 1080 at 1×.
     pub mode_width: u16,
     /// As `mode_width`.
     pub mode_height: u16,

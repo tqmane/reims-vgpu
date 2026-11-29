@@ -4,7 +4,8 @@
 //! Keys: Up and Down (or Tab and Shift-Tab) move between fields; Left and Right, or Space,
 //! change a choice or toggle; typing edits text; Tab in a path field completes it as a shell
 //! would, and moves on when there is nothing to complete; Enter moves on, and on the last field
-//! submits; Ctrl-S submits from anywhere; Esc cancels.
+//! submits; Ctrl-S submits from anywhere; Esc cancels. While the work a submit started runs
+//! (`busy`), the form shows its step and takes only Esc, which closes it.
 
 use ratatui::Frame;
 use ratatui::crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
@@ -97,6 +98,8 @@ impl Field {
         self
     }
 
+    /// Shows the field while the field `key` shows with one of `values`, and always in a form
+    /// without a field `key`.
     pub fn show_if(mut self, key: &'static str, values: &[&'static str]) -> Field {
         self.show_if = Some((key, values.to_vec()));
         self
@@ -114,6 +117,8 @@ pub struct Form {
     pub fields: Vec<Field>,
     pub focus: usize,
     pub error: Option<String>,
+    /// The work its submit started, while that runs: the caller's id for it, and its step.
+    pub busy: Option<(u64, String)>,
     pub submit: String,
 }
 
@@ -130,6 +135,7 @@ impl Form {
             fields,
             focus: 0,
             error: None,
+            busy: None,
             submit: submit.into(),
         }
     }
@@ -194,15 +200,19 @@ impl Form {
         matches!(self.field(key).map(|f| &f.value), Some(Value::Toggle(true)))
     }
 
-    /// Replaces a choice's options, keeping its selection where it remains.
-    pub fn set_options(&mut self, key: &str, new: Vec<(String, String)>) {
+    /// Replaces a choice's options, keeping its selection: one the new options lack stays, after
+    /// them, as a VM's GPU the host's list lacks does in its edit form.
+    pub fn set_options(&mut self, key: &str, mut new: Vec<(String, String)>) {
         if let Some(f) = self.fields.iter_mut().find(|f| f.key == key)
             && let Value::Choice { options, index } = &mut f.value
         {
-            let cur = options.get(*index).map(|o| o.0.clone());
-            *index = cur
-                .and_then(|c| new.iter().position(|o| o.0 == c))
-                .unwrap_or(0);
+            *index = match options.get(*index) {
+                Some(cur) => new.iter().position(|o| o.0 == cur.0).unwrap_or_else(|| {
+                    new.push(cur.clone());
+                    new.len() - 1
+                }),
+                None => 0,
+            };
             *options = new;
         }
     }
@@ -243,6 +253,10 @@ impl Form {
 
     pub fn handle_key(&mut self, k: KeyEvent) -> Event {
         let ctrl = k.modifiers.contains(KeyModifiers::CONTROL);
+        let close = k.code == KeyCode::Esc || (ctrl && k.code == KeyCode::Char('c'));
+        if self.busy.is_some() && !close {
+            return Event::None;
+        }
         if !self.visible().contains(&self.focus) {
             self.focus = self.visible().first().copied().unwrap_or(0);
         }
@@ -342,8 +356,17 @@ impl Form {
         let width = area.width.saturating_sub(4).clamp(area.width.min(40), 110);
         let help = &self.fields[self.focus].help;
         let help_lines = wrap_count(help, width.saturating_sub(4)) as u16;
+        // The running work's step, or the error, above the help, and a blank line.
+        let note = match (&self.busy, &self.error) {
+            (Some((_, step)), _) => Some((step, Style::new().fg(Color::Yellow))),
+            (None, Some(e)) => Some((e, Style::new().fg(Color::Red).bold())),
+            (None, None) => None,
+        };
+        let note_lines = note.map_or(0, |(n, _)| {
+            wrap_count(n, width.saturating_sub(4)) as u16 + 1
+        });
         let rows = visible.len() as u16;
-        let height = (rows + help_lines + 6 + u16::from(self.error.is_some()) * 2)
+        let height = (rows + help_lines + 6 + note_lines)
             .min(area.height.saturating_sub(2))
             .max(8);
         let popup = area.centered(Constraint::Length(width), Constraint::Length(height));
@@ -351,10 +374,11 @@ impl Form {
         let block = Block::bordered()
             .title(Line::from(format!(" {} ", self.title)).bold())
             .title_bottom(
-                Line::from(format!(
-                    " Enter next · Ctrl-S {} · Esc cancel ",
-                    self.submit
-                ))
+                Line::from(if self.busy.is_some() {
+                    " Esc close: the work goes on ".to_string()
+                } else {
+                    format!(" Enter next · Ctrl-S {} · Esc cancel ", self.submit)
+                })
                 .dim(),
             )
             .border_style(Style::new().fg(Color::Cyan));
@@ -362,7 +386,7 @@ impl Form {
         f.render_widget(block, popup);
         let [list_area, help_area] = Layout::vertical([
             Constraint::Min(1),
-            Constraint::Length(help_lines + 1 + u16::from(self.error.is_some()) * 2),
+            Constraint::Length(help_lines + 1 + note_lines),
         ])
         .areas(inner);
 
@@ -456,11 +480,8 @@ impl Form {
             }
         }
         let mut lines = Vec::new();
-        if let Some(e) = &self.error {
-            lines.push(Line::from(Span::styled(
-                e.clone(),
-                Style::new().fg(Color::Red).bold(),
-            )));
+        if let Some((n, style)) = note {
+            lines.extend(n.lines().map(|l| Line::styled(l, style)));
             lines.push(Line::from(""));
         }
         lines.push(Line::from(Span::styled(help.clone(), Style::new().dim())));
@@ -586,5 +607,41 @@ mod tests {
         assert_eq!(f.text("size"), "");
         f.handle_key(KeyEvent::new(KeyCode::Down, KeyModifiers::NONE));
         assert_eq!(f.focused_key(), "path");
+    }
+
+    /// The edit form's GPU, when the host's GPUs are listed after it opened: a VM's GPU the list
+    /// lacks (its driver moved, say) stays the VM's, rather than turning into Automatic, which
+    /// the form would then save.
+    #[test]
+    fn new_options_keep_a_selection_they_lack() {
+        let mut f = Form::new(
+            "t",
+            "save",
+            vec![Field::choice(
+                "gpu",
+                "GPU",
+                opts(&[("auto", "Automatic"), ("/icd/a.json", "A")]),
+                "/icd/a.json",
+                "",
+            )],
+        );
+        f.set_options("gpu", opts(&[("auto", "Automatic"), ("/icd/b.json", "B")]));
+        assert_eq!(f.choice("gpu"), "/icd/a.json");
+        f.set_options(
+            "gpu",
+            opts(&[("auto", "Automatic"), ("/icd/a.json", "A, listed")]),
+        );
+        assert_eq!(f.choice("gpu"), "/icd/a.json");
+        match &f.fields[0].value {
+            Value::Choice { options, .. } => assert_eq!(options.len(), 2),
+            _ => unreachable!(),
+        }
+    }
+
+    #[test]
+    fn a_field_shows_in_a_form_without_the_field_it_follows() {
+        // As an arm64 VM's displays do: its edit form has no Graphics field.
+        let field = Field::text("displays", "Displays", "1", "").show_if("graphics", &["x"]);
+        assert_eq!(Form::new("t", "save", vec![field]).text("displays"), "1");
     }
 }

@@ -19,7 +19,7 @@
 //!
 //! Where SDL's video does not start (no Wayland compositor and no X server to reach), the reason
 //! is logged once, no window opens, the work posted is dropped, and the host's screens are none:
-//! a display matching its host screen then offers what its config says.
+//! a display matching its host screen then offers what `crate::policy` gives without a screen.
 //!
 //! **The host's screens** ([`screens`]): a snapshot the UI thread takes once SDL's video starts
 //! and again when SDL reports a screen added, removed, moved or changed. The main screen (SDL's
@@ -105,7 +105,13 @@ pub(crate) fn start() {
         }
         queue.phase = Phase::Starting;
     }
-    spawn_named(&OsThreads::new(), "reims-vgpu.ui", STACK, Box::new(()), run);
+    spawn_named(
+        &OsThreads::without_hints(),
+        "reims-vgpu.ui",
+        STACK,
+        Box::new(()),
+        run,
+    );
 }
 
 /// Posts `job` to the UI thread, starting it where it has not started: it runs after the work
@@ -195,8 +201,23 @@ fn start_video() -> bool {
             CStr::from_ptr(name).to_string_lossy().into_owned()
         }
     };
-    log::info!(target: "reims_vgpu_window", "windows open through SDL's {driver} driver");
+    log::info!(
+        target: "reims_vgpu_window",
+        "windows open through SDL's {driver} driver{}",
+        driver_note(&driver, std::env::var_os("WAYLAND_DISPLAY").is_some())
+    );
     true
+}
+
+/// What the log adds to SDL's `driver`: where a Wayland compositor runs (`wayland_session`) and SDL
+/// took X11, that the windows are XWayland's, and why (`super::sdl`'s module doc).
+fn driver_note(driver: &str, wayland_session: bool) -> &'static str {
+    if driver == "x11" && wayland_session {
+        ", through XWayland: SDL takes it where the Wayland compositor has no fifo-v1 \
+         (SDL_VIDEO_DRIVER=wayland asks for Wayland)"
+    } else {
+        ""
+    }
 }
 
 /// The UI thread's body.
@@ -304,8 +325,8 @@ fn list_screens() -> Vec<HostScreen> {
     screens.into_iter().map(|(_, _, s)| s).collect()
 }
 
-/// Screen `id`'s size in pixels, scale and highest refresh rate, or `None` where SDL gives no
-/// current mode.
+/// Screen `id`'s size in pixels, scale and refresh rate (its current mode's,
+/// `crate::screens::screen_refresh`), or `None` where SDL gives no current mode.
 fn host_screen(id: SDL_DisplayID) -> Option<HostScreen> {
     // SAFETY: SDL's video runs on this thread; the mode is SDL's, valid until the display
     // changes, and read at once.
@@ -313,16 +334,9 @@ fn host_screen(id: SDL_DisplayID) -> Option<HostScreen> {
     // SAFETY: as above.
     let content = unsafe { SDL_GetDisplayContentScale(id) };
     let density = f64::from(mode.pixel_density);
-    // SDL's points are pixels on X11, where the desktop's scale is the content scale alone.
-    let scale = if density > 1.0 {
-        density
-    } else if content.is_finite() && content > 0.0 {
-        f64::from(content)
-    } else {
-        1.0
-    };
-    let pixels = |points: i32| (f64::from(points) * density.max(1.0)).round() as u32;
-    let mut max_refresh_hz = f64::from(mode.refresh_rate);
+    let scale = crate::sdl::units::pixels_per_point(mode.pixel_density, content);
+    let pixels = (mode_pixels(mode.w, density), mode_pixels(mode.h, density));
+    let mut fullscreen = Vec::new();
     let mut count = 0;
     // SAFETY: as above; the list is SDL's to free.
     let modes = unsafe { SDL_GetFullscreenDisplayModes(id, &mut count) };
@@ -332,7 +346,9 @@ fn host_screen(id: SDL_DisplayID) -> Option<HostScreen> {
         for &m in unsafe { std::slice::from_raw_parts(modes, count) } {
             // SAFETY: each is a mode SDL keeps until the list is freed.
             if let Some(m) = unsafe { m.as_ref() } {
-                max_refresh_hz = max_refresh_hz.max(f64::from(m.refresh_rate));
+                let density = f64::from(m.pixel_density);
+                let size = (mode_pixels(m.w, density), mode_pixels(m.h, density));
+                fullscreen.push((size, f64::from(m.refresh_rate)));
             }
         }
         // SAFETY: the list is SDL's allocation.
@@ -340,8 +356,32 @@ fn host_screen(id: SDL_DisplayID) -> Option<HostScreen> {
     }
     Some(HostScreen {
         id: id.0,
-        pixels: (pixels(mode.w), pixels(mode.h)),
+        pixels,
         scale,
-        max_refresh_hz,
+        refresh_hz: crate::screens::screen_refresh(
+            pixels,
+            f64::from(mode.refresh_rate),
+            fullscreen,
+        ),
     })
+}
+
+/// The pixels of a side of an SDL display mode, `points` long at `density` pixels per point
+/// (SDL's points are pixels where the density is 1 or less).
+fn mode_pixels(points: i32, density: f64) -> u32 {
+    (f64::from(points) * density.max(1.0)).round() as u32
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// X11 in a Wayland session is named XWayland, with why SDL took it; otherwise the driver
+    /// stands alone
+    #[test]
+    fn x11_in_a_wayland_session_says_xwayland() {
+        assert!(driver_note("x11", true).starts_with(", through XWayland"));
+        assert_eq!(driver_note("x11", false), "");
+        assert_eq!(driver_note("wayland", true), "");
+    }
 }

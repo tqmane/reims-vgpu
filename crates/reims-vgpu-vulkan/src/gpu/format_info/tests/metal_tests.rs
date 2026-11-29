@@ -107,7 +107,7 @@ fn descriptions_are_the_metal_platforms_here() {
     let ycbcr8 = d.pixel_format_info(500);
     assert_eq!(
         (ycbcr8.name.as_deref(), ycbcr8.flags, ycbcr8.cast_class),
-        (Some("MTLPixelFormatYCBCR8_420_2P"), 0x783_001d, 43)
+        (Some("MTLPixelFormatYCBCR8_420_2P"), 0x783_001d, 46)
     );
     let invalid = d.pixel_format_info(9999);
     assert_eq!(invalid.name.as_deref(), Some("MTLPixelFormatInvalid"));

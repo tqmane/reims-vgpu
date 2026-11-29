@@ -1,15 +1,22 @@
 //! A display's own window ([`DisplayConfig::window`](crate::DisplayConfig::window)): the tee that
 //! tells the window what the guest does, the link that closes it with the display's last
 //! reference, the modes and density a display matching its host screen offers, and the sink that
-//! draws the display's current frame into the window's drawable: on macOS, `metal::MetalSink` on
-//! the product's platform, and on the Vulkan platform (feature `vulkan`) `vulkan::VulkanSink`,
-//! which has Metal copy each frame the runtime draws into the drawable; on Linux, on the Vulkan
-//! platform, `vulkan::SwapchainSink`, which draws each frame into the window's swapchain.
+//! draws the display's current frame into the window: on macOS, on the product's platform,
+//! `metal::MetalSink`, into each drawable the window's render thread takes of its layer; on the
+//! Vulkan platform (feature `vulkan`), on either OS, `vulkan::SwapchainSink`, into the window's
+//! swapchain (on macOS one over the window's `CAMetalLayer`, whose images are its drawables).
 //!
 //! **What the guest sees.** A window display has all five display callbacks, whatever the host
 //! gives ([`tee`]): the guest reads a cursor glyph size limit of 256 and both cursor handler
 //! bits. Each callback tells the window first, then calls the host's where the host gave one.
 //! Without a window, nothing here runs and the display is as the config says.
+//!
+//! **The guest's cursor.** At each cursor doorbell the window reads the guest's cursor position
+//! through its sink ([`SinkDisplay::cursor_position`]), on the thread of the display's callbacks,
+//! through the display's core, which never ends the process: none while the guest display is
+//! paused. Where the guest moves its cursor on its own (`reims_vgpu_window`'s `handle`), each
+//! sink has the display draw it over the frame at that position, in the frame's own render pass,
+//! with the objects made before the frame's encode (`cursor`).
 //!
 //! **Lifetime: a window frame is a frame.** Nothing on the window's side holds the display: the
 //! tee's closures hold the window, and the sink holds the display weakly. A draw upgrades that
@@ -25,13 +32,14 @@
 use std::any::{Any, TypeId};
 use std::sync::{Arc, Weak};
 
-use reims_vgpu_core::display::Display as CoreDisplay;
+use reims_vgpu_core::display::{Display as CoreDisplay, DisplayCore};
 use reims_vgpu_core::platform::Platform;
 use reims_vgpu_core::platform::command::{CommandBuffer as _, CommandQueue as _};
 use reims_vgpu_core::platform::types::{MtlOrigin, MtlRegion, MtlSize};
 use reims_vgpu_core::raise::OnFault;
+use reims_vgpu_core::sync::Mutex;
 use reims_vgpu_window::policy::{self, Density, OfferedMode};
-use reims_vgpu_window::{FrameSink, HostScreen, PixelRect, Window};
+use reims_vgpu_window::{DrawnCursor, FrameSink, HostScreen, PixelRect, Window};
 
 use crate::display::{CursorGlyph, DisplayCallbacks, no_catch};
 use crate::entry;
@@ -40,7 +48,7 @@ use crate::stats::{self, DisplayStats};
 /// The host screen the window of the display on `port` opens on: on the product's platform and
 /// on the Vulkan platform (feature `vulkan`), the one `reims_vgpu_window::screens` picks from
 /// the host's screens; on the testkit's, `crate::platform::FAKE_HOST_SCREEN`; on any other,
-/// none, and a display matching its host screen offers what its config says.
+/// none. A display matching its host screen is offered modes without one too ([`host_matched`]).
 pub(crate) fn host_screen<P: Platform>(port: u64) -> Option<HostScreen> {
     if on_host_screens::<P>() {
         return reims_vgpu_window::screens::screen_for_port(port);
@@ -103,22 +111,27 @@ pub(crate) fn window_sink<P: Platform>(
 /// a 1× density; without one, the policy's modes for the screen, the first the preferred, at the
 /// screen's density. The density is that of the first mode. `None` when the policy offers no
 /// mode: the display then offers what its config says. The modes run at `refresh_hz`
-/// (`REIMS_VGPU_WINDOW_REFRESH`) where given, else at the screen's highest rate.
+/// (`REIMS_VGPU_WINDOW_REFRESH`) where given, else at the screen's rate (its current mode's).
+///
+/// With no `screen`, the chosen mode as with one, or else `policy::UNMATCHED_MODE` at 1×, at
+/// `refresh_hz` or else 60 Hz: offering none would leave the guest no mode to set (`policy`).
 pub(crate) fn host_matched(
-    screen: &HostScreen,
+    screen: Option<&HostScreen>,
     mode: Option<(u16, u16)>,
     ppi: Option<f64>,
     refresh_hz: Option<f64>,
 ) -> Option<(Vec<OfferedMode>, Density)> {
-    let modes = match mode {
-        Some(mode) => policy::modes_up_to(mode, screen, refresh_hz),
-        None => policy::offered_modes(screen, refresh_hz),
+    let modes = match (mode, screen) {
+        (Some(mode), _) => policy::modes_up_to(mode, screen, refresh_hz),
+        (None, Some(screen)) => policy::offered_modes(screen, refresh_hz),
+        (None, None) => policy::modes_up_to(policy::UNMATCHED_MODE, None, refresh_hz),
     };
     let first = modes.first()?;
     let first = (first.width, first.height);
-    let density = match mode {
-        Some(_) => policy::density_chosen(first, ppi),
-        None => policy::density(screen, first),
+    let density = match (mode, screen) {
+        (Some(_), _) => policy::density_chosen(first, ppi),
+        (None, Some(screen)) => policy::density(screen, first),
+        (None, None) => policy::density_1x(first),
     };
     Some((modes, density))
 }
@@ -134,6 +147,8 @@ pub(crate) trait GuestEvents: Send + Sync + 'static {
     fn cursor_glyph(&self, glyph: &CursorGlyph<'_>);
     /// The guest showed (`true`) or hid its cursor.
     fn cursor_show(&self, show: bool);
+    /// The guest moved its cursor, or rang the doorbell that reports its moves.
+    fn cursor_moved(&self);
 }
 
 impl GuestEvents for Window {
@@ -152,12 +167,15 @@ impl GuestEvents for Window {
     fn cursor_show(&self, show: bool) {
         Window::cursor_show(self, show);
     }
+
+    fn cursor_moved(&self) {
+        Window::cursor_moved(self);
+    }
 }
 
-/// A window display's callbacks: each of the first four tells `window`, then calls the host's
-/// in `host` where it gave one; `cursor_move` is the host's alone, and does nothing without it.
-/// All five are present, which the guest reads (module doc). The closures hold the window and
-/// the host's closures, never the display.
+/// A window display's callbacks: each tells `window`, then calls the host's in `host` where it
+/// gave one. All five are present, which the guest reads (module doc). The closures hold the
+/// window and the host's closures, never the display.
 pub(crate) fn tee<W: GuestEvents>(window: &Arc<W>, host: DisplayCallbacks) -> DisplayCallbacks {
     let DisplayCallbacks {
         mode_change,
@@ -194,7 +212,13 @@ pub(crate) fn tee<W: GuestEvents>(window: &Arc<W>, host: DisplayCallbacks) -> Di
             f(show);
         }
     });
-    let cursor_move: crate::CursorMoveFn = cursor_move.unwrap_or_else(|| Arc::new(|| {}));
+    let w = window.clone();
+    let cursor_move: crate::CursorMoveFn = Arc::new(move || {
+        w.cursor_moved();
+        if let Some(f) = &cursor_move {
+            f();
+        }
+    });
     DisplayCallbacks {
         mode_change: Some(mode_change),
         new_frame: Some(new_frame),
@@ -232,8 +256,9 @@ impl Drop for WindowLink {
 
 /// What a window sink draws from: the display, held weakly, and the process's frame queue for its
 /// device, whose command buffers the sink's frames are encoded in. Neither keeps the display
-/// alive (module doc). Every sink draws through it, each frame a [`WindowFrame`], and each frame
-/// it commits counts as a window frame in the display's statistics, where they are on
+/// alive (module doc). Every sink draws through it, each frame a [`WindowFrame`], with the
+/// guest's cursor over it where the window draws it ([`cursor::CursorPass`]), and each frame it
+/// commits counts as a window frame in the display's statistics, where they are on
 /// ([`crate::stats`]).
 #[cfg_attr(
     not(any(target_os = "macos", feature = "vulkan")),
@@ -242,10 +267,14 @@ impl Drop for WindowLink {
 pub(crate) struct SinkDisplay<P: Platform> {
     /// The display, held only for a draw.
     display: Weak<CoreDisplay<P>>,
+    /// Its core, which the guest's cursor position is read through.
+    core: Weak<DisplayCore<P>>,
     /// The frame queue.
     queue: P::CommandQueue,
     /// The display's statistics, where they are on.
     stats: Option<Arc<DisplayStats>>,
+    /// What draws the guest's cursor over a frame; only the window's render thread draws.
+    cursor: Mutex<cursor::CursorPass<P>>,
 }
 
 /// One window frame, as a sink draws it: the steps in which the sinks differ, which
@@ -269,13 +298,36 @@ pub(crate) trait WindowFrame<P: Platform> {
     expect(dead_code, reason = "only the Metal and Vulkan platforms' sinks draw")
 )]
 impl<P: Platform> SinkDisplay<P> {
-    /// `display`, drawn in command buffers of `queue`, the frame queue of its device.
-    pub(crate) fn new(display: Weak<CoreDisplay<P>>, queue: P::CommandQueue) -> SinkDisplay<P> {
+    /// `display`, drawn in command buffers of `queue`, the frame queue of its device, the
+    /// guest's cursor glyph in textures `own_texture` makes ([`cursor::OwnTexture`]). Its maker
+    /// holds the display, just made, so the upgrade that reaches its core is never its last
+    /// release.
+    pub(crate) fn new(
+        display: Weak<CoreDisplay<P>>,
+        queue: P::CommandQueue,
+        own_texture: cursor::OwnTexture<P>,
+    ) -> SinkDisplay<P> {
+        let core = display
+            .upgrade()
+            .map_or_else(Weak::new, |d| Arc::downgrade(d.core()));
         SinkDisplay {
             stats: stats::of_display(&display),
             display,
+            core,
             queue,
+            cursor: Mutex::new(cursor::CursorPass::new(own_texture)),
         }
+    }
+
+    /// The guest's cursor position, in its mode's pixels, as the display reads it now
+    /// ([`DisplayCore::guest_cursor_position`]): what the sinks answer
+    /// [`FrameSink::guest_cursor_position`] with. Asked on the thread of the display's callbacks,
+    /// where the block that runs one holds the core, so the core's upgrade here is never its last
+    /// release, and never the display's end, which its own reference runs. `None` once the core
+    /// has gone.
+    pub(crate) fn cursor_position(&self) -> Option<(u16, u16)> {
+        let at = self.core.upgrade()?.guest_cursor_position()?;
+        Some((at.x, at.y))
     }
 
     /// The display's statistics, where they are on: a sink that measures its frames' GPU time
@@ -291,10 +343,12 @@ impl<P: Platform> SinkDisplay<P> {
         self.stats.as_ref()
     }
 
-    /// Draws `frame`: the display's current frame over `region` into its texture, in a new
-    /// command buffer of the frame queue, which is committed after `frame` has seen it. In order:
-    /// the display's upgrade, the command buffer, [`WindowFrame::texture`], the encode,
-    /// [`WindowFrame::encoded`] and the commit: `true` once committed. `false`, with nothing
+    /// Draws `frame`: the display's current frame over `region` into its texture, with `cursor`
+    /// over it, in a new command buffer of the frame queue, which is committed after `frame` has
+    /// seen it. In order: the display's upgrade, the command buffer, [`WindowFrame::texture`], the
+    /// cursor's objects ([`cursor::CursorPass::prepare`]), the encode, with the cursor drawn in
+    /// the display's pass ([`cursor::Prepared::draw`]), [`WindowFrame::encoded`] and the commit:
+    /// `true` once committed. `false`, with nothing
     /// committed, when the display has ended, when the frame queue gives no command buffer, when
     /// the frame has no texture, or when the display refuses the encode (a texture on another
     /// device, or one it cannot render into). A command buffer not committed goes with nothing
@@ -303,12 +357,17 @@ impl<P: Platform> SinkDisplay<P> {
     /// The display is held from its upgrade to the commit, and the encode's completion handler
     /// holds it on until the frame completes. So when the host has released the display in the
     /// meantime, this draw's release, inside this entry, may be the display's end.
-    pub(crate) fn encode(&self, region: PixelRect, frame: impl WindowFrame<P>) -> bool {
+    pub(crate) fn encode(
+        &self,
+        region: PixelRect,
+        cursor: Option<&DrawnCursor>,
+        frame: impl WindowFrame<P>,
+    ) -> bool {
         entry::run(|_| {
             let Some(display) = self.display.upgrade() else {
                 return false;
             };
-            let committed = self.commit_frame(&display, region, frame);
+            let committed = self.commit_frame(&display, region, cursor, frame);
             drop(display);
             committed
         })
@@ -319,6 +378,7 @@ impl<P: Platform> SinkDisplay<P> {
         &self,
         display: &CoreDisplay<P>,
         region: PixelRect,
+        cursor: Option<&DrawnCursor>,
         mut frame: impl WindowFrame<P>,
     ) -> bool {
         let Some(command_buffer) = no_catch(self.queue.command_buffer(OnFault::Die)) else {
@@ -327,11 +387,19 @@ impl<P: Platform> SinkDisplay<P> {
         let Some(texture) = frame.texture() else {
             return false;
         };
-        let region = MtlRegion::new(
+        let cursor = cursor.and_then(|c| self.cursor.lock().prepare(display, texture, region, c));
+        let frame_region = MtlRegion::new(
             MtlOrigin::new(region.x, region.y, 0),
             MtlSize::new(region.width, region.height, 1),
         );
-        if !no_catch(display.encode_current_frame(&command_buffer, texture, region)) {
+        let overlay = cursor.as_ref().map(cursor::Prepared::draw);
+        let encoded = display.encode_current_frame_with(
+            &command_buffer,
+            texture,
+            frame_region,
+            overlay.as_ref(),
+        );
+        if !no_catch(encoded) {
             return false;
         }
         frame.encoded(&command_buffer);
@@ -343,6 +411,11 @@ impl<P: Platform> SinkDisplay<P> {
     }
 }
 
+#[cfg_attr(
+    not(any(target_os = "macos", feature = "vulkan")),
+    expect(dead_code, reason = "only the Metal and Vulkan platforms' sinks draw")
+)]
+mod cursor;
 #[cfg(target_os = "macos")]
 mod metal;
 #[cfg(test)]

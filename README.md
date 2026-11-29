@@ -12,13 +12,13 @@ nothing to install in the guest.
 Alongside the GPU, we ship a QEMU build that uses it, and `reims-ctl`, a small tool that creates
 and runs macOS VMs for you.
 
-![reims-vgpu running an arm64 macOS 13 Ventura guest desktop on an Apple Silicon host](assets/readme/reims-vgpu-macos-arm64-desktop.png)
+![reims-vgpu running an arm64 macOS 26 Tahoe guest desktop on an Apple Silicon host](assets/readme/reims-vgpu-macos-arm64-desktop.png)
 
-*arm64 macOS 13 Ventura guest on an Apple Silicon host.*
+*arm64 macOS 26 Tahoe guest on an Apple Silicon host.*
 
-![reims-vgpu running an x86_64 macOS 13 Ventura guest desktop on a Linux host](assets/readme/reims-vgpu-macos-x86-desktop.png)
+![reims-vgpu running an x86_64 macOS 26 Tahoe guest desktop on a Linux host](assets/readme/reims-vgpu-macos-x86-desktop.png)
 
-*x86_64 macOS 13 Ventura guest on a Linux host.*
+*x86_64 macOS 26 Tahoe guest on a Linux host.*
 
 ## Getting started
 
@@ -69,14 +69,16 @@ pins, and Cargo fetches metal2vulkan from its public repository, at the commit t
 ### x86-64 guest on Linux (KVM)
 
 1. **Host prep.** You need KVM (`/dev/kvm`) and a Vulkan driver; `reims-ctl gpus` lists the GPUs a
-   VM can be given. The library's views of guest memory take a kernel mapping for each run of
-   guest pages, so raise `vm.max_map_count`: `sudo sysctl -w vm.max_map_count=2097152` covers a
-   guest of up to 30 GiB, and a file in `/etc/sysctl.d` keeps it. `scripts/install-ctl.sh` and
-   `reims-ctl` warn when it is too low.
+   VM can be given. The guest's memory reaches the GPU through `/dev/udmabuf`, whatever your GPU,
+   so you need to be able to open it: without it the guest can crash at higher resolutions, at 4K
+   even at its desktop. That means being in the group that owns it (usually `kvm`, the same group
+   as `/dev/kvm`); a desktop session may let you open it anyway, but a VM started over ssh needs
+   the group. `scripts/install-ctl.sh` offers to add you, and `reims-ctl` warns when you can't.
 
-   On an AMD GPU, the guest's memory reaches the GPU through `/dev/udmabuf`, so you need to be in
-   the group that owns it (`kvm` on Ubuntu, the same group as `/dev/kvm`). `reims-ctl` warns when a
-   VM on an AMD GPU can't open it.
+   On an NVIDIA GPU, raising `vm.max_map_count` makes things faster: past a point the GPU gets
+   copies of the guest's memory instead of the memory itself. `reims-ctl doctor` and the
+   installer tell you the value that avoids the copies, if yours is lower. It's optional: the
+   guest works at your distribution's default.
 
 2. **Create a VM.** Run `reims-ctl`, press `n`, pick a macOS version and press Ctrl-S. It downloads
    the installer from Apple and makes the VM's OpenCore image and disk; then press `s` to start it.
@@ -99,23 +101,28 @@ pins, and Cargo fetches metal2vulkan from its public repository, at the commit t
    its Mac identity. `--installer` takes an installer of your own.
 
 3. **Set Metal's error mode in the guest**, once. Without it, macOS's icon service crashes as soon
-   as it starts, and a fresh install never gets past its wallpaper: no menu bar, no Dock. Since
-   there's no desktop yet, you set it from macOS Recovery:
+   as it starts, and a fresh install never gets a working desktop: either it stays on its
+   wallpaper with no menu bar and no Dock, or it comes up gray, with a menu bar but no Dock. Since
+   you can't count on a desktop yet, you set it from macOS Recovery:
 
-   1. Start the VM, and pick the Recovery entry in OpenCore's picker before it boots macOS (it
+   1. Turn on the VM's boot selection, so that OpenCore shows its picker: in reims-ctl, press
+      `e` on the VM, switch **Boot selection** on and save (or run
+      `reims-ctl update-opencore NAME --boot-selection`). It's off by default, and then the VM
+      boots straight into macOS.
+   2. Start the VM, and pick the Recovery entry in OpenCore's picker before it boots macOS (it
       waits 5 seconds; any arrow key stops the countdown, and Space shows the entry if it's
       hidden).
-   2. In Recovery, open Utilities > Terminal and type:
+   3. In Recovery, open Utilities > Terminal and type this as one line:
 
       ```sh
-      cd /Volumes/*Data/Library/Preferences
-      defaults write "$PWD/.GlobalPreferences" METAL_ERROR_MODE -int 5
-      chmod 644 .GlobalPreferences.plist
-      reboot
+      cd /Volumes/*Data/Library/Preferences && defaults write "$PWD/.GlobalPreferences" METAL_ERROR_MODE -int 5 && chmod 644 .GlobalPreferences.plist && reboot
       ```
 
-      Don't skip the `chmod`: without it, macOS can't read the setting.
-   3. Pick macOS in the picker. The desktop should come up.
+      The VM restarts only if every step worked. If it doesn't, read the error: the setting
+      wasn't saved, and macOS will keep crashing until it is. Don't drop the `chmod`: without it,
+      macOS can't read the setting.
+   4. Pick macOS in the picker. The desktop should come up. You can turn the boot selection off
+      again the same way.
 
    If you already have a desktop, run this in its Terminal instead, then restart:
 
@@ -162,12 +169,13 @@ reims-ctl update --channel development   # switch to the development branch firs
 `reims-ctl help` lists every command; every option takes `--name value` or `--name=value`. A running
 VM keeps the QEMU it started with across an update.
 
-### The window takes your keyboard shortcuts
+### The window takes your keyboard shortcuts and your mouse
 
 Each guest display opens in a window the library owns (`crates/reims-vgpu-window`). **Click into the
-guest's picture to capture the keyboard:** shortcuts and system keys then go to the guest instead
-of the host. Keys reach the guest by position, so the guest's own layout applies, and on Linux the
-Super key is the guest's ⌘.
+guest's picture to capture the keyboard and the mouse:** shortcuts and system keys then go to the
+guest instead of the host, and the pointer stays inside the picture until you release it, so you
+can throw it at the guest's corners and edges without landing on another window. Keys reach the
+guest by position, so the guest's own layout applies, and on Linux the Super key is the guest's ⌘.
 
 | Host | While captured | Release |
 |---|---|---|
@@ -175,9 +183,9 @@ Super key is the guest's ⌘.
 | Linux (SDL3's window, on Wayland or X11) | the whole keyboard, which the window grabs, so the compositor's shortcuts (Super, Alt+Tab) reach the guest | **Ctrl+Alt+Super** together |
 
 The title says when input is captured and how to release it. Losing focus releases capture too,
-and gives the host back its system keys. Uncaptured, ⌘ shortcuts drive the host's menu on a Mac.
-Losing focus, releasing capture or closing the window sends a key-up for every key still down, so
-nothing sticks. Closing a window powers the VM off.
+and gives the host back its system keys and its pointer. Uncaptured, ⌘ shortcuts drive the host's
+menu on a Mac. Losing focus, releasing capture or closing the window sends a key-up for every key
+still down, so nothing sticks. Closing a window powers the VM off.
 
 Fn/Globe does not reach the guest (QEMU's USB keyboard cannot carry it), and there is no HDR output.
 [`crates/reims-vgpu-window/features.md`](crates/reims-vgpu-window/features.md) lists everything the
@@ -211,11 +219,12 @@ set. [docs/api.md](docs/api.md) section 2 lists every setting and variable,
 |---|---|---|---|---|---|
 | **x86-64 macOS / Linux Vulkan** | x86-64 Linux (KVM) | x86-64 macOS | `q35` through OpenCore, PCI `apple-gfx-pci` (`106b:eeee`) with its option ROM | **Vulkan** through metal2vulkan | `reims-ctl` |
 | **arm64 macOS / macOS Metal** | Apple silicon Mac (HVF) | arm64 macOS | `vmapple`, MMIO `apple-gfx-mmio` | **Metal** | `reims-ctl`, or `make vm` |
-| **arm64 macOS / macOS Vulkan** | Apple silicon Mac (HVF) | arm64 macOS | `vmapple`, MMIO `apple-gfx-mmio` | **Vulkan** through metal2vulkan, on MoltenVK | QEMU configured on `cargo xtask dist --platform vulkan`'s tree |
+| **arm64 macOS / macOS Vulkan** | Apple silicon Mac (HVF) | arm64 macOS | `vmapple`, MMIO `apple-gfx-mmio` | **Vulkan** through metal2vulkan, on MoltenVK | `reims-ctl`, installed with `GPU_ARM=vulkan scripts/install-ctl.sh` |
 
 On a Mac, Metal is the product and the default, and `reims-ctl` runs on it. The Vulkan platform
 builds there too, into `target/dist-vulkan`, so the smoke, the suite and a QEMU configured on that
-tree can run on it beside the Metal one.
+tree can run on it beside the Metal one. `GPU_ARM=vulkan scripts/install-ctl.sh` installs
+`reims-ctl`'s QEMU on it, and `GPU_ARM=metal` goes back.
 
 - The library: `crates/`. Core holds all behavior, generic over its platform; beside it are the
   Metal and Vulkan platforms, a display's window, the Rust API and the C API
@@ -237,7 +246,8 @@ host side Apple ships as `ParavirtualizedGraphics.framework`. reims-vgpu replace
 It takes the guest's GPU command stream and runs it on Metal on a Mac, or on Vulkan on Linux
 through [`metal2vulkan`](https://github.com/steelbrain/metal2vulkan), and can draw each guest
 display into a window of its own. QEMU's `apple-gfx` devices link it, on a Mac as on Linux. There
-is no custom macOS kext and no guest driver to install.
+is no guest driver to install. On x86-64, the OpenCore image reims-util makes carries one small
+kext, ReimsVgpu.kext, which has macOS 26's driver use the GPU as its arm64 build does.
 
 The guest drivers were written against Apple's framework, so what the guest and the host observe is
 the contract: API results and refusals, host callbacks and their order, guest memory, MMIO reads,
@@ -272,14 +282,16 @@ the following.
   (`firmware/`) that `cargo xtask dist` builds with Xcode's clang.
 - For the QEMU targets: the `vendor/qemu` submodule (`git submodule update --init vendor/qemu`) and
   QEMU's build dependencies (Homebrew's `meson`, `ninja`, `pkg-config`, `glib`, `pixman` and so
-  on).
+  on), with Homebrew's `gnutls`, which gives QEMU the AES that `vmapple`'s AES engine needs:
+  `make qemu` configures QEMU with `--enable-gnutls`, and stops where it is missing.
 
 The suite's host-dependent expected files are recorded on an Apple M3 Max with a 40-core GPU, macOS
-build 25G229.
+27.0.1 (build 26A434).
 
 On x86-64 Linux the library builds on the Vulkan platform alone, with no Mac and no Xcode. It needs
 the toolchain above (cargo fetches metal2vulkan at the commit the workspace's `Cargo.toml` names),
-CMake and a C compiler for SDL3, which the build compiles from its pinned source, and, for
+CMake and a C compiler for SDL3, which the build compiles from its pinned source, `make` for
+jemalloc, the allocator the library uses, which the build also compiles, and, for
 `cargo xtask dist`, clang, lld and binutils.
 
 ### Building
@@ -298,6 +310,11 @@ make clean        # remove build/
 The Makefile's header describes every target and its variables. `make` runs `cargo`, which you can
 drive directly. [docs/development.md](docs/development.md) has the repository's layout, its tests,
 the crates, `cargo xtask` and the build profiles and features.
+
+If you have [kache](https://github.com/kunobi-ninja/kache) installed, run
+`. scripts/internal/dev-env.sh` before cargo and your builds go through it, so a new worktree reuses
+what other worktrees on your machine already compiled. It's optional: without kache, builds are
+cargo's own. See "Building through kache" in docs/development.md for the setup.
 
 On Linux, `cargo xtask dist` builds the library on the Vulkan platform into `target/dist-vulkan`.
 The Vulkan platform's shaders are metallibs, which only Apple's compiler makes. A Mac compiles its

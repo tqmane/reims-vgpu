@@ -15,9 +15,10 @@
 //! is the process's.
 //!
 //! **A native relay** writes the runtime's line for the kind's first occurrence, as a relayed
-//! kind's, and counts every occurrence ([`counts`]): the runtime announces each kind of
-//! [`DIES`](super::DIES) at every occurrence (`announce_each`). Each kind stays on the list of
-//! differences to bring to Metal's answer; the count is how often a run met it.
+//! kind's, and counts each occurrence the runtime announces ([`counts`]): every occurrence of
+//! each kind of [`DIES`](super::DIES) in strict and census mode, and elsewhere its first on each
+//! device (`announce_each`, `crate::platform`'s `announced_each`). Each kind stays on the list of
+//! differences to bring to Metal's answer; the count is how often a run met it, as announced.
 
 use std::sync::atomic::{AtomicU8, AtomicU64, Ordering};
 
@@ -35,11 +36,11 @@ pub struct NativeRelay {
 
 /// The kinds of [`DIES`](super::DIES) a native device relays, each with its ground.
 ///
-/// The first eight are relayed on the rule for native devices: as close to the Mac GPUs as the
+/// The first seven are relayed on the rule for native devices: as close to the Mac GPUs as the
 /// hardware allows; a difference the hardware itself forces is logged as a typed
 /// degradation, relayed once per kind and counted, with no interpreter-level fallback for
 /// differences in the tenth decimal. Each is here on a fact of the device that its ground states:
-/// the device's own interpolation, level arithmetic, denormal reads, reduction order, float
+/// the device's own interpolation, level arithmetic, reduction order, float
 /// controls, evaluation position, reconvergence or memory granularity. The rest are the device's
 /// maths and sampling, as a class of their own (below). "Not built", "not measured" and "a
 /// guest or a suite case reaches it" are no grounds: a kind neither covers, whose exact form the
@@ -48,7 +49,7 @@ pub struct NativeRelay {
 /// answer. Each relayed kind stays a difference to bring to Metal's answer, its magnitude for the
 /// runtime team to confirm; one found visible is fixed toward Metal's answer, not relayed.
 ///
-/// `DeviceInterpolation`, `GradFromBias` and `DeviceTexelDenormals` differ in texel values
+/// `DeviceInterpolation` and `GradFromBias` differ in texel values
 /// alone, never in control flow, memory addresses or numbering. Their counts are a census-mode run
 /// of 2026-10-10 on an RTX 5080 Laptop GPU (macOS 13, 15 and
 /// 26 booted to an idle desktop, and macOS 14 and 12 through the built-in app sweep, with no
@@ -59,7 +60,7 @@ pub struct NativeRelay {
 /// gpuAddresses than on Metal. It never differs in texels, nor in the range of Metal's space a
 /// texture of its own memory takes.
 ///
-/// Of those eight, the last four are the precision notes of a pipeline's stage whose arithmetic
+/// Of those seven, the last four are the precision notes of a pipeline's stage whose arithmetic
 /// or ordering can give other bits than Metal's, as the runtime's documentation of each says: a
 /// note whose difference is the device's rounding, evaluation position or reduction order, or the
 /// lanes its driver runs together after divergence, is logged, not a death.
@@ -71,17 +72,20 @@ pub struct NativeRelay {
 /// else that the runtime records it: `F16FmaDoubleRounding` and `F16IntConvDoubleRounding`,
 /// `DeviceArithmetic` and `DeviceDenormals` (maths); `FloatSampleFilter`, `HalfSampleFilter`,
 /// `CubeGradientFootprint`, `CompressedTexelDecode`, `ViewBaseTexelOffset`, `SrgbTexelDecode`,
-/// `BicubicFilterArithmetic` and `HalfTexelConversion` (sampling). Then the notes of the
-/// runtime's native defaults off Apple's GPUs, whose exact forms are the device policy's opt-ins
-/// this platform takes only where `REIMS_VGPU_EXACT` names them, each with the bound the runtime
-/// records: `NativeTranscendentals`,
-/// `NativeDivision`, `NativeFma`, `NativeNanEncoding`, `NativeMinMax`, `NativeDot`, `NativeMix`,
-/// `NativeHalfConversion` and `NativeHalfQuantize` (maths); `DeviceSampling` and
-/// `DeviceTexelConversion` (sampling). A device that runs on Metal (MoltenVK) is an Apple GPU,
-/// where each still dies.
+/// `BicubicFilterArithmetic`, `HalfTexelConversion` and `DeviceSampleLevel` (sampling). Then the
+/// notes of the device's own answers off Apple's GPUs, which the runtime gives in place of Metal's,
+/// each with the bound the runtime records: `NativeTranscendentals`, `NativeDivision`, `NativeFma`,
+/// `NativeNanEncoding`, `NativeMinMax`, `NativeDot`, `NativeMix`, `NativeHalfConversion` and
+/// `NativeHalfQuantize` (maths); `DeviceSampling`, `DeviceTexelConversion` and
+/// `DecodedTexelPrecision` (sampling); `DeviceRoundedResolve` (the device's rounding of a resolve's
+/// average); `DevicePackConversion` (its conversions of packed normalized values),
+/// `DeviceVertexConversion` (its vertex input's conversion of a normalized attribute) and
+/// `DeviceAlphaCoverage` (its alpha to coverage). A device that runs on Metal (MoltenVK) is an
+/// Apple GPU, where each still dies.
 ///
 /// These die here, as on MoltenVK, as no class covers them: blending, storage, tessellation,
-/// depth and layout are neither maths nor sampling.
+/// depth, layout, a pass's tile store and when a command buffer is seen complete are neither
+/// maths nor sampling.
 /// - those whose exact form the hardware allows, built or not: `BlendedWriteRounding` (a blended
 ///   float write to a half-float channel under `textureWriteRoundingMode` 2, whose exact form is
 ///   the blend in the function under the pixel interlock) and `RotatedBlendRounding` (a blend
@@ -95,7 +99,7 @@ pub struct NativeRelay {
 ///   device's maths and sampling does not name it;
 /// - `TessellationFactorScale`, whose rule on Metal is not read (whether Metal's fractional
 ///   partitions take a scaled factor in `float` or rounded up to `half`): tessellation, not maths;
-/// - three precision notes no fact of the device decides. `TessellationFactorInstance` (the
+/// - four precision notes no fact of the device decides. `TessellationFactorInstance` (the
 ///   factors of a draw with a base instance past 0 read at an offset counted from it, where
 ///   Metal's count is not read) and `Fp8Value` (an 8-bit float's integer conversion from the
 ///   format's value, where Metal on an Apple M3 answers the carrier byte's integer) are other
@@ -103,26 +107,30 @@ pub struct NativeRelay {
 ///   `QuadsCountedBeforeDiscard` (a simdgroup operation other than a quad one before a discard,
 ///   in a shape where Apple's compiler's placement of it is not known, whose lanes include the
 ///   quads the discard drops) differs from Metal's where Apple's compiler moves the operation past
-///   the discard: where that compiler places it decides the answer, not the device.
-pub const NATIVE_RELAYED: [NativeRelay; 31] = [
+///   the discard: where that compiler places it decides the answer, not the device. So does
+///   `UnmeasuredGroupSpeculation` (a quad or simdgroup operation in a branch arm of a shape no
+///   probe says Metal's backend speculates, kept over the AIR's lanes): where that backend
+///   speculates decides the answer;
+/// - `AttachmentReadInPlace`, a draw's access to an attachment's memory inside its render pass
+///   instance other than as an attachment, where the runtime serves no copy or snapshot: its
+///   exact form, the copy or snapshot a sampled slot's binding reads, the hardware allows.
+pub const NATIVE_RELAYED: [NativeRelay; 36] = [
     NativeRelay {
         kind: rt::Degradation::DeviceInterpolation,
-        ground: "a fragment function's interpolated input: NVIDIA's driver rounds an interpolated \
-                 value that is exactly representable one f32 ulp toward zero where Metal gives it \
-                 exactly (the runtime's note). Announced at the first draw of any interpolated \
-                 fragment function, so every guest's first present died of it",
+        ground: "a fragment function's interpolated input, on every device but MoltenVK, where \
+                 Metal interpolates (the runtime's note): Vulkan states no precision for \
+                 interpolation, and against an M3 Max under macOS 27.0.1, 31% to 45% of the \
+                 lanes RADV, ANV, lavapipe and NVIDIA's driver interpolated were Metal's bit for \
+                 bit, the rest up to 1.2e-4 apart on a Radeon 780M, 7.6e-5 on an Iris Xe, \
+                 1.5e-4 on an RTX 5080 and 3090, and 3e-4 on lavapipe, which snaps vertices \
+                 otherwise. Announced at the first draw of any interpolated fragment function, \
+                 so every guest's first present died of it",
     },
     NativeRelay {
         kind: rt::Degradation::GradFromBias,
         ground: "a biased sample emulated with gradients: the device's level arithmetic and \
                  `exp2` may pick another level or anisotropic footprint than Metal's (the \
                  runtime's note). Census: 1220, 175 and 102 occurrences on macOS 13, 15 and 26",
-    },
-    NativeRelay {
-        kind: rt::Degradation::DeviceTexelDenormals,
-        ground: "a denormal 32-bit float texel, which Metal's sample and gather hand back as \
-                 it is, the device's gather may read as zero (the runtime's note). Census: 7 \
-                 occurrences on macOS 26, none on 13 and 15",
     },
     NativeRelay {
         kind: rt::Degradation::HeapTextureLargerThanMetal,
@@ -157,7 +165,10 @@ pub const NATIVE_RELAYED: [NativeRelay; 31] = [
                  evaluates at the pixel's centre, which the device evaluates at a position \
                  within the fragment Vulkan leaves to the implementation (the runtime's D212 \
                  note): `[[position]]`'s z or w, a centre-sampled or centroid varying, \
-                 `[[point_coord]]` or `[[barycentric_coord]]`",
+                 `[[point_coord]]` or `[[barycentric_coord]]`; or one that runs per sample \
+                 under sample shading reads one of them but a centre-sampled varying, which \
+                 Vulkan evaluates for its sample where Metal reads it as the pixel's; each \
+                 within its change over half the pixel's diagonal",
     },
     NativeRelay {
         kind: rt::Degradation::ImplementationDefinedReconvergence,
@@ -214,9 +225,14 @@ pub const NATIVE_RELAYED: [NativeRelay; 31] = [
     NativeRelay {
         kind: rt::Degradation::CubeGradientFootprint,
         ground: "class (e), owner 2026-10-11: the device's sampling. A cube sample's level and \
-                 footprint from its gradients, where Apple's combination of the two gradient \
-                 components and its minification threshold is not identified; the runtime \
-                 records the device's bound",
+                 anisotropic filter from the gradients the runtime hands the device, Metal's \
+                 footprint under macOS 27 (the face's two tangent components, an isotropic \
+                 sampler's combined by Metal's length rule): the device takes its own logarithm \
+                 of the footprint, where Metal's piecewise-linear one minifies only past \
+                 1 + 3/2048 and blends levels in 256ths, and filters an anisotropic footprint \
+                 with its own taps and weights; an implicit-level cube sample's level is the \
+                 device's, where Metal's rule is not measured. The runtime records the device's \
+                 bound",
     },
     NativeRelay {
         kind: rt::Degradation::CompressedTexelDecode,
@@ -254,9 +270,18 @@ pub const NATIVE_RELAYED: [NativeRelay; 31] = [
                  its grid first: one `half` unit apart; the runtime records the device's bound",
     },
     NativeRelay {
+        kind: rt::Degradation::DeviceSampleLevel,
+        ground: "class (e), owner 2026-10-11: the device's sampling. A sample whose level the \
+                 device's level arithmetic chooses, an LOD query's among them: Vulkan's level of detail may \
+                 approximate its scale factor, and a nearest mip filter reads ceil(lambda + 1/2) \
+                 - 1 where Metal rounds the level to half and truncates its fraction onto \
+                 sixty-fourths, so near a boundary the sample may read another level or filter \
+                 than Metal's; the runtime records the device's bound",
+    },
+    NativeRelay {
         kind: rt::Degradation::NativeTranscendentals,
-        ground: "class (e), owner 2026-10-11: the device's maths, the runtime's default off \
-                 Apple's GPUs (`FloatMathsPolicy::Native`). A math-library call the device's \
+        ground: "class (e), owner 2026-10-11: the device's maths, the device's own answer \
+                 off Apple's GPUs. A math-library call the device's \
                  `GLSL.std.450` instruction answers, within Vulkan's precision table: `Exp2` and \
                  `Exp` 3 + 2|x| ulp, `Log2` and `Log` 3 ulp (2^-21 absolute in [0.5, 2]), \
                  `InverseSqrt` 2 ulp, `Sin` and `Cos` 2^-11 absolute in [-pi, pi], the inverse \
@@ -308,8 +333,8 @@ pub const NATIVE_RELAYED: [NativeRelay; 31] = [
     },
     NativeRelay {
         kind: rt::Degradation::NativeHalfConversion,
-        ground: "class (e), owner 2026-10-11: the device's maths, the runtime's default off \
-                 Apple's GPUs (`HalfRoundingPolicy::Native`). A `half` result rounded by the \
+        ground: "class (e), owner 2026-10-11: the device's maths, the device's own answer \
+                 off Apple's GPUs. A `half` result rounded by the \
                  device's own conversion to 16 bits: within one unit in its last place, toward \
                  zero on some devices (65504 from 65520 up where Metal answers infinity), a \
                  result below 2^-14 the zero of its sign where the device flushes, and a NaN's \
@@ -325,21 +350,68 @@ pub const NATIVE_RELAYED: [NativeRelay; 31] = [
     },
     NativeRelay {
         kind: rt::Degradation::DeviceSampling,
-        ground: "class (e), owner 2026-10-11: the device's sampling, the runtime's default off \
-                 Apple's GPUs (`SamplingPolicy::NativeDevice`). Samples, gathers and comparisons \
+        ground: "class (e), owner 2026-10-11: the device's sampling, the device's own answer \
+                 off Apple's GPUs. Samples, gathers and comparisons \
                  the device's sampler answers: measured against an Apple M4, a linear filter \
                  within 0.919 of a code of Metal's on NVIDIA 615.71.09, 0.548 on RADV, 0.918 on \
                  ANV and 1.0 on lavapipe, an sRGB texture's within 1.832, 0.764, 0.912 and \
                  0.781, and a nearest sample's texel Metal's neighbour at 0.1% of coordinates \
-                 at most (the runtime's D906); the runtime records the rest",
+                 at most (the runtime's D906); a two-plane YCbCr texture's linear filter \
+                 within 1.18 codes of Metal's sum on an RTX 3090, \
+                 0.88 on RADV and 1.06 on ANV; the runtime records the rest",
     },
     NativeRelay {
         kind: rt::Degradation::DeviceTexelConversion,
-        ground: "class (e), owner 2026-10-11: the device's sampling, the runtime's default off \
-                 Apple's GPUs (`TexelConversionPolicy::Device`). A texel's codes converted by the \
+        ground: "class (e), owner 2026-10-11: the device's sampling, the device's own answer \
+                 off Apple's GPUs. A texel's codes converted by the \
                  device: an 8- or 16-bit normalized code within one `f32` ulp of Metal's, a 5- or \
                  6-bit channel within 0.18 of a code, and a half-float or small-float NaN in the \
                  device's encoding (the runtime's D905)",
+    },
+    NativeRelay {
+        kind: rt::Degradation::DecodedTexelPrecision,
+        ground: "class (e): the device's own answer off Apple's GPUs, for a texture of a format the device lacks \
+                 held in a carrier, whose reads, samples and gathers read a decoded twin of \
+                 compact codes: an ASTC LDR channel the 8-bit code nearest Metal's 12-bit \
+                 value, at most 1/510 off it, and an EAC 11-bit channel the 16-bit normalized \
+                 code nearest Metal's 11-bit value, at most half a 16-bit step off it (the \
+                 runtime's record of the bound)",
+    },
+    NativeRelay {
+        kind: rt::Degradation::DeviceRoundedResolve,
+        ground: "class (e): the device's own rounding of an average, the device's own answer \
+                 off Apple's GPUs, for a pass's resolve of a multisampled \
+                 colour attachment by the device's `AVERAGE`: a resolved channel up to one code \
+                 off Metal's (an sRGB one two) near a rounding boundary, a float channel off in \
+                 its last bits, and wholly where a sample is a NaN or an infinity, measured at 2 \
+                 and 4 samples on RADV, ANV, NVIDIA and lavapipe, each rounding an 8-bit unorm \
+                 tie down",
+    },
+    NativeRelay {
+        kind: rt::Degradation::DevicePackConversion,
+        ground: "class (e): the device's maths, for a conversion: its `GLSL.std.450` `Pack` and \
+                 `Unpack` of a normalized format, and its clamp, multiply, `RoundEven`, \
+                 reciprocal and `Pow` for the rest, where Metal rounds the exact product and \
+                 takes an sRGB colour through its twelve-bit table: a packed code within one of \
+                 Metal's, an unpacked value within 2.5 ulp of the correctly rounded quotient, an \
+                 sRGB colour within half a twelve-bit step of Metal's (the runtime's record of \
+                 the bound)",
+    },
+    NativeRelay {
+        kind: rt::Degradation::DeviceVertexConversion,
+        ground: "class (e): the device's conversion of a normalized vertex attribute's codes by \
+                 its fixed-function vertex input, as `DeviceTexelConversion` is its conversion of \
+                 a texel's: within one `f32` ulp of Metal's where measured, and lavapipe's \
+                 per-instance fetch reading the most negative signed code unclamped (the \
+                 runtime's record of the bound)",
+    },
+    NativeRelay {
+        kind: rt::Degradation::DeviceAlphaCoverage,
+        ground: "class (e): the device's alpha to coverage, which Vulkan leaves to the device: \
+                 its own algorithm where Metal covers by a 2x2 ordered dither, each pixel within \
+                 one sample of Metal's on lavapipe, unmeasured elsewhere (the runtime's record). \
+                 The runtime gives the device's answer with the note, as for its maths and \
+                 sampling, with no exact form to take",
     },
 ];
 
@@ -446,7 +518,8 @@ pub fn relayed(kind: rt::Degradation) -> bool {
     NATIVE_RELAYED.iter().any(|r| r.kind == kind)
 }
 
-/// How many times this process met each kind of [`NATIVE_RELAYED`], in its order.
+/// How many times the runtime announced each kind of [`NATIVE_RELAYED`] in this process, in its
+/// order.
 static COUNTS: [AtomicU64; NATIVE_RELAYED.len()] =
     [const { AtomicU64::new(0) }; NATIVE_RELAYED.len()];
 
@@ -456,7 +529,7 @@ pub fn count(kind: rt::Degradation) -> bool {
     count_in(&COUNTS, kind)
 }
 
-/// Each kind of [`NATIVE_RELAYED`] this process met, with how many times.
+/// Each kind of [`NATIVE_RELAYED`] this process met, with how many times the runtime announced it.
 pub fn counts() -> Vec<(rt::Degradation, u64)> {
     counts_in(&COUNTS)
 }
