@@ -139,7 +139,7 @@ use reims_vgpu_vulkan::exit_gate;
 use zerocopy::FromBytes;
 
 /// The most compile threads a device runs.
-const MAX_THREADS: usize = 4;
+const MAX_THREADS: usize = 8;
 
 /// The target of each compile's line.
 const LOG_TARGET: &str = "reims_vgpu::graphics::compile";

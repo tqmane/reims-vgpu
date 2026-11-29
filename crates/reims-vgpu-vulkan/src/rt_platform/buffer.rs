@@ -1743,6 +1743,26 @@ pub(super) fn import_pages(
         crate::answer::count_kind(IMPORTS_READ_ONLY);
         return Some(made_import(sel, codes, made, first - start, &noted));
     }
+    #[cfg(not(target_os = "linux"))]
+    if codes.made == "rt-imports-pages-view" {
+        // Without dma-bufs, textures over a HostMemory import fall back to GPU over-copies
+        // (`OverCause::HostMemory`) and trigger expensive WDDM host-pointer pins on each view.
+        // Back surface page views with a Shared Vulkan copy so textures stay in place.
+        let why = "pages view on a host without dma-bufs";
+        let made = copied(
+            device,
+            sel,
+            codes,
+            (at, len),
+            &then,
+            &why,
+            Kind::of(access),
+            |uncopied| {
+                refused_uncopied(sel, uncopied);
+            },
+        )?;
+        return Some(made_import(sel, codes, made, first - start, &noted));
+    }
     // Held from before the pages' mappings are asked about, so no fold maps them through dma-bufs
     // before rt takes their pointer, nor while rt holds it.
     let held = Held::of(at, len);
