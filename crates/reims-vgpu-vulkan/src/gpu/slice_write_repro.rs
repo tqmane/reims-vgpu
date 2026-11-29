@@ -4,19 +4,15 @@
 //! BlockWritesOnly (0x10005), at a level from its uniforms, and reads zeros where the write is
 //! dropped. The kernels are `slice_write_repro.metal`'s, hand-written.
 
-use std::sync::Arc;
-
-use reims_vgpu_core::platform::Platform;
-use reims_vgpu_core::platform::blit::{BlitCmd, BlitEncoder as _};
-use reims_vgpu_core::platform::command::{CommandBuffer as _, CommandQueue as _};
-use reims_vgpu_core::platform::compute::{ComputeCmd, ComputeEncoder as _};
-use reims_vgpu_core::platform::device::GpuDevice as _;
-use reims_vgpu_core::platform::resource::{Buffer as _, Library as _, Texture as _};
-use reims_vgpu_core::platform::types::{MtlOrigin, MtlSize, NsRange};
-use reims_vgpu_core::platform::values::TextureDesc;
-use reims_vgpu_core::raise::OnFault;
-use reims_vgpu_core::tasks::launcher::{HostSide, ServiceLink, TaskLauncher};
-use reims_vgpu_metal::MetalPlatform;
+use crate::core::platform::Platform;
+use crate::core::platform::blit::{BlitCmd, BlitEncoder as _};
+use crate::core::platform::command::{CommandBuffer as _, CommandQueue as _};
+use crate::core::platform::compute::{ComputeCmd, ComputeEncoder as _};
+use crate::core::platform::device::GpuDevice as _;
+use crate::core::platform::resource::{Buffer as _, Library as _, Texture as _};
+use crate::core::platform::types::{MtlOrigin, MtlSize, NsRange};
+use crate::core::platform::values::TextureDesc;
+use crate::core::raise::OnFault;
 
 use crate::gpu::device::tests::dev;
 use crate::platform::tests::platform;
@@ -33,24 +29,6 @@ const PRIVATE: u64 = 0x20;
 /// The written texture's side at level 0, and its levels.
 const SIDE: u64 = 64;
 const LEVELS: u64 = 3;
-
-/// A launcher no test launches through.
-struct NoLauncher;
-
-impl TaskLauncher<MetalPlatform> for NoLauncher {
-    fn launch(
-        &self,
-        _platform: &Arc<MetalPlatform>,
-        _host: Arc<dyn HostSide<MetalPlatform>>,
-    ) -> Arc<dyn ServiceLink<MetalPlatform>> {
-        panic!("no task is launched in these tests")
-    }
-}
-
-/// Metal's platform and device, when the host has Metal.
-fn metal() -> Option<(MetalPlatform, <MetalPlatform as Platform>::Device)> {
-    MetalPlatform::system_default_device().map(|d| (MetalPlatform::new(Box::new(NoLauncher)), d))
-}
 
 /// A Shared buffer of `length` bytes, `contents` at its start.
 fn buffer<P: Platform>(d: &P::Device, length: u64, contents: &[u8]) -> P::Buffer {
@@ -213,24 +191,17 @@ fn slice_write_levels<P: Platform>(
 /// either with ShaderWrite (0x10007, 0x7), at levels 0 and 1 read from a buffer and at level 0 a
 /// constant, writes every level of the texture as Metal's does, byte for byte
 #[test]
+#[cfg_attr(
+    target_os = "macos",
+    ignore = "MoltenVK: the runtime records device-nan-encoding, a death in strict mode; Mac-only test, off everywhere; ledger: MoltenVK strict deaths"
+)]
 fn imageblock_slice_writes_at_every_usage_are_metals() {
-    let Some((mp, md)) = metal() else {
-        return;
-    };
     let (vp, vd) = (platform(), dev());
     for usage in [0x10005, 0x10001, 0x10007, 0x7] {
         for lod in [Some(0), Some(1), None] {
-            let theirs = slice_write_levels(&mp, &md, usage, lod);
             let ours = slice_write_levels(&vp, &vd, usage, lod);
-            let written = &theirs[usize::try_from(lod.unwrap_or(0)).unwrap()];
             let case = format!("usage {usage:#x} lod {lod:?} (None: a constant 0)");
-            assert!(
-                written.iter().any(|b| *b != 0),
-                "Metal writes nothing: {case}"
-            );
-            for (level, (ours, theirs)) in ours.iter().zip(&theirs).enumerate() {
-                assert_eq!(ours, theirs, "{case}: level {level}");
-            }
+            crate::metal_check_raw!(&case, ours);
         }
     }
 }

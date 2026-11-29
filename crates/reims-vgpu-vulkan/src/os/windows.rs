@@ -1,95 +1,112 @@
-//! Windows OS services and native Vulkan presentation. Guest views share section pages.
+//! The OS services on Windows: the clocks ([`WindowsClock`]), threads ([`WindowsThreads`]), Mach
+//! VM's calls over views of pagefile-backed sections ([`WindowsVm`]), whose views of the guest's
+//! pages map the sections the backing table names (`crate::os`'s `files`), the runtime's imports of
+//! host memory (`import`), with the guest's RAM handed to the devices whole (`crate::os`'s
+//! `host_ram`), what the window system's Vulkan extensions take here (`crate::os`'s `wsi`: the
+//! Win32 surface and the loader), and the user's cache directory (`app_data`). No Objective-C runs
+//! here: core pushes no autorelease pool where none is installed.
 
-mod api;
+mod app_data;
 mod clock;
+mod hints;
 mod import;
+mod lease;
 mod threads;
 mod vm;
 
-use ash::vk;
-use metal2vulkan_runtime as rt;
 use std::ffi::CStr;
 
-pub use super::backing::{GuestMemoryLease, lease_guest_memory};
-pub use super::standin::{StandInSurface as WindowsSurface, StandInSurfaces as WindowsSurfaces};
-pub(crate) use super::standin::{plane_at, plane_shape, recorded_mut, ycbcr_matrix};
+use ash::vk;
+use metal2vulkan_runtime as rt;
+
 pub use clock::WindowsClock;
-pub(crate) use import::{TWINS_READ_ONLY, allocate_zeros, import_view, shown_at};
+pub use lease::{GuestMemoryLease, lease_guest_memory};
 pub use threads::WindowsThreads;
-pub(crate) use vm::OwnMemory;
+pub use vm::{RegionMemory, WindowsVm};
 
-/// Host pages imported through Windows' validated pointer path, without dma-bufs.
-///
-/// # Safety
-///
-/// The pointer meets `rt::HostMemory::new`'s lifetime and accessibility contract.
-pub(crate) unsafe fn host_memory(at: std::ptr::NonNull<u8>) -> rt::HostMemory {
-    // SAFETY: the caller keeps the checked Windows view alive for the import.
-    unsafe { rt::HostMemory::new(at) }
-}
-
-/// Windows imports no dma-buf source, so it has no dma-buf refusal.
-pub(crate) fn dma_buf_refusal() -> Option<String> {
-    None
-}
-pub use vm::WindowsVm;
-#[cfg(test)]
+pub(crate) use app_data::cache_directory;
+pub(crate) use import::{
+    COPIES_READ_ONLY, ImportMade, dma_buf_refusal, host_memory, host_memory_vouched, import_view,
+};
 pub(crate) use vm::allocate_aliasable;
 #[cfg(test)]
+pub(crate) use vm::section;
+#[cfg(test)]
 pub(crate) use vm::tests::{PAGE, mapped, writable};
+
+/// The instance's surface extensions a display's window may present over, besides
+/// `VK_KHR_surface`, each asked for where the loader lists it (`crate::os`'s `wsi`): Win32's.
+pub(crate) const WINDOW_SURFACE_EXTENSIONS: [&CStr; 1] = [ash::khr::win32_surface::NAME];
+
+/// The device extensions a window's swapchain needs besides `VK_KHR_swapchain`: none.
+pub(crate) const WINDOW_DEVICE_EXTENSIONS: [&CStr; 0] = [];
+
+/// The Vulkan loader, opened by its usual name (`vulkan-1.dll`), as the runtime opens it.
+pub(crate) fn open_loader() -> Result<ash::Entry, ash::LoadingError> {
+    // SAFETY: opening the loader runs its initialization, and it is kept open while the entry
+    // lives.
+    unsafe { ash::Entry::load() }
+}
+
+/// What fetches a swapchain image's drawable ahead of its frame: nothing here, where an image's
+/// memory is the driver's own once it is acquired (`crate::swapchain`).
+#[derive(Clone, Copy, Debug)]
+pub(crate) enum Drawables {}
+
+impl Drawables {
+    /// None on Windows.
+    pub(crate) fn load(_raw: &rt::Device) -> Option<Drawables> {
+        None
+    }
+
+    /// Never called: there is no value.
+    ///
+    /// # Safety
+    ///
+    /// None needed.
+    pub(crate) unsafe fn fetch(&self, _image: vk::Image) -> bool {
+        match *self {}
+    }
+}
+
+/// The guest's RAM as the devices are handed it (`crate::os`'s `host_ram`): `ram` as it is, as
+/// Windows has no dma-bufs to give it sources of.
+pub(crate) fn with_ram_sources(ram: rt::HostRam) -> rt::HostRam {
+    ram
+}
+
+/// Whether the RAM has sources of dma-bufs ([`with_ram_sources`]): never on Windows.
+#[cfg(test)]
+pub(crate) fn ram_has_sources() -> bool {
+    false
+}
 
 /// The clocks.
 pub type OsClock = WindowsClock;
 /// The threads.
 pub type OsThreads = WindowsThreads;
-/// Shared virtual memory views.
+/// Mach VM's calls.
 pub type OsVm = WindowsVm;
-/// An IOSurface stand-in.
-pub type OsSurface = WindowsSurface;
-/// IOSurface creation.
-pub type OsSurfaces = WindowsSurfaces;
 
-pub(crate) const WINDOW_SURFACE_EXTENSIONS: [&CStr; 1] = [ash::khr::win32_surface::NAME];
-pub(crate) const WINDOW_DEVICE_EXTENSIONS: [&CStr; 0] = [];
-pub(crate) fn open_loader() -> Result<ash::Entry, ash::LoadingError> {
-    // SAFETY: ash opens vulkan-1.dll, retained for the entry's life.
-    unsafe { ash::Entry::load() }
-}
+/// Installs what the process's platform needs before it runs, once: nothing on Windows. A view
+/// holds its section's handle where Linux's holds a file open, and Windows has no soft limit on a
+/// process's handles to raise, as Linux has on its open files.
+pub fn install_process_services() {}
 
-/// No drawable prefetch is required by the Win32 swapchain.
-#[derive(Debug, Clone, Copy)]
-pub(crate) enum Drawables {}
-impl Drawables {
-    pub(crate) fn load(_: &rt::Device) -> Option<Self> {
-        None
-    }
-    pub(crate) unsafe fn fetch(&self, _: vk::Image) -> bool {
-        match *self {}
-    }
-}
-
-/// The measured Metal release used by the platform's answers, as on Linux.
-pub const METAL_LEVEL: Option<rt::MetalLevel> = Some(rt::MetalLevel::MacOS26_7);
-/// No native Metal registry ID exists on Windows.
+/// The registry ID the platform answers for the runtime's default device in place of its own:
+/// none, as there is no Metal here to ask, so the runtime's own stands.
 pub fn default_registry_id() -> Option<u64> {
     None
 }
-/// No native Metal core count exists on Windows.
+
+/// The GPU core count Metal answers for the device [`default_registry_id`] names: none, as there
+/// is no Metal here to ask.
 pub fn default_gpu_core_count() -> Option<u64> {
     None
 }
-/// Windows needs no Objective-C service or Unix descriptor-limit change.
-pub fn install_process_services() {}
 
-pub(crate) fn physical_memory() -> u64 {
-    let mut status = api::MemoryStatus {
-        length: u32::try_from(size_of::<api::MemoryStatus>()).unwrap_or(0),
-        ..Default::default()
-    };
-    // SAFETY: a correctly sized, live MEMORYSTATUSEX output.
-    if unsafe { api::GlobalMemoryStatusEx(&mut status) } == 0 {
-        0
-    } else {
-        status.total_physical
-    }
+/// The feature profile and FP configs Metal answers for the device [`default_registry_id`]
+/// names: none, as there is no Metal here to ask.
+pub fn default_driver_sizes() -> [Option<u64>; 4] {
+    [None; 4]
 }

@@ -1,7 +1,6 @@
 //! The runtime's GPU objects: the device's queries and creators ([`device`]), capabilities
 //! ([`caps`]) and pixel format descriptions ([`format_info`]), resources and state objects
-//! ([`resource`]) and the guest's pages under them ([`backing`]), the descriptors ([`desc`]) and
-//! Apple's serialized pipeline descriptors ([`serialized`]), the
+//! ([`resource`]) and the guest's pages under them ([`backing`]), the descriptors ([`desc`]), the
 //! encoders, the indirect command buffers, rate maps, the command queue and buffer, and the
 //! events; Metal's GPU address space, which buffers and heaps are placed by ([`metal_space`]); the
 //! two-plane YCbCr formats ([`ycbcr`]) and the formats it makes no texture of
@@ -20,8 +19,12 @@
 pub mod backing;
 pub mod caps;
 pub mod command;
+#[cfg(test)]
+#[cfg(target_os = "macos")]
+mod depth_denormals;
 pub mod desc;
 pub mod device;
+pub mod dynamic_library;
 pub mod encode_blit;
 pub mod encode_compute;
 pub mod encode_render;
@@ -30,26 +33,27 @@ pub mod fill;
 pub mod format_info;
 #[cfg(test)]
 mod frame_cost;
+pub mod function_table;
 pub mod icb;
+pub mod identity;
 pub mod metal_space;
 pub mod no_texture;
-#[cfg(test)]
-mod paging_discard;
+mod pages_in_place;
 pub mod predication;
 pub mod rate_map;
 pub mod resource;
 #[cfg(test)]
 #[cfg(target_os = "macos")]
 mod rgbx;
-pub mod scaler;
-pub mod serialized;
 pub mod shaders;
 #[cfg(test)]
 #[cfg(target_os = "macos")]
 mod slice_write_repro;
 #[cfg(test)]
-mod spin;
+pub(crate) mod spin;
 pub mod states;
+#[cfg(unix)]
+mod sync_file;
 pub mod timing;
 #[cfg(test)]
 #[cfg(target_os = "macos")]
@@ -59,11 +63,11 @@ pub mod ycbcr;
 
 use std::ops::Range;
 
+use crate::core::platform::types::{MtlOrigin, MtlRegion, MtlSize, NsRange, Swizzle};
 use metal2vulkan::metal::{
     PixelFormat, TextureSwizzle, TextureSwizzleChannels, TextureType, TextureUsage,
 };
 use metal2vulkan_runtime as rt;
-use reims_vgpu_core::platform::types::{MtlOrigin, MtlRegion, MtlSize, NsRange, Swizzle};
 
 use crate::answer::unrepresentable;
 
@@ -133,10 +137,9 @@ pub(crate) fn runtime_pixel_format(raw: u64) -> Option<PixelFormat> {
 
 /// The runtime's format of a raw `MTLPixelFormat` Metal takes, or the raw value, where the runtime
 /// has no format of it or Metal describes none for it (`Depth24Unorm_Stencil8` and `X24_Stencil8`,
-/// which the runtime has), but `MTLPixelFormatInvalid`: a texture or a state of a raw value dies
-/// where it is made, or is nil, as Metal's ([`crate::gpu::desc::lacked`],
-/// [`crate::gpu::serialized::RawFormat`]). `sel` asks Metal's description
-/// ([`crate::gpu::format_info::described`]).
+/// which the runtime has), but `MTLPixelFormatInvalid`: a texture or a view of a raw value dies
+/// where it is made, or is nil, as Metal's ([`crate::gpu::desc::lacked`]). `sel` asks Metal's
+/// description ([`crate::gpu::format_info::described`]).
 pub(crate) fn held_format(sel: &'static str, raw: u64) -> Result<PixelFormat, u64> {
     held_by(raw, |raw| crate::gpu::format_info::described(sel, raw))
 }
@@ -227,16 +230,16 @@ pub(crate) fn resource_options(sel: &'static str, raw: u64) -> rt::ResourceOptio
 #[cfg(test)]
 mod tests {
     use super::*;
-    use reims_vgpu_core::raise::death::DeathKind;
-    use reims_vgpu_core::testkit::capture::catch_death;
+    use crate::core::raise::death::DeathKind;
+    use crate::core::testkit::capture::catch_death;
 
     /// The platform's own buffers lie outside the Metal address space, `[2^47, 2^48)`, where no
     /// guest buffer lies
     #[test]
     fn own_buffers_take_no_metal_address() {
-        use reims_vgpu_core::platform::device::GpuDevice as _;
-        use reims_vgpu_core::platform::resource::Buffer as _;
-        use reims_vgpu_core::raise::OnFault;
+        use crate::core::platform::device::GpuDevice as _;
+        use crate::core::platform::resource::Buffer as _;
+        use crate::core::raise::OnFault;
 
         let d = crate::gpu::device::tests::dev();
         let shared = rt::ResourceOptions::shared();

@@ -1,192 +1,206 @@
-//! Writable twins of read-only section views. The runtime drops them after freeing the import.
+//! What the runtime imports for host memory on Windows: the memory itself, by its pointer
+//! (`VK_EXT_external_memory_host`), every range of the VM's a view of a section ([`super::vm`]).
+//!
+//! A Windows driver refused a view mapped read-only at its import and imported a read-write view
+//! of the same pages (measured on the UHD Graphics 630 host, Intel's 101.2145 driver, Windows 11
+//! 26H2, 2026-11-15; NVIDIA's and AMD's drivers on Windows unmeasured), as Linux drivers refuse
+//! read-only pages. So, as on Linux, the runtime imports no read-only memory: the views' gate
+//! refuses pages the backing table shows read-only ([`import_gate`]), and the runtime makes the
+//! buffer or heap over a copy of them whose GPU writes it drops, as Metal's GPU drops them
+//! ([`ImportView::read_only`]; `COPIES_READ_ONLY`). Nothing else is gated: Windows counts no
+//! mappings against a limit, and its views are never mapped through dma-bufs.
 
-use super::vm::{self, WindowsVm};
-use crate::os::backing as files;
-use metal2vulkan_runtime as rt;
-use reims_vgpu_core::num::{ToU64, ToUsize};
-use reims_vgpu_core::platform::os::vm::{HostAddr, HostVm as _, KernReturn};
-use reims_vgpu_core::sync::Mutex;
-use std::collections::BTreeMap;
-use std::os::windows::io::OwnedHandle;
 use std::ptr::NonNull;
-use std::sync::{Arc, Weak};
+use std::sync::Arc;
 
-static ZEROS: Mutex<Vec<Weak<OwnedHandle>>> = Mutex::new(Vec::new());
-static TWINS: Mutex<BTreeMap<u64, (u64, u64)>> = Mutex::new(BTreeMap::new());
+use crate::core::num::ToU64 as _;
+use crate::os::files;
+use metal2vulkan_runtime as rt;
 
-pub(crate) const TWINS_READ_ONLY: bool = true;
+use super::vm;
 
-pub(crate) fn allocate_zeros(length: u64) -> Result<HostAddr, KernReturn> {
-    let at = WindowsVm.allocate_anywhere(length)?;
-    if let Some(piece) = files::pieces(at.addr().to_u64(), 1).and_then(|p| p.into_iter().next()) {
-        let mut zeros = ZEROS.lock();
-        zeros.retain(|file| file.strong_count() != 0);
-        zeros.push(Arc::downgrade(&piece.backing.file));
-    }
-    Ok(at)
-}
+/// Whether the runtime makes read-only memory, and memory made with `MTLResourceOptions` bit 24,
+/// over a copy of it whose GPU writes it drops, where Metal's GPU keeps them from the memory
+/// itself: on Windows, as on Linux (module docs).
+pub(crate) const COPIES_READ_ONLY: bool = true;
 
-fn is_zero(file: &Arc<OwnedHandle>) -> bool {
-    ZEROS
-        .lock()
-        .iter()
-        .any(|weak| weak.upgrade().is_some_and(|zero| Arc::ptr_eq(&zero, file)))
-}
-
-#[derive(Debug)]
-struct Twin {
-    first: u64,
-    length: u64,
-}
-impl Drop for Twin {
-    fn drop(&mut self) {
-        TWINS.lock().remove(&self.first);
-        let _ = WindowsVm.deallocate(HostAddr::from_addr(self.first.to_usize()), self.length);
-    }
-}
-
+/// The memory the runtime imports for `length` bytes at `at` (module docs).
 #[derive(Debug)]
 pub(crate) struct ImportView {
     at: NonNull<u8>,
-    twin: Option<Twin>,
+    /// The table shows every page of the import mapped writable ([`ImportView::vouched`]).
+    vouched: bool,
+    /// The table shows a page of the memory mapped read-only ([`ImportView::read_only`]).
+    read_only: bool,
 }
+
+// SAFETY: `at` is an address only, which nothing here reads through: it is handed to the runtime.
+unsafe impl Send for ImportView {}
+
+// SAFETY: as for `Send`: a shared view only answers where it is.
+unsafe impl Sync for ImportView {}
+
 impl ImportView {
+    /// The first byte the runtime imports.
     pub(crate) fn at(&self) -> NonNull<u8> {
         self.at
     }
-    pub(crate) fn writes_kept(&self) -> bool {
-        self.twin.is_some()
+
+    /// Whether the table shows a page of the memory mapped read-only: the gate refuses the pages
+    /// ([`import_gate`]), so the runtime makes the object over a copy of them whose GPU writes it
+    /// drops (module docs).
+    pub(crate) fn read_only(&self) -> bool {
+        self.read_only
     }
+
+    /// Whether the runtime may be told the import's pages are writable ([`host_memory_vouched`]):
+    /// every page of the memory the table shows mapped with write permission now. Where it does
+    /// not know a page, or a page is read-only, the runtime asks Windows as before.
+    pub(crate) fn vouched(&self) -> bool {
+        self.vouched
+    }
+
+    /// The word that the runtime's import of the memory was made ([`ImportMade`]): nothing is
+    /// waiting for it on Windows.
+    pub(crate) fn made(&self) -> ImportMade {
+        ImportMade
+    }
+
+    /// The runtime's deallocator of the import, and what keeps the import's memory mapped beside
+    /// the bytes themselves: `inner` as it is, and nothing more on Windows.
     pub(crate) fn release(
         self,
-        original: NonNull<u8>,
         inner: Option<rt::Deallocator>,
     ) -> (Option<rt::Deallocator>, Option<rt::KeepAlive>) {
-        let Some(twin) = self.twin else {
-            return (inner, None);
-        };
-        let original = SendPtr(original);
-        let inner = inner.map(|inner| -> rt::Deallocator {
-            Box::new(move |_, length| inner(original.get(), length))
-        });
-        (inner, Some(Box::new(twin)))
+        (inner, None)
     }
 }
 
-struct SendPtr(NonNull<u8>);
-// SAFETY: bookkeeping only, returned to the original deallocator under its contract.
-unsafe impl Send for SendPtr {}
-impl SendPtr {
-    fn get(self) -> NonNull<u8> {
-        self.0
+/// The word that the runtime's import of a view was made, which the caller gives once the call
+/// that imports it returned: nothing waits for it on Windows.
+#[derive(Debug)]
+pub(crate) struct ImportMade;
+
+impl ImportMade {
+    /// Gives the word: nothing on Windows.
+    pub(crate) fn made(self, _device: &rt::Device) {}
+}
+
+/// The views' gate over the runtime's import of a no-copy buffer's or heap's pages, by their
+/// pointer (`rt::HostMemory::with_import_gate`), which every [`host_memory`] carries: it refuses
+/// pages the table shows read-only, so the runtime copies them, dropping the GPU's writes (module
+/// docs).
+fn import_gate(request: rt::ImportRequest) -> bool {
+    gate(request.start.as_ptr().addr().to_u64(), request.length)
+}
+
+/// [`import_gate`]'s answer for the `length` bytes of pages from `first`.
+fn gate(first: u64, length: u64) -> bool {
+    files::writable(first, length) != Some(false)
+}
+
+/// The runtime's host memory at `at`, the first byte of an import ([`ImportView::at`]), with the
+/// views' gate ([`import_gate`]) and the runs of the guest's RAM its pages are (`crate::os`'s
+/// `host_ram`), which the runtime asks of the import's window, so an object over the RAM lies in
+/// the RAM's chunk a device imported, and else takes an import of its own, as with no runs.
+///
+/// # Safety
+///
+/// `rt::HostMemory::new`'s contract, for the memory at `at`.
+pub(crate) unsafe fn host_memory(at: NonNull<u8>) -> rt::HostMemory {
+    static GATE: std::sync::LazyLock<rt::ImportGate> =
+        std::sync::LazyLock::new(|| Arc::new(import_gate));
+    static RUNS: std::sync::LazyLock<rt::RunResolver> =
+        std::sync::LazyLock::new(|| Arc::new(crate::os::host_ram::runs));
+    // SAFETY: the caller's.
+    let memory = unsafe { rt::HostMemory::new(at) }.with_import_gate(Arc::clone(&GATE));
+    memory.with_runs(Arc::clone(&RUNS))
+}
+
+/// [`host_memory`], its pages' write permission vouched for where `vouched`
+/// ([`ImportView::vouched`]): the runtime then asks Windows nothing of the pages before it imports
+/// them.
+///
+/// # Safety
+///
+/// [`host_memory`]'s; and where `vouched`, every page of the import is mapped writable by this
+/// process now (the table's record, [`ImportView::vouched`]), and stays mapped so while it is
+/// imported, as `rt::HostMemory::assume_writable` asks: the library lowers no protection of a view
+/// or of the guest's RAM once made, and an unmap of its own waits for the import's free
+/// (`crate::remap`'s `UnmapHold`).
+pub(crate) unsafe fn host_memory_vouched(at: NonNull<u8>, vouched: bool) -> rt::HostMemory {
+    // SAFETY: the caller's.
+    let memory = unsafe { host_memory(at) };
+    match vouched {
+        // SAFETY: the caller's.
+        true => unsafe { memory.assume_writable() },
+        false => memory,
     }
 }
 
+/// Why this thread's last dma-buf source made none: never, as Windows imports no dma-buf.
+pub(crate) fn dma_buf_refusal() -> Option<String> {
+    None
+}
+
+/// The memory the runtime imports for `length` bytes at `at`: those bytes, where every page of
+/// them is mapped writable or one has no section behind it (which the runtime then imports as it
+/// would anywhere), and where one is mapped read-only, which the gate refuses, so the runtime
+/// copies them, dropping the GPU's writes (module docs).
 pub(crate) fn import_view(at: NonNull<u8>, length: u64) -> ImportView {
-    let plain = ImportView { at, twin: None };
+    let plain = ImportView {
+        at,
+        vouched: false,
+        read_only: false,
+    };
     let start = at.as_ptr().addr().to_u64();
-    let page = WindowsVm.page_size();
+    let page = vm::page_size();
     let first = start & !(page - 1);
     let Some(end) = start
         .checked_add(length.max(1))
-        .and_then(|end| end.checked_next_multiple_of(page))
+        .and_then(|e| e.checked_next_multiple_of(page))
     else {
         return plain;
     };
-    let Some(mut parts) = files::pieces(first, end - first) else {
-        return plain;
-    };
-    if parts.iter().all(|part| part.prot & 2 != 0) {
-        return plain;
+    match files::writable(first, end - first) {
+        Some(false) => ImportView {
+            read_only: true,
+            ..plain
+        },
+        writable => ImportView {
+            vouched: writable == Some(true),
+            ..plain
+        },
     }
-    let length = end - first;
-    let Ok(base) = WindowsVm.allocate_anywhere(length) else {
-        return plain;
-    };
-    let twin = Twin {
-        first: base.addr().to_u64(),
-        length,
-    };
-    let Some(own) = files::pieces(twin.first, length).and_then(|p| p.into_iter().next()) else {
-        return plain;
-    };
-    for part in &mut parts {
-        if is_zero(&part.backing.file) {
-            part.backing = files::Backing {
-                file: Arc::clone(&own.backing.file),
-                offset: part.at,
-            };
-        }
-        part.prot = 3;
-    }
-    if vm::map_parts(twin.first, length, &parts).is_err() {
-        return plain;
-    }
-    TWINS.lock().insert(twin.first, (length, first));
-    let pointer = std::ptr::with_exposed_provenance_mut((twin.first + start - first).to_usize());
-    let Some(at) = NonNull::new(pointer) else {
-        return plain;
-    };
-    ImportView {
-        at,
-        twin: Some(twin),
-    }
-}
-
-pub(crate) fn shown_at(at: NonNull<u8>) -> NonNull<u8> {
-    let address = at.as_ptr().addr().to_u64();
-    let twins = TWINS.lock();
-    let Some((&twin, &(length, original))) = twins.range(..=address).next_back() else {
-        return at;
-    };
-    if address >= twin + length {
-        return at;
-    }
-    NonNull::new(std::ptr::with_exposed_provenance_mut(
-        (original + address - twin).to_usize(),
-    ))
-    .unwrap_or(at)
 }
 
 #[cfg(test)]
 mod tests {
+    use crate::core::platform::os::vm::{HostVm as _, KernReturn, VmProt};
+
+    use super::super::WindowsVm;
     use super::*;
-    use reims_vgpu_core::platform::os::vm::VmProt;
+
+    /// A range of the VM's is vouched for and imported in place; one read-only is not, and the
+    /// gate refuses its pages; memory the table does not know is neither
     #[test]
-    fn a_read_only_view_has_a_writable_alias_kept_until_the_import_release() {
-        let source = WindowsVm.allocate_anywhere(4096).unwrap();
-        unsafe { source.as_ptr::<u8>().write(5) };
-        WindowsVm.protect_max(source, 4096, VmProt::READ).unwrap();
-        let pointer = NonNull::new(source.as_ptr::<u8>()).unwrap();
-        let view = import_view(pointer, 4096);
-        assert!(view.writes_kept());
-        assert_ne!(view.at(), pointer);
-        assert_eq!(shown_at(view.at()), pointer);
-        unsafe {
-            view.at().as_ptr().write(8);
-            assert_eq!(pointer.as_ptr().read(), 8);
-        }
-        let alias = HostAddr::from_ptr(view.at().as_ptr());
-        let (_, keep) = view.release(pointer, None);
-        assert!(WindowsVm.deallocate(source, 4096).is_success());
-        unsafe {
-            assert_eq!(alias.as_ptr::<u8>().read(), 8);
-        }
-        drop(keep);
-        assert!(!WindowsVm.readable(alias, 1));
-    }
-    #[test]
-    fn a_zeros_twin_has_its_own_zeros_and_cannot_change_the_original() {
-        let source = allocate_zeros(4096).unwrap();
-        WindowsVm.protect_max(source, 4096, VmProt::READ).unwrap();
-        let pointer = NonNull::new(source.as_ptr::<u8>()).unwrap();
-        let view = import_view(pointer, 4096);
-        assert!(view.writes_kept());
-        unsafe {
-            view.at().as_ptr().write(9);
-            assert_eq!(pointer.as_ptr().read(), 0);
-        }
-        drop(view);
-        assert!(WindowsVm.deallocate(source, 4096).is_success());
+    fn imports_follow_the_tables_protections() {
+        let v = WindowsVm::new();
+        let p = vm::page_size();
+        let a = v.allocate_anywhere(2 * p).unwrap();
+        let at = NonNull::new(a.as_ptr::<u8>()).unwrap();
+        let view = import_view(at, 2 * p);
+        assert!(view.vouched() && !view.read_only());
+        let first = a.addr().to_u64();
+        assert!(gate(first, 2 * p));
+        assert_eq!(v.protect_max(a, p, VmProt::READ), Ok(()));
+        let view = import_view(at, 2 * p);
+        assert!(!view.vouched() && view.read_only());
+        assert!(!gate(first, 2 * p));
+        let stack = [0u8; 16];
+        let foreign = NonNull::from(&stack).cast::<u8>();
+        let view = import_view(foreign, 16);
+        assert!(!view.vouched() && !view.read_only());
+        assert_eq!(v.deallocate(a, 2 * p), KernReturn::SUCCESS);
     }
 }

@@ -25,9 +25,6 @@ pub const BUTTON_EXTRA: u32 = 1 << 4;
 /// mode `width` by `height`, with the `BUTTON_*` bits of the buttons held. `x` is below `width`
 /// and `y` below `height`: a pointer outside the image holds at its nearest edge.
 pub type PointerFn = Arc<dyn Fn(u16, u16, u16, u16, u32) + Send + Sync>;
-/// `(dx, dy, buttons)`: signed whole SDL relative-motion units, right and down positive,
-/// independent of the guest's display size. A button change may have zero motion.
-pub type RelativePointerFn = Arc<dyn Fn(i32, i32, u32) + Send + Sync>;
 /// `(dy, dx)`: wheel notches. `dy` above 0 is the wheel turned away from the person (up), `dx`
 /// above 0 is to the left: the device's own direction, so the guest's scrolling setting applies.
 pub type WheelFn = Arc<dyn Fn(i32, i32) + Send + Sync>;
@@ -105,8 +102,6 @@ pub struct WindowCallbacks {
     /// The wheel or a trackpad scrolled, smoothly and as notches. With it, scrolling comes here
     /// and not to `wheel`.
     pub scroll: Option<ScrollFn>,
-    /// Relative motion and buttons, instead of `pointer` while relative mode is requested.
-    pub pointer_relative: Option<RelativePointerFn>,
 }
 
 impl std::fmt::Debug for WindowCallbacks {
@@ -117,7 +112,6 @@ impl std::fmt::Debug for WindowCallbacks {
             .field("key", &self.key.is_some())
             .field("close", &self.close.is_some())
             .field("scroll", &self.scroll.is_some())
-            .field("pointer_relative", &self.pointer_relative.is_some())
             .finish()
     }
 }
@@ -125,29 +119,16 @@ impl std::fmt::Debug for WindowCallbacks {
 /// A display's window.
 #[derive(Clone, Debug, Default)]
 pub struct WindowConfig {
-    /// Request relative input while captured and focused. Windows/Linux SDL only; it requires
-    /// `callbacks.pointer_relative`. False keeps the existing absolute pointer input.
-    pub relative_mouse: bool,
-    /// Hide the native host cursor only over this window's image while input is captured.
-    /// Windows/Linux SDL only; the display API refuses this policy on other hosts.
-    /// False preserves the guest-shaped native cursor. This never changes guest cursor state.
-    pub hide_host_cursor: bool,
-    /// The library offers the guest modes, a size in millimetres and a scale factor matching the
-    /// host screen the window opens on (`policy`), in place of the display config's size and of
-    /// modes the host sets. A host's own `set_modes` still replaces the modes.
-    pub match_host_screen: bool,
-    /// With `match_host_screen`, the mode offered first in place of the screen's own, with the
-    /// standard sizes within it, at the screen's refresh rate and a 1× density, 110 ppi, or at
-    /// `mode_ppi`: at 110 the guest runs that mode at 1× (measured up to 3811 pixels wide), and
-    /// the window scales it on the GPU (`policy::modes_up_to`). `None` offers the screen's own
-    /// modes at its density. With no screen to match, the mode is offered at 60 Hz, and `None`
-    /// is `policy::UNMATCHED_MODE` at 1×.
+    /// The mode the display offers the guest first, `None` leaving it to the display. The
+    /// window does not read it: the display tells it the mode it offers
+    /// ([`Window::offered_mode`](crate::Window::offered_mode)), which the window opens sized for
+    /// until the guest sets one.
     pub mode: Option<(u16, u16)>,
-    /// With `mode`, the density the guest is told for it, in pixels per inch, in place of 110
-    /// (`policy::density_chosen`): where the guest reads it as 146.67 ppi or more, across the
-    /// width in whole centimetres (`policy::guest_scale`), it runs a HiDPI desktop at the mode's
-    /// pixels. `None` is 110. Ignored without `mode`.
-    pub mode_ppi: Option<f64>,
+    /// The guest follows the window: the window keeps the size it opened at, or the person gave
+    /// it, and never resizes for the guest's mode, whose image it fits between black bars as it
+    /// does once the person has resized it. The reims-graphics display's window, whose guest
+    /// takes the window's size as its mode.
+    pub keeps_its_size: bool,
     /// The callbacks.
     pub callbacks: WindowCallbacks,
 }

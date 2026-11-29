@@ -1,4 +1,4 @@
-//! Compiles the library's own shaders, the metal crate's `src/gpu/shaders.metal`, into
+//! Compiles the library's own shaders, `src/gpu/shaders.metal`, into
 //! `$OUT_DIR/shaders.metallib` with Apple's tools, which `src/gpu/shaders.rs` includes, and the
 //! command predication's step kernel, `src/gpu/predication.metal`, into
 //! `$OUT_DIR/predication.metallib`, which `src/gpu/predication.rs` includes, the vertex function
@@ -10,15 +10,13 @@
 //! `$OUT_DIR/vertex_ids.metallib`, the kernel that reaches a buffer through an address it loads,
 //! `src/gpu/reach.metal`, into `$OUT_DIR/reach.metallib`, and those that write a sweep of values
 //! through textures, `src/gpu/rounding.metal`, into `$OUT_DIR/rounding.metallib`, and again
-//! with fast math off (`-fno-fast-math`) into `$OUT_DIR/rounding_safe.metallib`, the scaler
-//! device's kernel, the metal crate's `src/gpu/scaler.metal`, with fast math off into
-//! `$OUT_DIR/scaler.metallib`, which `src/gpu/scaler.rs` includes, the tests'
+//! with fast math off (`-fno-fast-math`) into `$OUT_DIR/rounding_safe.metallib`, the tests'
 //! kernels that read YCbCr textures, `src/gpu/ycbcr_probe.metal`, into
 //! `$OUT_DIR/ycbcr_probe.metallib`, the tests' functions Metal's compiler refuses,
 //! `src/gpu/refused.metal`, into `$OUT_DIR/refused.metallib`, those that use SIMD-group
 //! operations in each stage, `src/gpu/simd_stages.metal`, into `$OUT_DIR/simd_stages.metallib`,
-//! the tests' render functions for Metal's private render keys, `src/gpu/spi_keys.metal`, into
-//! `$OUT_DIR/spi_keys.metallib`, the tests' kernels that write a slice of an imageblock into a
+//! the depth-denormal test's render functions, `src/gpu/depth_denormals.metal`, into
+//! `$OUT_DIR/depth_denormals.metallib`, the tests' kernels that write a slice of an imageblock into a
 //! texture, `src/gpu/slice_write_repro.metal`, into `$OUT_DIR/slice_write_repro.metallib`, the
 //! tests' vertex function that returns nothing, `src/gpu/unrasterized.metal`, into
 //! `$OUT_DIR/unrasterized.metallib`, the tests' fragment function that writes colour 1 alone,
@@ -28,15 +26,28 @@
 //! constexpr samplers, `src/gpu/five_samplers.metal`, into `$OUT_DIR/five_samplers.metallib`,
 //! the tests' kernel that keeps the GPU busy, `src/gpu/spin.metal`, into
 //! `$OUT_DIR/spin.metallib`, the tests' kernels that read, sample and write textures of Apple's
-//! RGBX formats, `src/gpu/rgbx.metal`, into `$OUT_DIR/rgbx.metallib`, the tests' tile functions
-//! that read and write a colour attachment's imageblock cells, `src/gpu/tile_edges.metal`, into
-//! `$OUT_DIR/tile_edges.metallib`, and those that import a symbol from a dynamic library,
-//! `src/gpu/refused_import.metal`, linked into three metallibs ([`imports`]): the runtime makes
-//! libraries of metallibs, not of source. The two commands compile with the language Metal 4.0
+//! RGBX formats, `src/gpu/rgbx.metal`, into `$OUT_DIR/rgbx.metallib`, the tests' Core Image
+//! kernel, `src/gpu/ci_kernel.metal`,
+//! compiled as Core Image compiles one (`-fcikernel`, then `metallib -cikernel`) into
+//! `$OUT_DIR/ci_kernel.metallib`, the tests' mesh render pipelines' functions,
+//! `src/gpu/mesh.metal`, into `$OUT_DIR/mesh.metallib`, the tests' kernel of a function constant
+//! it reads only where defined, `src/gpu/optional_constant.metal`, into
+//! `$OUT_DIR/optional_constant.metallib`, and those that import a symbol from a
+//! dynamic library, `src/gpu/refused_import.metal`, linked into three metallibs ([`imports`]), and
+//! the shell tests' stitchable functions, `guest/bundle/tests/stitchable.metal`, into
+//! `$OUT_DIR/stitchable.metallib`, with the library Metal's stitcher makes of them into
+//! `$OUT_DIR/stitched.metallib` ([`stitched`]): the runtime makes libraries of metallibs, not of
+//! source. The two commands compile with the language Metal 4.0
 //! and fast math, which are what Metal's own `newLibraryWithSource:options:error:` compiles the
 //! same source with: a new `MTLCompileOptions` reads `languageVersion` Metal 4.0 and `mathMode`
 //! Fast (measured on an M3 Max, macOS 26.7, 25G229). A Mac needs Xcode's Metal toolchain
 //! (`xcrun -sdk macosx metal`); a `MACOSX_DEPLOYMENT_TARGET` changes no byte of the output.
+//! **Measured** with Metal 32023.922 on an M3 Max (2026-11-07): a compile in another directory
+//! writes the same metallib (the AIR names the source's path, the metallib does not), and so does
+//! a second compile, the stitched library's included. The bytes follow the toolchain: a metallib
+//! records the compiler's version and its AIR version and target (`air64_v29-apple-macosx27.2.0`
+//! there, `air64_v28-apple-macosx26.0.0` from Metal 32023.921), so a Mac with another Xcode
+//! writes each file again with the same sources.
 //!
 //! Any other host (Linux) takes the metallibs a Mac compiled instead: those committed in
 //! `metallibs/` beside this file ([`COMMITTED`]), or those in the directory `RVG_METALLIB_DIR`
@@ -68,8 +79,26 @@ const DYNAMIC: [&str; 4] = ["metal", "-std=metal4.0", "-dynamiclib", "-install_n
 /// The commands that link a source against a dynamic library, before the search path and name.
 const LINK: [&str; 2] = ["metal", "-std=metal4.0"];
 
+/// The commands that compile a Core Image kernel library of one source, as Core Image's own,
+/// read from standard input: of a file, `-fcikernel` writes the file's absolute path into the
+/// metallib, and of standard input no path (measured with Apple metal 32023.922).
+const CI_KERNEL: [&str; 6] = ["metal", "-fcikernel", "-x", "metal", "-c", "-"];
+
+/// The commands that make the metallib of a Core Image kernel.
+const CI_KERNEL_LIBRARY: [&str; 2] = ["metallib", "-cikernel"];
+
+/// The commands that build `src/gpu/stitch.m`, the stitcher [`stitched`] runs.
+const STITCH_TOOL: [&str; 6] = [
+    "clang",
+    "-fobjc-arc",
+    "-framework",
+    "Metal",
+    "-framework",
+    "Foundation",
+];
+
 /// The tests' metallibs of one source each, `src/gpu/<name>.metal`.
-const TEST_LIBRARIES: [&str; 19] = [
+const TEST_LIBRARIES: [&str; 24] = [
     "predication",
     "no_draw",
     "icb_encode",
@@ -80,7 +109,7 @@ const TEST_LIBRARIES: [&str; 19] = [
     "ycbcr_probe",
     "refused",
     "simd_stages",
-    "spi_keys",
+    "depth_denormals",
     "slice_write_repro",
     "unrasterized",
     "icb_color1",
@@ -88,7 +117,12 @@ const TEST_LIBRARIES: [&str; 19] = [
     "five_samplers",
     "spin",
     "rgbx",
-    "tile_edges",
+    "argument_probe",
+    "linked_caller",
+    "linked_callee",
+    "mesh",
+    "optional_constant",
+    "visible_tables",
 ];
 
 /// The files [`imports`] makes.
@@ -124,11 +158,7 @@ fn steps(manifest: &Path) -> Vec<Step> {
         sources: vec![source],
         portable: true,
     };
-    let mut steps = vec![one(
-        "shaders",
-        manifest.join("../reims-vgpu-metal/src/gpu/shaders.metal"),
-        &COMPILE,
-    )];
+    let mut steps = vec![one("shaders", gpu.join("shaders.metal"), &COMPILE)];
     for name in TEST_LIBRARIES {
         steps.push(one(name, gpu.join(format!("{name}.metal")), &COMPILE));
     }
@@ -137,11 +167,28 @@ fn steps(manifest: &Path) -> Vec<Step> {
         gpu.join("rounding.metal"),
         &COMPILE_SAFE,
     ));
-    steps.push(one(
-        "scaler",
-        manifest.join("../reims-vgpu-metal/src/gpu/scaler.metal"),
-        &COMPILE_SAFE,
-    ));
+    steps.push(Step {
+        files: vec!["ci_kernel.metallib".to_owned()],
+        commands: format!("{} | {}", CI_KERNEL.join(" "), CI_KERNEL_LIBRARY.join(" ")),
+        sources: vec![gpu.join("ci_kernel.metal")],
+        portable: true,
+    });
+    steps.push(Step {
+        files: vec![
+            "stitchable.metallib".to_owned(),
+            "stitched.metallib".to_owned(),
+        ],
+        commands: format!(
+            "{} | metallib | {} | stitch",
+            COMPILE.join(" "),
+            STITCH_TOOL.join(" ")
+        ),
+        sources: vec![
+            manifest.join("../../guest/bundle/tests/stitchable.metal"),
+            gpu.join("stitch.m"),
+        ],
+        portable: true,
+    });
     steps.push(Step {
         files: IMPORT_FILES.map(str::to_owned).to_vec(),
         commands: format!("{} | {} -L -l", DYNAMIC.join(" "), LINK.join(" ")),
@@ -233,7 +280,7 @@ fn windows_import_library(out: &Path) -> Result<(), String> {
 
 /// Compiles every metallib into `out` with Apple's tools (module docs).
 fn compile(manifest: &Path, out: &Path) -> Result<(), String> {
-    let source = manifest.join("../reims-vgpu-metal/src/gpu/shaders.metal");
+    let source = manifest.join("src/gpu/shaders.metal");
     xcrun(&COMPILE, &source, &out.join("shaders.air"))?;
     xcrun(
         &["metallib"],
@@ -256,12 +303,38 @@ fn compile(manifest: &Path, out: &Path) -> Result<(), String> {
     );
     xcrun(&COMPILE_SAFE, &source, &air)?;
     xcrun(&["metallib"], &air, &metallib)?;
-    // The scaler device's kernel, with fast math off, as the Metal platform compiles it.
-    let source = manifest.join("../reims-vgpu-metal/src/gpu/scaler.metal");
-    let (air, metallib) = (out.join("scaler.air"), out.join("scaler.metallib"));
-    xcrun(&COMPILE_SAFE, &source, &air)?;
-    xcrun(&["metallib"], &air, &metallib)?;
+    // The tests' Core Image kernel library.
+    let source = manifest.join("src/gpu/ci_kernel.metal");
+    let (air, metallib) = (out.join("ci_kernel.air"), out.join("ci_kernel.metallib"));
+    xcrun_stdin(&CI_KERNEL, &source, &air)?;
+    xcrun(&CI_KERNEL_LIBRARY, &air, &metallib)?;
+    stitched(manifest, out)?;
     imports(&manifest.join("src/gpu"), out)
+}
+
+/// Compiles the shell tests' stitchable functions into `stitchable.metallib`, and writes into
+/// `stitched.metallib` the library Metal's stitcher makes of its graph `fused` over them, as the
+/// bytes Metal answers for it: what a guest sends of a stitched library, which only Metal's
+/// stitcher makes. `src/gpu/stitch.m` stitches, on the CPU, on the Mac's default device.
+fn stitched(manifest: &Path, out: &Path) -> Result<(), String> {
+    let source = manifest.join("../../guest/bundle/tests/stitchable.metal");
+    let (air, stitchable, stitched) = (
+        out.join("stitchable.air"),
+        out.join("stitchable.metallib"),
+        out.join("stitched.metallib"),
+    );
+    xcrun(&COMPILE, &source, &air)?;
+    xcrun(&["metallib"], &air, &stitchable)?;
+    let tool = out.join("stitch");
+    xcrun(&STITCH_TOOL, &manifest.join("src/gpu/stitch.m"), &tool)?;
+    let mut cmd = Command::new(&tool);
+    cmd.arg(&stitchable).arg(&stitched);
+    let status = cmd.status().map_err(|e| format!("{cmd:?}: {e}"))?;
+    if status.success() {
+        Ok(())
+    } else {
+        Err(format!("{cmd:?}: {status}"))
+    }
 }
 
 /// Copies the metallibs of every portable step from `dir` into `out`, once `dir`'s record names
@@ -409,6 +482,26 @@ const NEEDS: &str = "on a Mac the shaders need Xcode's Metal toolchain (`xcodebu
 /// The build script's environment variable `name`.
 fn var(name: &str) -> Result<String, String> {
     std::env::var(name).map_err(|e| format!("{name}: {e}"))
+}
+
+/// Runs `xcrun -sdk macosx <tool...> -o <output>` with `input` its standard input, failing on a
+/// non-zero exit.
+fn xcrun_stdin(tool: &[&str], input: &Path, output: &Path) -> Result<(), String> {
+    let stdin = std::fs::File::open(input).map_err(|e| format!("{}: {e}", input.display()))?;
+    let mut cmd = Command::new("xcrun");
+    cmd.args(["-sdk", "macosx"])
+        .args(tool)
+        .arg("-o")
+        .arg(output)
+        .stdin(stdin);
+    let status = cmd
+        .status()
+        .map_err(|e| format!("{cmd:?}: {e} ({NEEDS})"))?;
+    if status.success() {
+        Ok(())
+    } else {
+        Err(format!("{cmd:?}: {status} ({NEEDS})"))
+    }
 }
 
 /// Runs `xcrun -sdk macosx <tool...> <input> -o <output>`, failing on a non-zero exit.

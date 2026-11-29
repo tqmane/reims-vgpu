@@ -1,0 +1,236 @@
+// RgfxFeatures: the device's feature bits as the kext negotiates them (design.md, "The wire's
+// version").
+//
+// The host offers its bits in FEATURES_LO and FEATURES_HI. Bits 0 to 2 need no answer: the host
+// acts on them as it offers them, and the kext and the bundle use them where offered. From bit 3,
+// the host acts on a bit only where the guest's driver took it: the framebuffer writes
+// DRIVER_FEATURES_LO and _HI after its reset and before DRIVER_READY with the bits the kext and its
+// bundle carry out, masked by the offer, and reads back the ones the host took. A host older than
+// the registers reads them as 0, so nothing from bit 3 is taken there. Of those bits the kext and
+// its bundle carry out these:
+//  - PAGES_BUFFERS (bit 7): the kext makes pages blocks over a process's own memory
+//    (kRgfxAccelMethodPagesBlock), and the bundle lays its no-copy buffers over them
+//    (BUFFER_OVER_PAGES);
+//  - SURFACE_ORDER (bit 11): the bundle names, as it commits a command buffer that uses
+//    IOSurfaces, the buffers of other queues it runs after (design.md, "Surface order"), which
+//    needs nothing of the kext;
+//  - INDIRECT_COMMAND_BUFFERS (bit 12): the kext admits ICB_CREATE and ICB_WRITE, answers a create
+//    with its ICB_STATE and destroys behind one not answered in time, and the bundle makes
+//    indirect command buffers only where the word holds the bit;
+//  - UNSHARED_QUEUES (bit 13): the accelerator flags each queue WindowServer's process creates
+//    RGFX_QUEUE_UNSHARED (rgfxQueueFlagsSent), so that the host gives it a GPU queue no other
+//    process's queue shares (design.md, "WindowServer's queues are unshared"), which needs nothing
+//    of the bundle;
+//  - MANAGED_AT_OFFSET (bit 14): the bundle places its Managed buffers' CPU copies in heaps over
+//    its blocks (BUFFER_MANAGED_AT_OFFSET, which Submit posts as it posts BUFFER_AT_OFFSET), which
+//    needs nothing more of the kext;
+//  - HEAP_OVER_PAGES (bit 15): the bundle makes its slabs' heaps over pages blocks of its own pages
+//    (HEAP_OVER_PAGES, which Submit checks names a block of the process's, as it does
+//    BUFFER_OVER_PAGES);
+//  - SUBMIT_ROOM (bit 16): a post that finds a submission ring full sets the ring's
+//    producer_waiting and waits for the host's SUBMIT_ROOM record: the framebuffer's on ring 0,
+//    the bundle's on its queues' rings.
+//  - ICB_SLOTS (bit 17), meaningful only with bit 12: the bundle writes its indirect command
+//    buffers' CPU encodes as slots in its region blocks and posts ICB_SLOTS, a write into an
+//    object made that the kext admits as any (rgfxSubmitAdmitted), its obj_id the first run's
+//    buffer;
+//  - COMMIT_ORDER (bit 18): the bundle names, as it posts a command buffer, the latest buffer each
+//    other queue of its process posted since (design.md, "Commit order"), which needs nothing of
+//    the kext;
+//  - SURFACE_DEFERRED (bit 19), meaningful only with SURFACE_CACHE: the kext defers a fresh
+//    cached surface's block in place, naming its pages at the first CPU lock that needs them
+//    (RgfxSurfaceBlocks.hpp), within the budget the host gives in DEFERRED_BUDGET_LO and _HI,
+//    which needs nothing of the bundle;
+//  - HOST_TIME (bit 20): at each VBLANK the framebuffer reads the host's clock (HOST_TIME_HI, _LO
+//    and _HI again, LO's read between two of mach_absolute_time) and maps the refresh's stamp by
+//    the reading whose round trip bounds the two clocks' offset closest (RgfxVblankClock.hpp),
+//    which needs nothing of the bundle;
+//  - MANAGED_TEXTURE_SLABS (bit 21): the bundle lays its Managed textures' CPU copies in its
+//    buffers' slabs, its own pages among them, and names a slab's buffer as each copy, which needs
+//    nothing of the kext;
+//  - MANAGED_BUFFER_SLABS (bit 22): the bundle lays its Managed buffers' CPU copies in its Shared
+//    buffers' slabs, its own pages among them, and names a slab's buffer as each copy
+//    (MANAGED_BUFFER_CREATE, which Submit posts as it posts MANAGED_TEXTURE_CREATE), which needs
+//    nothing more of the kext;
+//  - SMALL_ID_CHUNKS (bit 23): the kext grants the texture resource ids in chunks of
+//    RGFX_RESOURCE_ID_SMALL_CHUNK (RESOURCE_ID_SMALL_CHUNK, RgfxIdChunks.hpp), and the bundle
+//    takes its ids from chunks of that size;
+//  - DISPLAY_COLOR (bit 24): the display pipe takes its gamma selectors (5 to 7) and sends each
+//    transaction's gamma tables and colour matrix as DISPLAY_COLOR parts before its present, a
+//    transaction that sets only a colour as a present that keeps the surface shown
+//    (RgfxPipeColor.hpp), which needs nothing of the bundle;
+//  - MESH_PIPELINES (bit 25): the bundle makes mesh render pipelines and draws them, whose
+//    MESH_RENDER_PIPELINE_CREATE the kext admits as it does the other pipeline creates, its
+//    PIPELINE_REFLECTION answer carrying the mesh stages' limits after the record
+//    (RgfxSubmitGate.hpp);
+//  - SHARED_EVENT_NAMES (bit 26): a process hands its shared event to another through a port of
+//    the kext's (RgfxSharedEventUserClient.hpp), for which the kext posts SHARED_EVENT_NAME,
+//    SHARED_EVENT_IMPORT and SHARED_EVENT_UNNAME, and the bundle's events take the values other
+//    holders give them on a queue of their own;
+//  - OPENCL_MODE (bit 27): the bundle makes the GL renderer's OpenCL kernels' pipelines of OpenCL
+//    mode (RGFX_COMPUTE_PIPELINE_OPENCL_MODE), which needs nothing of the kext;
+//  - PRIVATE_RENDER_STATE (bit 28): the bundle's render pipeline creates carry their descriptors'
+//    private state (RGFX_RENDER_PIPELINE_PRIVATE_STATE), which needs nothing of the kext;
+//  - SURFACE_CACHE_REFUSED (bit 29), which a host whose GPU shares the CPU's memory offers: the
+//    kext asks the host, at a new cacheable block in place, whether its surface needs a device
+//    cache (RGFX_SURFACE_PAGES_ASK_CACHE, with the layout the bundle gives with its ask), and
+//    makes the block cached where the host answers RGFX_STATUS_CACHE, its cached blocks then kept
+//    as SURFACE_CACHE's are (RgfxSurfaceCaches.hpp);
+//  - SURFACE_DEFERRED_CARRY (bit 32), meaningful only with SURFACE_DEFERRED: the bundle lists, at
+//    its ask of a cacheable block in place, the few resident pages of its surface it finds in its
+//    mapping, and the kext defers a surface fresh but for those, carrying them in the deferral's
+//    runs once its read of the surface proves them (RgfxDeferCarry.hpp);
+//  - SCHEDULED_ASK (bit 33): a thread of the bundle's that waits for a command buffer to be
+//    scheduled (waitUntilScheduled) posts RGFX_CMD_SCHEDULED_ASK on the buffer's queue's ring,
+//    which the bundle writes itself, so it needs nothing of the kext;
+//  - PAGES_16K (bit 34), the arm64e kext alone (RGFX_GUEST_ARM64): its runs of guest RAM are whole
+//    16 KiB pages, as its kernel's pages are. A host whose page is 16 KiB shows its features over
+//    guest RAM (SURFACE_PAGES, PAGES_BUFFERS, HEAP_OVER_PAGES and those that go with them) only
+//    once the guest took it (design.md, "Negotiated features"), so the framebuffer first writes
+//    DRIVER_FEATURES_HI with it where offered (rgfxDriverFeaturesFirst), reads the offer again,
+//    and then writes both halves from that offer. The x86-64 kext never takes it, and reads the
+//    offer once, as before the bit;
+//  - DISPLAY_SCALE (bit 35): the device's DISPLAYS answer carries, after each display's record,
+//    the scale of the host screen that shows it (RgfxDisplayScale), which the framebuffer gives
+//    the OS as the display's density (RgfxDisplayIdentity.hpp: the x86-64 framebuffer's EDID and
+//    HiDPI modes, the arm64e framebuffer's DisplayAttributes and dot pitch), which needs nothing
+//    of the bundle;
+//  - TEXTURE_DID_MODIFY_DATA (bit 36): the bundle tells the host a texture's didModifyData
+//    (RGFX_CMD_TEXTURE_DID_MODIFY_DATA), whose message the kext admits as it does a Managed
+//    range's (RgfxSubmitGate.hpp), so a mipmapped texture over a buffer takes the bytes again;
+//  - DISPLAY_POWER (bit 37), the x86-64 kext alone: the framebuffer tells the host, with
+//    SET_DISPLAY_POWER, as the display's panel goes dark at the display's sleep and lights at its
+//    wake, from the display wrangler's power messages (RgfxDisplayPower.hpp), which needs nothing
+//    of the bundle; an arm64 guest has no display wrangler;
+//  - RATE_MAPS (bit 38): the bundle makes, resets and asks rasterization rate maps
+//    (RGFX_CMD_RATE_MAP_CREATE, _RESET and _QUERY), whose messages the kext admits as any create
+//    or query of the client's own objects (RgfxSubmitGate.hpp), waiting for their RATE_MAP_STATE
+//    or RATE_MAP_ANSWER, and names a map in a render pass's begin;
+//  - FUNCTION_POINTERS (bit 39): the bundle makes a compute pipeline's function handles and
+//    visible function tables (RGFX_CMD_FUNCTION_HANDLE_CREATE and _TABLE_CREATE), waiting for
+//    their FUNCTION_POINTER_STATE, and sets a table's entries (RGFX_CMD_FUNCTION_TABLE_SET,
+//    unanswered), which the kext admits as any create or write of the client's own objects
+//    (RgfxSubmitGate.hpp), and binds tables in a compute pass's ops;
+//  - DYNAMIC_LIBRARIES (bit 40): the bundle makes dynamic libraries of its libraries
+//    (RGFX_CMD_DYNAMIC_LIBRARY_CREATE), which the kext admits as any create of the client's own
+//    objects (RgfxSubmitGate.hpp), waiting for its COMPLETE, and names them at the end of a
+//    compute pipeline's create;
+//  - PIPELINE_KEYS (bit 41): the bundle asks each render and compute pipeline create's answer
+//    with its pipeline key, and the kext keeps the answers that carry one for every process
+//    (RgfxSharedPipelines.hpp), so an equal create of another process need not wait;
+//  - ICB_SLOTS_IN_PAGES (bit 42): the bundle writes an indirect command buffer's slots in a
+//    chunked pages block of the kext's (PagesChunked), cached memory of the process's own, and
+//    names them in RGFX_CMD_ICB_SLOTS_IN_PAGES, which the kext admits as it does ICB_SLOTS, a
+//    write into the client's own objects (RgfxSubmitGate.hpp);
+//  - DOORBELL_ASKS (bit 43): the bundle rings a queue's doorbell for a command buffer that asks
+//    for its CB_SUBMITTED with the ring's id and RGFX_DOORBELL_ASKS, and for anything else with
+//    the id alone (RgfxRingWriter::setDoorbellAsks), so the host may take the plain ones with no
+//    exit to its process; the kext writes what the bundle hands its doorbell call, so it needs
+//    nothing of the kext;
+//  - GUEST_TIMES (bit 44), meaningful only with HOST_TIME: the bundle starts each command buffer's
+//    stream with RGFX_OP_GUEST_TIMES, the guest's clock as the buffer was made, committed and put
+//    on its ring, and the framebuffer writes, after each VBLANK's reading of the host's clock, the
+//    reading's offset and bound in ring 0's header (RgfxVblankClock::offsetAt), for the host to
+//    split the time before it takes each buffer: a diagnostic;
+//  - READ_ONLY_PAGES (bit 45), meaningful only with PAGES_BUFFERS: the kext makes pages blocks of
+//    memory the process maps read-only too, wired for reading alone and marked so in their
+//    SURFACE_PAGES (RGFX_SURFACE_PAGES_READ_ONLY, rgfxPagesWiring), for the host to keep every
+//    object over them from writing their pages, and the bundle lays its no-copy buffers over
+//    read-only memory there with MTLResourceOptions bit 24, whose GPU writes the host drops;
+//  - DOORBELL_PAGES (bit 46): the accelerator binds a doorbell page of BAR 4 to each context it
+//    opens for a bundle that asks for one (RgfxDoorbellPages.hpp) and maps it into the context's
+//    process, where the bundle writes its queues' ring ids with no call into the kext, and the
+//    kext's own publish of a queue's ring (RgfxQueuePublish.hpp) rings there too;
+//  - PIPELINE_ANSWERS (bit 47), meaningful only with PIPELINE_KEYS: the framebuffer's start
+//    seeds the answers it keeps for every process (RgfxSharedPipelines.hpp) with those the device
+//    kept of keyed creates of its earlier runs (RGFX_CMD_PIPELINE_ANSWERS), so a create of a key
+//    an earlier boot made need not wait either.
+//
+// The accelerator answers the bundle's Features call with the feature word (rgfxFeatureWord), and
+// grants a queue's flags (kRgfxAccelMethodQueueCreate's seventh input) only where their feature
+// was taken (rgfxQueueFlagsGranted). RGFX_QUEUE_UNSHARED is never granted to a process that asks
+// for it: the kext alone sets it, from the kernel's own view of the client's task.
+//
+// Header-only and free of the kernel's headers, so its native test (tests/features_test.cpp)
+// builds it as the kext does.
+//
+// Our own code; it depends only on the committed wire header.
+#ifndef RGFX_FEATURES_HPP_
+#define RGFX_FEATURES_HPP_
+
+#include "reims_graphics_wire.h"
+
+#ifndef RGFX_GUEST_ARM64
+#define RGFX_GUEST_ARM64 0
+#endif
+
+// The bits the host acts on as it offers them, with no write: bits 0 to 2.
+constexpr uint64_t kRgfxOfferedFeatures =
+    RGFX_FEATURE_SURFACE_PAGES | RGFX_FEATURE_SURFACE_CACHE | RGFX_FEATURE_CB_SUBMITTED;
+
+// The bits from bit 3 the kext and its bundle carry out, which the framebuffer writes to
+// DRIVER_FEATURES where the host offers them.
+constexpr uint64_t kRgfxCarriedFeatures =
+    RGFX_FEATURE_PAGES_BUFFERS | RGFX_FEATURE_SURFACE_ORDER |
+    RGFX_FEATURE_INDIRECT_COMMAND_BUFFERS | RGFX_FEATURE_UNSHARED_QUEUES |
+    RGFX_FEATURE_MANAGED_AT_OFFSET | RGFX_FEATURE_HEAP_OVER_PAGES | RGFX_FEATURE_SUBMIT_ROOM |
+    RGFX_FEATURE_ICB_SLOTS | RGFX_FEATURE_COMMIT_ORDER | RGFX_FEATURE_SURFACE_DEFERRED |
+    RGFX_FEATURE_HOST_TIME | RGFX_FEATURE_MANAGED_TEXTURE_SLABS |
+    RGFX_FEATURE_MANAGED_BUFFER_SLABS | RGFX_FEATURE_SMALL_ID_CHUNKS | RGFX_FEATURE_DISPLAY_COLOR |
+    RGFX_FEATURE_MESH_PIPELINES | RGFX_FEATURE_SHARED_EVENT_NAMES | RGFX_FEATURE_OPENCL_MODE |
+    RGFX_FEATURE_PRIVATE_RENDER_STATE | RGFX_FEATURE_SURFACE_CACHE_REFUSED |
+    RGFX_FEATURE_SURFACE_DEFERRED_ASK | RGFX_FEATURE_SURFACE_DEFERRED_CARRY |
+    RGFX_FEATURE_SCHEDULED_ASK | RGFX_FEATURE_DISPLAY_SCALE |
+    RGFX_FEATURE_TEXTURE_DID_MODIFY_DATA | RGFX_FEATURE_RATE_MAPS |
+    RGFX_FEATURE_FUNCTION_POINTERS | RGFX_FEATURE_DYNAMIC_LIBRARIES | RGFX_FEATURE_PIPELINE_KEYS |
+    RGFX_FEATURE_ICB_SLOTS_IN_PAGES | RGFX_FEATURE_DOORBELL_ASKS | RGFX_FEATURE_GUEST_TIMES |
+    RGFX_FEATURE_READ_ONLY_PAGES | RGFX_FEATURE_DOORBELL_PAGES | RGFX_FEATURE_PIPELINE_ANSWERS |
+    (RGFX_GUEST_ARM64 ? RGFX_FEATURE_PAGES_16K : RGFX_FEATURE_DISPLAY_POWER);
+
+// What the framebuffer writes to DRIVER_FEATURES, given the host's offer.
+inline uint64_t rgfxDriverFeatures(uint64_t offered)
+{
+	return offered & kRgfxCarriedFeatures;
+}
+
+// What the framebuffer writes to DRIVER_FEATURES_HI before it reads the offer again, given the
+// host's first offer: PAGES_16K where the kext carries it (the arm64e kext) and the host offers
+// it, else nothing, and the offer is read once.
+inline uint64_t rgfxDriverFeaturesFirst(uint64_t offered)
+{
+	return offered & kRgfxCarriedFeatures & RGFX_FEATURE_PAGES_16K;
+}
+
+// The feature word the bundle works by: bits 0 to 2 as offered, and from bit 3 the ones the host
+// took (DRIVER_FEATURES read back), of those the kext carries out.
+inline uint64_t rgfxFeatureWord(uint64_t offered, uint64_t taken)
+{
+	return (offered & kRgfxOfferedFeatures) | (taken & kRgfxCarriedFeatures);
+}
+
+// The flags of `wanted` (RGFX_QUEUE_*) a queue gets, given the feature word: each one whose
+// feature was taken. A queue granted none is created without the flags tail, as a wire-2 kext
+// creates it.
+inline uint32_t rgfxQueueFlagsGranted(uint32_t wanted, uint64_t word)
+{
+	uint32_t allowed = 0;
+	if (word & RGFX_FEATURE_QUIET_SCHEDULED)
+		allowed |= RGFX_QUEUE_QUIET_SCHEDULED;
+	if (word & RGFX_FEATURE_CONSUMED_DOORBELL)
+		allowed |= RGFX_QUEUE_CONSUMED_DOORBELL;
+	return wanted & allowed;
+}
+
+// The flags a queue's QUEUE_CREATE carries: those `granted` to its process
+// (rgfxQueueFlagsGranted), and RGFX_QUEUE_UNSHARED for a queue of WindowServer's (`windowServer`,
+// the client's task as initWithTask found it) where the feature word holds UNSHARED_QUEUES. A
+// host that does not offer the feature never sees the flag, and a create with no flag goes
+// without the tail, as a wire-2 kext sends it.
+inline uint32_t rgfxQueueFlagsSent(uint32_t granted, bool windowServer, uint64_t word)
+{
+	if (windowServer && (word & RGFX_FEATURE_UNSHARED_QUEUES))
+		granted |= RGFX_QUEUE_UNSHARED;
+	return granted;
+}
+
+#endif // RGFX_FEATURES_HPP_

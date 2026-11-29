@@ -7,17 +7,17 @@
 //! - **At the creation**, synchronously on the calling thread: each stage's translation into
 //!   SPIR-V, unless the runtime's memo, the creation's binary archives or its shader cache on disk
 //!   holds it, then the variant's shader modules and layouts. The cache on disk is this
-//!   platform's `~/.cache/reims-vgpu-vulkan` ([`crate::platform`]), under a directory of each
+//!   platform's `reims-vgpu-vulkan` in the user's cache directory (`~/.cache` on Linux and macOS,
+//!   [`crate::os::user_cache_directory`]), under a directory of each
 //!   runtime build: a new build of the runtime starts from an empty one. [`creation`] times each
-//!   creator: render, compute and tile states, from a descriptor (a guest's deserialized one too,
-//!   whose decoding it times as well) or a function, the display's present pipelines, the
-//!   predication step's pipeline, libraries and function lookups.
+//!   creator: render and compute states, from a descriptor or a function, the display's present
+//!   pipelines, the predication step's pipeline, libraries and function lookups.
 //! - **At a state's first use**: a render state's `VkPipeline` of each graphics key (the pass's
 //!   formats and samples, the draw's topology, the encoder state the pipeline takes statically)
-//!   is made by the first draw that needs it, a compute or tile state's of each region
-//!   specialization by the first dispatch, inside that command's runtime call on the encoding
-//!   thread, where MoltenVK makes the Metal pipeline under it. [`encoder_call`] writes an encoder
-//!   command that takes [`SLOW_CALL`] or more, naming the pipeline state set last.
+//!   is made by the first draw that needs it, a compute state's of each region specialization by
+//!   the first dispatch, inside that command's runtime call on the encoding thread, where MoltenVK
+//!   makes the Metal pipeline under it. [`encoder_call`] writes an encoder command that takes
+//!   [`SLOW_CALL`] or more, naming the pipeline state set last.
 //! - **At the commit**: the commands of the indirect command buffers a command buffer executes
 //!   are recorded then, on the committing thread, making the `VkPipeline`s they need; [`commit`]
 //!   writes a commit that takes [`SLOW_CALL`] or more. Those whose records the GPU may write are
@@ -33,12 +33,6 @@
 //!   the median, 95th percentile and most of each leg from the commit to the handler, in the
 //!   times above. A queue's command buffers do not overlap in them, so its GPU legs' sum is how
 //!   long it held the GPU, its completions' detection included.
-//! - **Work counts.** Each summary also prints the device's cumulative runtime counters, to
-//!   distinguish repeated copies, replay, pipeline creation and queue drains during a stall.
-//! - **Resource creation.** [`resource_call`] times the runtime calls through
-//!   [`crate::answer::create`], including buffer imports and textures over IOSurfaces, and writes
-//!   those taking [`SLOW_CALL`] or longer. It records no resource contents or descriptors.
-//!   It also times the platform's reference releases, including their final destructors.
 //!
 //! **Measured** on the M3 Max (MoltenVK, runtime 60b8cadc9), a render state of the suite's
 //! `tri_vert` and `tri_frag` with one BGRA8 target, then three draws: with an empty shader cache
@@ -50,15 +44,15 @@ use std::collections::BTreeMap;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
 
-use metal2vulkan::pipeline::{RenderPipelineDescriptor, StageSource};
+use crate::core::platform::os::{Clock as _, MonoTime};
+use metal2vulkan::pipeline::{MeshPipelineDescriptor, RenderPipelineDescriptor, StageSource};
 use metal2vulkan_runtime as rt;
-use reims_vgpu_core::platform::os::{Clock as _, MonoTime};
 
+use crate::core::platform::types::NsErrorText;
+use crate::core::raise::RaiseResult;
+use crate::core::sync::Mutex;
+use crate::core::trace;
 use crate::os::OsClock;
-use reims_vgpu_core::platform::types::NsErrorText;
-use reims_vgpu_core::raise::RaiseResult;
-use reims_vgpu_core::sync::Mutex;
-use reims_vgpu_core::trace;
 
 /// An encoder command or a commit that takes this long or longer is written.
 pub const SLOW_CALL: Duration = Duration::from_millis(5);
@@ -109,6 +103,23 @@ pub fn render_stages(d: &RenderPipelineDescriptor) -> String {
         Some(fragment) => format!("vertex {}, fragment {}", stage(&d.vertex), stage(fragment)),
         None => format!("vertex {}, no fragment function", stage(&d.vertex)),
     }
+}
+
+/// A mesh render descriptor's stages as a line names them.
+pub fn mesh_stages(d: &MeshPipelineDescriptor) -> String {
+    let object = d
+        .object
+        .as_ref()
+        .map_or("no object function".to_owned(), |o| {
+            format!("object {}", stage(o))
+        });
+    let fragment = d
+        .fragment
+        .as_ref()
+        .map_or("no fragment function".to_owned(), |f| {
+            format!("fragment {}", stage(f))
+        });
+    format!("{object}, mesh {}, {fragment}", stage(&d.mesh))
 }
 
 /// A made state as a line names it, by its `uniqueIdentifier`.
@@ -166,34 +177,26 @@ pub fn creation<T>(
 /// What a render state leaves to its first use, as a creation line says it.
 pub const RENDER_LATER: &str = " (its VkPipelines are made at the draws that first need them)";
 
-/// Run a resource operation unchanged, writing only a slow call when diagnostics are on.
-pub fn resource_call<T>(sel: &str, operation: &str, call: impl FnOnce() -> T) -> T {
-    if !on() {
-        return call();
-    }
-    let start = now();
-    let out = call();
-    let elapsed = elapsed_since(start);
-    if elapsed >= SLOW_CALL {
-        log::debug!(
-            "{sel}: {:.1} ms in runtime resource {operation}",
-            ms(elapsed)
-        );
-    }
-    out
-}
-
-/// What a compute or tile state leaves to its first use, as a creation line says it.
+/// What a compute state leaves to its first use, as a creation line says it.
 pub const DISPATCH_LATER: &str =
     " (its VkPipelines are made at the dispatches that first need them)";
 
 /// Runs the encoder command `sel`'s runtime call `call`, and when the lines are on and it takes
 /// [`SLOW_CALL`] or more, writes its wall time on the encoding thread, naming the
 /// `uniqueIdentifier` of the pipeline state the encoder set last, if any (0 is none).
+#[inline]
 pub fn encoder_call<T>(sel: &str, pipeline: &AtomicU64, call: impl FnOnce() -> T) -> T {
     if !on() {
         return call();
     }
+    timed_encoder_call(sel, pipeline, call)
+}
+
+/// [`encoder_call`] with the lines on: out of line, as they are a diagnostic most runs leave
+/// off.
+#[cold]
+#[inline(never)]
+fn timed_encoder_call<T>(sel: &str, pipeline: &AtomicU64, call: impl FnOnce() -> T) -> T {
     let start = now();
     let out = call();
     let elapsed = elapsed_since(start);
@@ -264,9 +267,6 @@ pub fn commit<T>(cb: &rt::CommandBuffer, commit: impl FnOnce() -> T) -> T {
             return;
         }
         let lines = SUMMARY.lock().add(&late, &times);
-        if !lines.is_empty() {
-            log::debug!("runtime cumulative work: {:?}", cb.device().work_counts());
-        }
         for line in lines {
             log::debug!("{line}");
         }
@@ -523,12 +523,12 @@ mod tests {
     use std::sync::Arc;
     use std::sync::atomic::AtomicU64;
 
+    use crate::core::platform::command::{CommandBuffer as _, CommandQueue as _};
+    use crate::core::platform::device::GpuDevice as _;
+    use crate::core::platform::event::{EventRef, SharedEvent as _};
+    use crate::core::raise::OnFault;
+    use crate::core::sync::Mutex;
     use log::LevelFilter;
-    use reims_vgpu_core::platform::command::{CommandBuffer as _, CommandQueue as _};
-    use reims_vgpu_core::platform::device::GpuDevice as _;
-    use reims_vgpu_core::platform::event::{EventRef, SharedEvent as _};
-    use reims_vgpu_core::raise::OnFault;
-    use reims_vgpu_core::sync::Mutex;
 
     use super::*;
     use crate::gpu::device::tests::dev;
@@ -543,7 +543,7 @@ mod tests {
     fn hook() -> Seen {
         let seen = Seen::default();
         let lines = Arc::clone(&seen);
-        let installed = reims_vgpu_core::logging::set_hook(
+        let installed = crate::core::logging::set_hook(
             LevelFilter::Debug,
             Box::new(move |_, target, message| {
                 if target == module_path!().trim_end_matches("::tests") {
@@ -553,68 +553,6 @@ mod tests {
         );
         assert!(installed);
         seen
-    }
-
-    #[test]
-    fn resource_timing_preserves_answers_and_is_default_off() {
-        const CHILD_RESOURCE: &str = "REIMS_VGPU_RESOURCE_TIMING_CHILD";
-        if std::env::var_os(CHILD_RESOURCE).is_none() {
-            let out = std::process::Command::new(std::env::current_exe().unwrap())
-                .args([
-                    "--exact",
-                    "gpu::timing::tests::resource_timing_preserves_answers_and_is_default_off",
-                    "--test-threads=1",
-                ])
-                .env(CHILD_RESOURCE, "1")
-                .env_remove(reims_vgpu_core::logging::ENV_VAR)
-                .output()
-                .unwrap();
-            assert!(out.status.success(), "{out:?}");
-            return;
-        }
-        assert!(!on());
-        let calls = std::cell::Cell::new(0);
-        let answer = resource_call("off:", "creation", || {
-            calls.set(calls.get() + 1);
-            Err::<(), _>(7)
-        });
-        assert_eq!(answer, Err(7));
-        assert_eq!(calls.get(), 1);
-        let seen = hook();
-        let answer = resource_call("resource:", "creation", || {
-            calls.set(calls.get() + 1);
-            std::thread::sleep(SLOW_CALL + Duration::from_millis(1));
-            Ok::<_, ()>(9)
-        });
-        assert_eq!(answer, Ok(9));
-        assert_eq!(calls.get(), 2);
-        let lines = seen.lock();
-        assert_eq!(lines.len(), 1, "{lines:?}");
-        assert!(lines[0].starts_with("resource:: "), "{lines:?}");
-        assert!(
-            lines[0].ends_with(" ms in runtime resource creation"),
-            "{lines:?}"
-        );
-        drop(lines);
-        struct Released(Arc<std::sync::atomic::AtomicUsize>);
-        impl Drop for Released {
-            fn drop(&mut self) {
-                self.0.fetch_add(1, Ordering::SeqCst);
-                std::thread::sleep(SLOW_CALL + Duration::from_millis(1));
-            }
-        }
-        use reims_vgpu_core::platform::Handle as _;
-        let released = Arc::new(std::sync::atomic::AtomicUsize::new(0));
-        let first = crate::platform::Obj::new(Released(Arc::clone(&released)));
-        let last = first.clone_ref();
-        drop(first);
-        assert_eq!(released.load(Ordering::SeqCst), 0);
-        drop(last);
-        assert_eq!(released.load(Ordering::SeqCst), 1);
-        assert!(seen.lock().iter().any(|line| {
-            line.starts_with(std::any::type_name::<Released>())
-                && line.ends_with(" ms in runtime resource release")
-        }));
     }
 
     /// With this module's debug lines on, a creation, a slow encoder command and a command buffer
@@ -631,7 +569,7 @@ mod tests {
                     "--test-threads=1",
                 ])
                 .env(CHILD, "1")
-                .env_remove(reims_vgpu_core::logging::ENV_VAR)
+                .env_remove(crate::core::logging::ENV_VAR)
                 .output()
                 .unwrap();
             assert!(out.status.success(), "{out:?}");
@@ -761,8 +699,8 @@ mod tests {
     #[test]
     #[ignore = "a measurement, run by hand: prints the latencies"]
     fn commit_to_handler_latency() {
-        use reims_vgpu_core::platform::blit::{BlitCmd, BlitEncoder as _};
-        use reims_vgpu_core::platform::types::NsRange;
+        use crate::core::platform::blit::{BlitCmd, BlitEncoder as _};
+        use crate::core::platform::types::NsRange;
 
         let d = dev();
         let q = d.new_command_queue().unwrap();

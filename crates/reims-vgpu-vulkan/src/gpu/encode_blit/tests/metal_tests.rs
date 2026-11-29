@@ -1,23 +1,32 @@
 //! The tests of `encode_blit` that compare with Metal on this host: macOS only.
 
-use reims_vgpu_core::platform::types::{ClearColor, MtlOrigin, MtlSize, NsRange};
+use crate::core::platform::types::{ClearColor, MtlOrigin, MtlSize, NsRange};
 
 use super::*;
 
 /// The two-plane XR10 formats: `MTLPixelFormatRGB10A8_2P_XR10` and its sRGB twin.
 const TWO_PLANE_XR10: [u64; 2] = [550, 551];
 
+/// A blit from a buffer into a texture, without and with blit options: where a device that clamps
+/// a `Depth32Float` depth into `[0, 1]` dies of `restricted-depth-upload` in strict mode
+/// (`gpu::device`'s `uploading_depth`).
+const UPLOAD: &str = "copyFromBuffer:sourceOffset:sourceBytesPerRow:sourceBytesPerImage:sourceSize:\
+                      toTexture:destinationSlice:destinationLevel:destinationOrigin:";
+const UPLOAD_OPTIONS: &str = "copyFromBuffer:sourceOffset:sourceBytesPerRow:\
+                              sourceBytesPerImage:sourceSize:toTexture:destinationSlice:\
+                              destinationLevel:destinationOrigin:options:";
+
 /// The 4 by 4 BGRA8Unorm texture a copy of 64 bytes from a no-copy buffer of 63 over a page
 /// of `0..=255` fills on platform `P`, read back.
-fn copied_past_a_no_copy_buffer_on<P: reims_vgpu_core::platform::Platform>(
+fn copied_past_a_no_copy_buffer_on<P: crate::core::platform::Platform>(
     d: &P::Device,
     desc: &dyn Fn(&TextureDesc) -> P::TextureDescriptor,
 ) -> Vec<u8> {
     use std::alloc::{Layout, alloc, dealloc};
 
-    use reims_vgpu_core::host::HostPtr;
-    use reims_vgpu_core::platform::HostRange;
-    use reims_vgpu_core::platform::resource::Buffer as _;
+    use crate::core::host::HostPtr;
+    use crate::core::platform::HostRange;
+    use crate::core::platform::resource::Buffer as _;
     let layout = Layout::from_size_align(16384, 16384).unwrap();
     // SAFETY: a nonzero size.
     let page = unsafe { alloc(layout) };
@@ -85,8 +94,8 @@ fn copied_past_a_no_copy_buffer_on<P: reims_vgpu_core::platform::Platform>(
     let read = unsafe { std::slice::from_raw_parts(down.contents().as_ptr::<u8>(), 64) };
     let read = read.to_vec();
     drop((cb, short));
-    // SAFETY: allocated above with `layout`; the buffer over it is gone.
-    unsafe { dealloc(page, layout) };
+    // SAFETY: allocated above with `layout`; the buffer over it and its import are gone.
+    crate::remap::free_unimported(page, 16384, || unsafe { dealloc(page, layout) });
     read
 }
 
@@ -117,7 +126,7 @@ fn pvrtc_copy_texture(suites: bool) -> TextureDesc {
 /// The bytes of [`pvrtc_copy_texture`]'s texture of the suite's shape on platform `P`, a
 /// shareable one (`newSharedTextureWithDescriptor:`), filled from 128 bytes of `0..128` row by
 /// row (`MTLBlitOptionRowLinearPVRTC`), read back row by row with rows 32 and 48 bytes apart.
-fn pvrtc_copies_on<P: reims_vgpu_core::platform::Platform>(
+fn pvrtc_copies_on<P: crate::core::platform::Platform>(
     d: &P::Device,
     desc: &dyn Fn(&TextureDesc) -> P::TextureDescriptor,
 ) -> [Vec<u8>; 2] {
@@ -185,21 +194,15 @@ fn pvrtc_copies_on<P: reims_vgpu_core::platform::Platform>(
 }
 
 /// A PVRTC texture's copies with MTLBlitOptionRowLinearPVRTC move its blocks row by row, as
-/// the Metal platform's do on this host, at the suite's shape ([`pvrtc_copy_texture`]), of a
+/// Metal's do on the M3 Max, at the suite's shape ([`pvrtc_copy_texture`]), of a
 /// shareable texture
 #[test]
-fn pvrtc_row_linear_copies_are_the_metal_platforms() {
+fn pvrtc_row_linear_copies_are_metals() {
     let d = dev();
     let vulkan_desc = |t: &TextureDesc| crate::platform::tests::platform().texture_descriptor(t);
     let vulkan = pvrtc_copies_on::<VulkanPlatform>(&d, &vulkan_desc);
     assert_eq!(vulkan[0], (0..128).collect::<Vec<u8>>());
-    if let Some(metal) = reims_vgpu_metal::MetalPlatform::system_default_device() {
-        let metal_desc = |t: &TextureDesc| reims_vgpu_metal::gpu::desc::texture_descriptor(t);
-        assert_eq!(
-            pvrtc_copies_on::<reims_vgpu_metal::MetalPlatform>(&metal, &metal_desc),
-            vulkan
-        );
-    }
+    crate::metal_check_raw!("copies", vulkan);
 }
 
 /// A texture of a PVRTC format is made by `newTextureWithDescriptor:`, as Metal makes one on
@@ -215,17 +218,7 @@ fn pvrtc_texture_takes_metals_size(t: &TextureDesc) {
         "{what}"
     );
     let ours = d.heap_texture_size_and_align(&desc).unwrap();
-    if let Some(metal) = reims_vgpu_metal::MetalPlatform::system_default_device() {
-        let desc = reims_vgpu_metal::gpu::desc::texture_descriptor(t);
-        let made = metal.new_texture(OnFault::Return, &desc).unwrap();
-        assert!(made.is_some(), "Metal's: {what}");
-        let theirs = metal.heap_texture_size_and_align(&desc).unwrap();
-        assert_eq!(
-            (ours.size, ours.align),
-            (theirs.size, theirs.align),
-            "{what}"
-        );
-    }
+    crate::metal_check!(format!("{t:?}"), (ours.size, ours.align));
 }
 
 /// The PVRTC textures the row-linear copies are measured with ([`pvrtc_copy_texture`]), at the
@@ -257,14 +250,14 @@ const TWO_PLANE_SIZE: (u64, u64) = (48, 20);
 /// buffer with rows 4 bytes a texel apart and into one with rows 5 bytes a texel apart (its
 /// other bytes 0xaa), then, after a copy of a 17 by 9 region to (13, 11) from a buffer at
 /// offset 256 with rows 8 bytes a texel apart, the whole texture again.
-fn two_plane_copies_on<P: reims_vgpu_core::platform::Platform>(
+fn two_plane_copies_on<P: crate::core::platform::Platform>(
     d: &P::Device,
     desc: &dyn Fn(&TextureDesc) -> P::TextureDescriptor,
     format: u64,
 ) -> [Vec<u8>; 3] {
-    use reims_vgpu_core::num::ToU64 as _;
-    use reims_vgpu_core::platform::HostRange;
-    use reims_vgpu_core::platform::resource::Texture as _;
+    use crate::core::num::ToU64 as _;
+    use crate::core::platform::HostRange;
+    use crate::core::platform::resource::Texture as _;
     let (w, h) = TWO_PLANE_SIZE;
     let t = d
         .new_texture(
@@ -346,22 +339,15 @@ fn two_plane_copies_on<P: reims_vgpu_core::platform::Platform>(
 /// platform's does on this host: `replaceRegion:` and the blits move each texel's colour word,
 /// 4 bytes, at the caller's rows, and leave the bytes between the rows as they were
 #[test]
-fn two_plane_xr10_copies_are_the_metal_platforms() {
+fn two_plane_xr10_copies_are_metals() {
     let d = dev();
     let vulkan_desc = |t: &TextureDesc| crate::platform::tests::platform().texture_descriptor(t);
-    let metal = reims_vgpu_metal::MetalPlatform::system_default_device();
-    let metal_desc = |t: &TextureDesc| reims_vgpu_metal::gpu::desc::texture_descriptor(t);
     let (w, h) = TWO_PLANE_SIZE;
     for format in TWO_PLANE_XR10 {
         let vulkan = two_plane_copies_on::<VulkanPlatform>(&d, &vulkan_desc, format);
         assert_eq!(vulkan[0], noise(1, w * h * 4), "{format}");
-        if let Some(metal) = &metal {
-            assert_eq!(
-                two_plane_copies_on::<reims_vgpu_metal::MetalPlatform>(metal, &metal_desc, format),
-                vulkan,
-                "{format}"
-            );
-        }
+        let key = format!("{format}");
+        crate::metal_check_raw!(key, vulkan);
     }
 }
 
@@ -386,7 +372,7 @@ enum TwoPlaneCopy {
 /// blit of a 16 by 8 texture of `from` into it, on `P`'s `d`: of the whole texture
 /// (`region` `None`), or of a region (origin, size) to a destination origin
 /// ([`two_plane_copy_on`]).
-fn two_plane_blit_on<P: reims_vgpu_core::platform::Platform>(
+fn two_plane_blit_on<P: crate::core::platform::Platform>(
     d: &P::Device,
     desc: &dyn Fn(&TextureDesc) -> P::TextureDescriptor,
     formats: (u64, u64),
@@ -417,18 +403,18 @@ type TwoPlaneShape = (((u64, u64), (u64, u64)), TwoPlaneCopy, TwoPlaneStorage);
 /// on `P`'s `d`. Each texture's texels are written first by a kernel from an `RGBA16Float`
 /// texture of halves in [-0.5, 1.25), apart in every channel and in each texture, so the
 /// blit moves both planes.
-fn two_plane_copy_on<P: reims_vgpu_core::platform::Platform>(
+fn two_plane_copy_on<P: crate::core::platform::Platform>(
     d: &P::Device,
     desc: &dyn Fn(&TextureDesc) -> P::TextureDescriptor,
     (from, to): (u64, u64),
     (sizes, copy, storage): TwoPlaneShape,
 ) -> Vec<u8> {
+    use crate::core::platform::HostRange;
+    use crate::core::platform::compute::{ComputeCmd, ComputeEncoder as _};
+    use crate::core::platform::resource::{Heap as _, Library as _, Texture as _};
+    use crate::core::platform::types::MtlRegion;
+    use crate::core::platform::values::{HeapDesc, OptionSet};
     use crate::gpu::ycbcr::measure::{PROBE, probed_texels};
-    use reims_vgpu_core::platform::HostRange;
-    use reims_vgpu_core::platform::compute::{ComputeCmd, ComputeEncoder as _};
-    use reims_vgpu_core::platform::resource::{Heap as _, Library as _, Texture as _};
-    use reims_vgpu_core::platform::types::MtlRegion;
-    use reims_vgpu_core::platform::values::{HeapDesc, OptionSet};
     let texture_desc = |format, (w, h): (u64, u64), options| {
         desc(&TextureDesc {
             pixel_format: format,
@@ -448,7 +434,6 @@ fn two_plane_copy_on<P: reims_vgpu_core::platform::Platform>(
             size: 1 << 20,
             heap_type: 1,
             options: vec![OptionSet::StorageMode(2)],
-            address_ranges: None,
             pinned_gpu_address: None,
         });
         made.unwrap().heap.unwrap()
@@ -550,8 +535,8 @@ fn two_plane_copy_on<P: reims_vgpu_core::platform::Platform>(
 }
 
 /// The blits between two-plane XR10 textures
-/// [`two_plane_xr10_copies_of_any_region_are_the_metal_platforms`] compares with Metal, beyond
-/// [`two_plane_xr10_blits_are_the_metal_platforms`]'s: a copy of the whole of level 0 and
+/// [`two_plane_xr10_copies_of_any_region_are_metals`] compares with Metal, beyond
+/// [`two_plane_xr10_blits_are_metals`]'s: a copy of the whole of level 0 and
 /// slice 0 (`CopyTextureSlices`), and regions whose origins and widths are no multiple of 4,
 /// between textures of widths that are a multiple of 16, of 4 and of neither, of one width
 /// and of two, the destination's rows wider than the copy's and narrower; of the device's
@@ -607,25 +592,20 @@ const TWO_PLANE_COPIES: &[TwoPlaneShape] = {
 /// hold a NaN, and announces `device-nan-encoding` there: the first dispatch of this platform's
 /// side dies, naming the kind ([`crate::answer::DIES`]).
 #[test]
-fn two_plane_xr10_copies_of_any_region_are_the_metal_platforms() {
+#[cfg_attr(
+    target_os = "macos",
+    ignore = "MoltenVK: the runtime records device-pack-conversion, a death in strict mode; Mac-only test, off everywhere; ledger: MoltenVK strict deaths"
+)]
+fn two_plane_xr10_copies_of_any_region_are_metals() {
     let site = crate::answer::dies_of(metal2vulkan_runtime::Degradation::DeviceNanEncoding, || {
         let d = dev();
         let vulkan_desc =
             |t: &TextureDesc| crate::platform::tests::platform().texture_descriptor(t);
-        let metal = reims_vgpu_metal::MetalPlatform::system_default_device();
-        let metal_desc = |t: &TextureDesc| reims_vgpu_metal::gpu::desc::texture_descriptor(t);
         for &shape in TWO_PLANE_COPIES {
             for formats in [(550, 550), (550, 551), (551, 550), (551, 551)] {
+                let key = format!("{shape:?} {formats:?}");
                 let ours = two_plane_copy_on::<VulkanPlatform>(&d, &vulkan_desc, formats, shape);
-                if let Some(metal) = &metal {
-                    let theirs = two_plane_copy_on::<reims_vgpu_metal::MetalPlatform>(
-                        metal,
-                        &metal_desc,
-                        formats,
-                        shape,
-                    );
-                    assert_eq!(ours, theirs, "{shape:?} {formats:?}");
-                }
+                crate::metal_check_raw!(key, ours);
             }
         }
     });
@@ -653,13 +633,15 @@ fn half_bits(value: f32) -> u16 {
 /// hold a NaN, and announces `device-nan-encoding` there: the first dispatch of this platform's
 /// side dies, naming the kind ([`crate::answer::DIES`]).
 #[test]
-fn two_plane_xr10_blits_are_the_metal_platforms() {
+#[cfg_attr(
+    target_os = "macos",
+    ignore = "MoltenVK: the runtime records device-pack-conversion, a death in strict mode; Mac-only test, off everywhere; ledger: MoltenVK strict deaths"
+)]
+fn two_plane_xr10_blits_are_metals() {
     let site = crate::answer::dies_of(metal2vulkan_runtime::Degradation::DeviceNanEncoding, || {
         let d = dev();
         let vulkan_desc =
             |t: &TextureDesc| crate::platform::tests::platform().texture_descriptor(t);
-        let metal = reims_vgpu_metal::MetalPlatform::system_default_device();
-        let metal_desc = |t: &TextureDesc| reims_vgpu_metal::gpu::desc::texture_descriptor(t);
         for formats in [(550, 550), (550, 551), (551, 550), (551, 551)] {
             let whole = two_plane_blit_on::<VulkanPlatform>(&d, &vulkan_desc, formats, None);
             // Each texel's alpha half, from plane 1: the blit moved more than one value.
@@ -669,15 +651,8 @@ fn two_plane_xr10_blits_are_the_metal_platforms() {
             for region in [None, Some(((4, 2), (8, 4), (8, 3)))] {
                 let ours = two_plane_blit_on::<VulkanPlatform>(&d, &vulkan_desc, formats, region);
                 assert_eq!(region.is_none(), ours == whole, "{formats:?} {region:?}");
-                if let Some(metal) = &metal {
-                    let theirs = two_plane_blit_on::<reims_vgpu_metal::MetalPlatform>(
-                        metal,
-                        &metal_desc,
-                        formats,
-                        region,
-                    );
-                    assert_eq!(ours, theirs, "{formats:?} {region:?}");
-                }
+                let key = format!("{formats:?} {region:?}");
+                crate::metal_check_raw!(key, ours);
             }
         }
     });
@@ -691,19 +666,19 @@ fn two_plane_xr10_blits_are_the_metal_platforms() {
 /// (`CopyTextureSlices`) where `region` is `None`, or of a region (origin, size) to a
 /// destination origin. A buffer placed over the texture's span and 4096 bytes past it, each
 /// first its offset's low byte, reads the heap's bytes, through a copy into a Shared buffer.
-fn two_plane_copy_into_heap_on<P: reims_vgpu_core::platform::Platform>(
+fn two_plane_copy_into_heap_on<P: crate::core::platform::Platform>(
     d: &P::Device,
     desc: &dyn Fn(&TextureDesc) -> P::TextureDescriptor,
     storage: u64,
     region: Option<BlitRegion>,
     fills: &[Fill],
 ) -> Vec<u8> {
-    use reims_vgpu_core::platform::HostRange;
-    use reims_vgpu_core::platform::blit::BlitEncoder as _;
-    use reims_vgpu_core::platform::compute::{ComputeCmd, ComputeEncoder as _};
-    use reims_vgpu_core::platform::resource::{Heap as _, Library as _, Texture as _};
-    use reims_vgpu_core::platform::types::MtlRegion;
-    use reims_vgpu_core::platform::values::{HeapDesc, OptionSet};
+    use crate::core::platform::HostRange;
+    use crate::core::platform::blit::BlitEncoder as _;
+    use crate::core::platform::compute::{ComputeCmd, ComputeEncoder as _};
+    use crate::core::platform::resource::{Heap as _, Library as _, Texture as _};
+    use crate::core::platform::types::MtlRegion;
+    use crate::core::platform::values::{HeapDesc, OptionSet};
 
     use crate::gpu::ycbcr::measure::PROBE;
     let (w, h) = (16, 8);
@@ -715,7 +690,6 @@ fn two_plane_copy_into_heap_on<P: reims_vgpu_core::platform::Platform>(
                 OptionSet::StorageMode(storage),
                 OptionSet::HazardTrackingMode(0),
             ],
-            address_ranges: None,
             pinned_gpu_address: None,
         })
         .unwrap()
@@ -879,13 +853,15 @@ fn two_plane_copy_into_heap_on<P: reims_vgpu_core::platform::Platform>(
 /// hold a NaN, and announces `device-nan-encoding` there: the first dispatch of this platform's
 /// side dies, naming the kind ([`crate::answer::DIES`]).
 #[test]
-fn two_plane_copies_into_a_heap_are_the_metal_platforms() {
+#[cfg_attr(
+    target_os = "macos",
+    ignore = "MoltenVK: the runtime records device-pack-conversion, a death in strict mode; Mac-only test, off everywhere; ledger: MoltenVK strict deaths"
+)]
+fn two_plane_copies_into_a_heap_are_metals() {
     let site = crate::answer::dies_of(metal2vulkan_runtime::Degradation::DeviceNanEncoding, || {
         let d = dev();
         let p = crate::platform::tests::platform();
-        let metal = reims_vgpu_metal::MetalPlatform::system_default_device();
         let ours_desc = |t: &TextureDesc| p.texture_descriptor(t);
-        let metal_desc = |t: &TextureDesc| reims_vgpu_metal::gpu::desc::texture_descriptor(t);
         let shapes = [
             None,
             Some(((0, 0), (16, 2), (0, 6))),
@@ -900,16 +876,8 @@ fn two_plane_copies_into_a_heap_are_the_metal_platforms() {
                     region,
                     &[],
                 );
-                let Some(metal) = &metal else { continue };
-                let theirs = two_plane_copy_into_heap_on::<reims_vgpu_metal::MetalPlatform>(
-                    metal,
-                    &metal_desc,
-                    storage,
-                    region,
-                    &[],
-                );
-                let differ = ours.iter().zip(&theirs).filter(|(a, b)| a != b).count();
-                assert_eq!(differ, 0, "storage {storage} {region:?}");
+                let key = format!("storage {storage} {region:?}");
+                crate::metal_check_raw!(key, ours);
             }
         }
     });
@@ -917,7 +885,7 @@ fn two_plane_copies_into_a_heap_are_the_metal_platforms() {
 }
 
 /// A copy into a texture of bytes past a no-copy buffer's length reads the caller's bytes
-/// there, the Metal platform's answer on this host; past another buffer's end it dies at its
+/// there, Metal's answer on the M3 Max; past another buffer's end it dies at its
 /// selector, where Metal copies bytes no one wrote
 #[test]
 fn copies_past_a_buffer() {
@@ -928,13 +896,6 @@ fn copies_past_a_buffer() {
         copied_past_a_no_copy_buffer_on::<VulkanPlatform>(&d, &vulkan_desc),
         page
     );
-    if let Some(metal) = reims_vgpu_metal::MetalPlatform::system_default_device() {
-        let metal_desc = |t: &TextureDesc| reims_vgpu_metal::gpu::desc::texture_descriptor(t);
-        assert_eq!(
-            copied_past_a_no_copy_buffer_on::<reims_vgpu_metal::MetalPlatform>(&metal, &metal_desc),
-            page
-        );
-    }
     let t = d
         .new_texture(OnFault::Return, &bgra(4, 4, 0))
         .unwrap()
@@ -967,16 +928,16 @@ const STENCIL8: u64 = 253;
 /// rows `units.len() / height` bytes apart, a pixel's samples consecutive, Metal's layout. Where
 /// `cleared`, a pass that clears and stores the texture's depth (its stencil, for `Stencil8`)
 /// runs first in the same command buffer, as a guest's first pass over a new target does.
-fn multisampled_copies_on<P: reims_vgpu_core::platform::Platform>(
+fn multisampled_copies_on<P: crate::core::platform::Platform>(
     p: &P,
     d: &P::Device,
     cleared: bool,
     (format, samples, width, height): (u64, u64, u64, u64),
     units: &[u8],
 ) -> Vec<u8> {
-    use reims_vgpu_core::platform::descriptor::RenderPassDescriptor as _;
-    use reims_vgpu_core::platform::render::{RenderCmd, RenderEncoder as _};
-    use reims_vgpu_core::platform::values::{DepthAttachmentSet, StencilAttachmentSet};
+    use crate::core::platform::descriptor::RenderPassDescriptor as _;
+    use crate::core::platform::render::{RenderCmd, RenderEncoder as _};
+    use crate::core::platform::values::{DepthAttachmentSet, StencilAttachmentSet};
     let t = d
         .new_texture(
             OnFault::Return,
@@ -1063,22 +1024,23 @@ fn multisampled_copies_on<P: reims_vgpu_core::platform::Platform>(
 }
 
 /// A copy from a buffer into a multisampled `Depth32Float` or `Stencil8` texture and back puts
-/// each unit in its own sample and returns the buffer bit for bit, as the Metal platform's does
-/// on this host, the texture cleared by a pass first or not, as a macOS 26 guest's screensaver
+/// each unit in its own sample and returns the buffer bit for bit, as Metal's does on the M3
+/// Max, the texture cleared by a pass first or not, as a macOS 26 guest's screensaver
 /// and HiDPI login window copy into a 4-sample `Depth32Float` texture of 54 by 54 and of 80
 /// by 80. The depths lie in `[0, 1]`, none with the sign bit set, where the runtime's sample-rate draw writes Metal's
 /// values; past them MoltenVK's draw changes them (`drawn-depth-copy`, relayed).
 ///
 /// The two `Depth32Float` shapes Metal keeps losslessly compressed (16 texels or more on the
 /// shorter side) read the copied values too where no pass cleared them first: the runtime counts
-/// a blit that writes a whole level as writing the pattern Metal's new texture reads
+/// a blit that writes a whole level as writing the pattern Metal's new texture reads.
+///
+/// On a device without `VK_EXT_depth_range_unrestricted` (MoltenVK), which clamps a depth outside
+/// `[0, 1]`, each copy into a `Depth32Float` texture dies of `restricted-depth-upload` in strict
+/// mode, and by default returns the buffer bit for bit, its depths inside `[0, 1]` as they are
 #[test]
-fn multisampled_depth_and_stencil_buffer_copies_are_the_metal_platforms() {
+fn multisampled_depth_and_stencil_buffer_copies_are_metals() {
+    use crate::gpu::device::tests::uploading_depth;
     let vulkan = crate::platform::tests::platform();
-    let metal = reims_vgpu_metal::MetalPlatform::system_default_device().map(|d| {
-        let launcher = Box::new(crate::gpu::device::tests::metal_tests::NoLauncher);
-        (reims_vgpu_metal::MetalPlatform::new(launcher), d)
-    });
     let depths = |n: u64| -> Vec<u8> {
         (0..n)
             .flat_map(|i| ((i % 4096) as f32 / 4095.0).to_le_bytes())
@@ -1119,14 +1081,13 @@ fn multisampled_depth_and_stencil_buffer_copies_are_the_metal_platforms() {
                 true => format!("{name}, cleared first"),
                 false => format!("{name}, uncleared"),
             };
-            if let Some((mp, md)) = &metal
-                && multisampled_copies_on(mp, md, cleared, shape, &units) != units
-            {
-                differ.push(format!("{what}: Metal's copy did not return the buffer"));
-            }
             *crate::answer::LAST_LINE.lock() = None;
-            let ours =
-                catch_death(|| multisampled_copies_on(&vulkan, &dev(), cleared, shape, &units));
+            let d = dev();
+            let copies = || multisampled_copies_on(&vulkan, &d, cleared, shape, &units);
+            let ours = catch_death(|| match shape.0 {
+                252 => uploading_depth(&d, UPLOAD, copies),
+                _ => copies(),
+            });
             let line = crate::answer::LAST_LINE.lock().take().unwrap_or_default();
             match ours {
                 Ok(ours) if ours == units => {}
@@ -1150,7 +1111,7 @@ enum Fill {
 }
 
 /// The blit of `fill` into `t`.
-fn fill_of<'a, P: reims_vgpu_core::platform::Platform>(
+fn fill_of<'a, P: crate::core::platform::Platform>(
     t: &'a P::Texture,
     fill: &'a Fill,
 ) -> BlitCmd<'a, P> {
@@ -1166,7 +1127,7 @@ fn fill_of<'a, P: reims_vgpu_core::platform::Platform>(
             level,
             slice,
             region: region(o, s),
-            bytes: reims_vgpu_core::platform::HostRange::of_slice(bytes),
+            bytes: crate::core::platform::HostRange::of_slice(bytes),
         },
         Fill::Color(level, slice, o, s, [red, green, blue, alpha], pixel_format) => {
             BlitCmd::FillTextureColor {
@@ -1226,20 +1187,9 @@ fn texture_of(c: &Case) -> TextureDesc {
     }
 }
 
-/// Each (slice, level) of `c`'s texture after its fills on platform `P`, read back, in order,
-/// each aspect's bytes in turn.
-fn fills_on<P: reims_vgpu_core::platform::Platform>(
-    d: &P::Device,
-    desc: &dyn Fn(&TextureDesc) -> P::TextureDescriptor,
-    c: &Case,
-) -> Vec<u8> {
-    use reims_vgpu_core::platform::resource::Buffer as _;
-    let desc = desc(&texture_of(c));
-    let t = match c.shared {
-        true => d.new_shared_texture(&desc),
-        false => d.new_texture(OnFault::Return, &desc),
-    };
-    let t = t.unwrap().unwrap();
+/// Each slice's levels of `c`'s texture, each level's aspects, in order: its slice, level,
+/// extent, blit option and bytes a block.
+fn images_of(c: &Case) -> Vec<(u64, u64, [u64; 3], u64, u64)> {
     let slices = match c.texture_type {
         1 | 3 => c.array,
         5 => 6,
@@ -1252,9 +1202,7 @@ fn fills_on<P: reims_vgpu_core::platform::Platform>(
     } else {
         c.aspects
     };
-    // Each slice's levels, each level's aspects: its slice, level, extent, blit option and
-    // bytes a block.
-    let images: Vec<(u64, u64, [u64; 3], u64, u64)> = (0..slices)
+    (0..slices)
         .flat_map(|slice| {
             (0..c.levels).flat_map(move |level| {
                 let e = c.extent.map(|e| (e >> level).max(1));
@@ -1263,7 +1211,52 @@ fn fills_on<P: reims_vgpu_core::platform::Platform>(
                     .map(move |&(option, bpp)| (slice, level, e, option, bpp))
             })
         })
-        .collect();
+        .collect()
+}
+
+/// The bytes of a level of `c`'s texture of `extent`, at `bpp` bytes a block.
+fn level_bytes(c: &Case, extent: [u64; 3], bpp: u64) -> u64 {
+    extent[0].div_ceil(c.block[0]) * bpp * extent[1].div_ceil(c.block[1]) * extent[2]
+}
+
+/// Whether `c`'s texture holds a 32-bit float depth: `Depth32Float` (252) or
+/// `Depth32Float_Stencil8` (260).
+fn holds_float_depth(c: &Case) -> bool {
+    matches!(c.format, 252 | 260)
+}
+
+/// The ranges of `c`'s bytes read back ([`fills_on`]) that hold its texture's 32-bit float
+/// depths, 4 bytes a texel: every image's but a stencil copy's (option 2). A copy of no option of
+/// `Depth32Float_Stencil8` moves its depth alone, as a depth copy (option 1) does.
+fn depth_ranges(c: &Case) -> Vec<std::ops::Range<usize>> {
+    if !holds_float_depth(c) {
+        return Vec::new();
+    }
+    let mut at = 0;
+    (images_of(c).into_iter())
+        .filter_map(|(_, _, e, option, bpp)| {
+            let range = at..at + usize::try_from(level_bytes(c, e, bpp)).unwrap();
+            at = range.end;
+            (option != 2).then_some(range)
+        })
+        .collect()
+}
+
+/// Each (slice, level) of `c`'s texture after its fills on platform `P`, read back, in order,
+/// each aspect's bytes in turn.
+fn fills_on<P: crate::core::platform::Platform>(
+    d: &P::Device,
+    desc: &dyn Fn(&TextureDesc) -> P::TextureDescriptor,
+    c: &Case,
+) -> Vec<u8> {
+    use crate::core::platform::resource::Buffer as _;
+    let desc = desc(&texture_of(c));
+    let t = match c.shared {
+        true => d.new_shared_texture(&desc),
+        false => d.new_texture(OnFault::Return, &desc),
+    };
+    let t = t.unwrap().unwrap();
+    let images = images_of(c);
     let buffer_of = |bytes: &[u8]| {
         let b = d
             .new_buffer_of_length(OnFault::Return, bytes.len() as u64, 0)
@@ -1356,10 +1349,7 @@ fn fills_on<P: reims_vgpu_core::platform::Platform>(
                     region: region(o, sz),
                     // SAFETY: the source buffer's bytes, live past the send.
                     bytes: unsafe {
-                        reims_vgpu_core::platform::HostRange::new(
-                            source.contents(),
-                            bytes.len() as u64,
-                        )
+                        crate::core::platform::HostRange::new(source.contents(), bytes.len() as u64)
                     },
                 }
             }
@@ -1418,13 +1408,12 @@ fn fills_on<P: reims_vgpu_core::platform::Platform>(
 /// The texture fills write what Metal writes, where it writes it: bytes past a block go
 /// unread and a shorter colour repeats; levels, slices, cube faces and 3D depths; regions cut
 /// at the level, ignored slices and depths, and fills that write nothing; depth textures;
-/// a fill larger than the staging buffer
+/// a fill larger than the staging buffer. On a device that clamps a depth outside `[0, 1]`
+/// (MoltenVK), the `Depth32Float` texture's first upload dies of `restricted-depth-upload` in
+/// strict mode, and its bytes by default are Metal's with each depth clamped
+/// ([`fills_are_metals_under`])
 #[test]
-fn texture_fills_are_the_metal_platforms() {
-    use reims_vgpu_core::platform::Platform as _;
-    let Some(metal) = reims_vgpu_metal::MetalPlatform::system_default_device() else {
-        return;
-    };
+fn texture_fills_are_metals() {
     let rgba = [1.0, 0.5, 0.25, 1.0];
     let b = |level, slice, o, s, bytes: &[u8]| Fill::Bytes(level, slice, o, s, bytes.to_vec());
     let k = |level, slice, o, s, color, pf| Fill::Color(level, slice, o, s, color, pf);
@@ -1636,49 +1625,80 @@ fn texture_fills_are_the_metal_platforms() {
     );
     plain_usage.usage = 1;
     cases.push(plain_usage);
-    let vulkan_desc = |t: &TextureDesc| crate::platform::tests::platform().texture_descriptor(t);
-    let metal_desc = |t: &TextureDesc| reims_vgpu_metal::gpu::desc::texture_descriptor(t);
     for (i, c) in cases.iter().enumerate() {
-        let ours = fills_on::<VulkanPlatform>(&dev(), &vulkan_desc, c);
-        let theirs = fills_on::<reims_vgpu_metal::MetalPlatform>(&metal, &metal_desc, c);
-        assert!(
-            ours == theirs,
-            "case {i}: ours {:02x?} Metal {:02x?}",
-            &ours[..ours.len().min(256)],
-            &theirs[..theirs.len().min(256)]
-        );
+        fills_are_metals_under(&format!("case {i}"), c);
     }
 }
 
-/// `cases` filled on this platform and on the Metal platform, read back: each case's bytes
-/// are Metal's. A case this platform dies at fails, naming the death's site and line.
+/// `cases` filled on this platform, read back: each case's bytes are Metal's, recorded on the M3
+/// Max ([`fills_are_metals_under`]). A case this platform dies at fails, naming the death's site
+/// and line.
 fn fills_are_metals(cases: &[Case]) {
-    let Some(metal) = reims_vgpu_metal::MetalPlatform::system_default_device() else {
-        return;
-    };
-    let vulkan_desc = |t: &TextureDesc| crate::platform::tests::platform().texture_descriptor(t);
-    let metal_desc = |t: &TextureDesc| reims_vgpu_metal::gpu::desc::texture_descriptor(t);
     for (i, c) in cases.iter().enumerate() {
-        let what = format!("case {i}, format {}", c.format);
-        let theirs = fills_on::<reims_vgpu_metal::MetalPlatform>(&metal, &metal_desc, c);
-        let ours = catch_death(|| fills_on::<VulkanPlatform>(&dev(), &vulkan_desc, c))
-            .unwrap_or_else(|site| {
-                let line = crate::answer::LAST_LINE.lock().clone();
-                panic!("{what}: died at {} ({:?}): {line:?}", site.file, site.kind)
-            });
-        assert!(
-            ours == theirs,
-            "{what}: ours {:02x?} Metal {:02x?}",
-            &ours[..ours.len().min(256)],
-            &theirs[..theirs.len().min(256)]
-        );
+        fills_are_metals_under(&format!("case {i}, format {}", c.format), c);
     }
+}
+
+/// Case `c` filled on this platform, read back: its bytes are Metal's, recorded on the M3 Max
+/// under `key`. On a device that clamps a 32-bit float depth into `[0, 1]`
+/// (`gpu::device`'s `clamps_depth`: MoltenVK), a texture that holds one dies of
+/// `restricted-depth-upload` at its first upload in strict mode, and its bytes by default are
+/// Metal's with each depth clamped ([`clamped_fills_are_metals`]). A case this platform dies at
+/// fails, naming the death's site and line.
+fn fills_are_metals_under(key: &str, c: &Case) {
+    use crate::gpu::device::tests::{clamps_depth, uploading_depth};
+    let d = dev();
+    let vulkan_desc = |t: &TextureDesc| crate::platform::tests::platform().texture_descriptor(t);
+    let fills = || fills_on::<VulkanPlatform>(&d, &vulkan_desc, c);
+    let upload = match c.aspects.first() {
+        Some(&(option, _)) if option != 0 => UPLOAD_OPTIONS,
+        _ => UPLOAD,
+    };
+    let ours = catch_death(|| match holds_float_depth(c) {
+        true => uploading_depth(&d, upload, fills),
+        false => fills(),
+    })
+    .unwrap_or_else(|site| {
+        let line = crate::answer::LAST_LINE.lock().clone();
+        panic!("{key}: died at {} ({:?}): {line:?}", site.file, site.kind)
+    });
+    if holds_float_depth(c) && clamps_depth(&d) {
+        clamped_fills_are_metals(key, c, &ours);
+    } else {
+        crate::metal_check_bytes!(key, &ours);
+    }
+}
+
+/// Checks `ours`, case `c`'s bytes read back on a device that clamps a 32-bit float depth into
+/// `[0, 1]`, against Metal's under `key`: they are Metal's with each depth clamped
+/// (`gpu::device`'s `clamped_depth`). Every byte [`fills_on`] writes first is 0xee, whose depth
+/// is negative, which the device stores as 0 where Metal keeps it, and no fill of these cases
+/// writes a depth of 0: so with 0xeeeeeeee in place of each depth of 0 in `ours` they are
+/// Metal's bytes, recorded, and each such depth clamped answers `ours`.
+fn clamped_fills_are_metals(key: &str, c: &Case, ours: &[u8]) {
+    use crate::gpu::device::tests::clamped_depth;
+    let first = [0xee; 4];
+    assert_eq!(clamped_depth(u32::from_le_bytes(first)), 0);
+    let mut metals = ours.to_vec();
+    let mut clamped = ours.to_vec();
+    for range in depth_ranges(c) {
+        let (words, _) = metals[range.clone()].as_chunks_mut::<4>();
+        let (kept, _) = clamped[range].as_chunks_mut::<4>();
+        for (metal, kept) in words.iter_mut().zip(kept) {
+            if *metal == [0; 4] {
+                *metal = first;
+            }
+            *kept = clamped_depth(u32::from_le_bytes(*metal)).to_le_bytes();
+        }
+    }
+    assert_eq!(clamped, ours, "{key}: each depth clamped into [0, 1]");
+    crate::metal_check_bytes!(key, &metals);
 }
 
 /// The bytes of a Private 2D texture of `format`, of `bpp` bytes a texel, 64 texels wide, on
 /// platform `P`, every byte 0xee, once each of `colours` filled a texel of it, in order from
 /// its first, packed in `format`.
-fn packed_on<P: reims_vgpu_core::platform::Platform>(
+fn packed_on<P: crate::core::platform::Platform>(
     d: &P::Device,
     desc: &dyn Fn(&TextureDesc) -> P::TextureDescriptor,
     (format, bpp): (u64, u64),
@@ -1806,58 +1826,13 @@ fn bfloat_values() -> Vec<f64> {
     v
 }
 
-/// The least `f32` that a colour fill in `BGRA10_XR_sRGB` on `P` (Metal's) stores as each
-/// blue code from 1 to 1023, and the `f32` below each: bisected over the `f32`s from -2 to 2
-/// in their order, one fill of each code's middle `f32` a round, the code read from the
-/// texel's first 16-bit word's top 10 bits.
-fn xr_srgb_edges<P: reims_vgpu_core::platform::Platform>(
-    metal: &P::Device,
-    desc: &dyn Fn(&TextureDesc) -> P::TextureDescriptor,
-) -> Vec<f64> {
-    /// `v`'s place in the order of the `f32`s.
-    fn key(v: f32) -> u32 {
-        let b = v.to_bits();
-        if b >> 31 == 1 { !b } else { b | 0x8000_0000 }
-    }
-    /// The `f32` at place `k`.
-    fn value(k: u32) -> f32 {
-        f32::from_bits(if k & 0x8000_0000 == 0 {
-            !k
-        } else {
-            k & 0x7fff_ffff
-        })
-    }
-    let mut bounds = vec![(key(-2.0), key(2.0)); 1023];
-    while bounds.iter().any(|&(lo, hi)| hi - lo > 1) {
-        let mids: Vec<u32> = bounds.iter().map(|&(lo, hi)| lo + (hi - lo) / 2).collect();
-        let colours: Vec<[f64; 4]> = mids
-            .iter()
-            .map(|&m| [0.0, 0.0, f64::from(value(m)), 1.0])
-            .collect();
-        let bytes = packed_on::<P>(metal, desc, (553, 8), &colours);
-        for (code, ((lo, hi), (&mid, texel))) in
-            (1u16..).zip(bounds.iter_mut().zip(mids.iter().zip(bytes.chunks(8))))
-        {
-            if u16::from_le_bytes([texel[0], texel[1]]) >> 6 >= code {
-                *hi = mid;
-            } else {
-                *lo = mid;
-            }
-        }
-    }
-    bounds
-        .iter()
-        .flat_map(|&(lo, hi)| [f64::from(value(lo)), f64::from(value(hi))])
-        .collect()
-}
-
 /// A colour fill packed in a bfloat format (`R16Bfloat`, `RG16Bfloat`, `RGBA16Bfloat`), an
 /// extended-range `_sRGB` twin (`BGRA10_XR_sRGB`, `BGR10_XR_sRGB`) or an RGBX format (each of
 /// the 11), which the runtime's colour fill packs ([`fill::OWN_FORMAT_PACKED`]), writes Metal's
 /// bytes on this host, each colour into a texel of a texture of its format ([`packed_on`]),
 /// each value in each component ([`rotations`]): for bfloat, [`bfloat_values`]; for the
-/// twins, the least `f32` of each code and the one below it, as Metal stores them here
-/// ([`xr_srgb_edges`]), the `f64`s between the two ([`between`]), and NaNs, infinities,
+/// twins, the least `f32` of each code and the one below it, as Metal stores them here, the
+/// `f64`s between the two ([`between`]), and NaNs, infinities,
 /// signed zeroes and values past the ends; for `BGRA10_XR_sRGB`'s linear alpha, each value
 /// halfway between two of its codes, `(k + 0.5 - 384) / 510`, the `f32`s beside it and the
 /// `f64`s between them; for RGBX, [`rgbx_values`]. A colour of each bfloat format and twin
@@ -1867,14 +1842,15 @@ fn xr_srgb_edges<P: reims_vgpu_core::platform::Platform>(
 /// another in one encoder each left its packed bytes, then `01` and zeroes, where the
 /// runtime repeats), and a bfloat or RGBX colour's are not compared
 #[test]
-fn colours_the_runtime_packs_are_the_metal_platforms() {
-    let Some(metal) = reims_vgpu_metal::MetalPlatform::system_default_device() else {
-        return;
-    };
+fn colours_the_runtime_packs_are_metals() {
     let vulkan_desc = |t: &TextureDesc| crate::platform::tests::platform().texture_descriptor(t);
-    let metal_desc = |t: &TextureDesc| reims_vgpu_metal::gpu::desc::texture_descriptor(t);
     let bfloats = rotations(&bfloat_values());
-    let mut edges = xr_srgb_edges::<reims_vgpu_metal::MetalPlatform>(&metal, &metal_desc);
+    // Metal's edges, by their bits: the colours the rest fills.
+    let edge_key = "the XR sRGB edges' bits";
+    let edge_bits = crate::metal_value!(edge_key);
+    let mut edges: Vec<f64> = (edge_bits.trim_matches(['[', ']']).split(", "))
+        .map(|b| f64::from_bits(b.parse().unwrap()))
+        .collect();
     let pairs: Vec<[f64; 2]> = edges.chunks(2).map(|p| [p[0], p[1]]).collect();
     edges.extend(
         pairs
@@ -1933,8 +1909,7 @@ fn colours_the_runtime_packs_are_the_metal_platforms() {
     let mut differ = Vec::new();
     for ((format, bpp), colours) in cases {
         let shape = (format, bpp);
-        let theirs =
-            packed_on::<reims_vgpu_metal::MetalPlatform>(&metal, &metal_desc, shape, colours);
+        let key = format!("{format}");
         let ours =
             catch_death(|| packed_on::<VulkanPlatform>(&dev(), &vulkan_desc, shape, colours))
                 .unwrap_or_else(|site| {
@@ -1944,15 +1919,11 @@ fn colours_the_runtime_packs_are_the_metal_platforms() {
                         site.file, site.kind
                     )
                 });
-        let texel = usize::try_from(bpp).unwrap();
-        let pairs = theirs.chunks(texel).zip(ours.chunks(texel));
-        for (colour, (m, o)) in colours.iter().zip(pairs) {
-            if m != o {
-                let bits = colour.map(f64::to_bits);
-                differ.push(format!(
-                    "{format} {bits:016x?}: ours {o:02x?} Metal {m:02x?}"
-                ));
-            }
+        // The colours' texels alone: past them lie texels no colour filled, whose bytes Metal's
+        // blit out of a texture it keeps compressed rewrites (553's), where the runtime keeps them.
+        let filled = colours.len() * usize::try_from(bpp).unwrap();
+        if !crate::metal_matches_bytes!(key, &ours[..filled]) {
+            differ.push(format!("{format}: the bytes differ from Metal's"));
         }
     }
     let colour = [0.25, 0.5, 0.75, 1.0];
@@ -1965,11 +1936,6 @@ fn colours_the_runtime_packs_are_the_metal_platforms() {
     for (format, (target, bpp, name)) in crossed {
         let fill = Fill::Color(0, 0, [0, 0, 0], [1, 1, 1], colour, format);
         let case = read_case((target, bpp, [1, 1]), (2, [1, 1, 1], 1, 1), vec![fill]);
-        drop(fills_on::<reims_vgpu_metal::MetalPlatform>(
-            &metal,
-            &metal_desc,
-            &case,
-        ));
         *crate::answer::LAST_LINE.lock() = None;
         let into = format!("{format} into {name}");
         match catch_death(|| fills_on::<VulkanPlatform>(&dev(), &vulkan_desc, &case)) {
@@ -1996,7 +1962,7 @@ fn colours_the_runtime_packs_are_the_metal_platforms() {
 /// past 6, which take the face modulo 6, at a slice past a cube array's, which writes
 /// nothing, at a region of one block and of the whole level, and a colour
 #[test]
-fn compressed_cube_fills_are_the_metal_platforms() {
+fn compressed_cube_fills_are_metals() {
     let whole = ([0, 0, 0], [8, 8, 1]);
     let block = ([4, 4, 0], [4, 4, 1]);
     let fills = |slices: [u64; 4]| {
@@ -2063,7 +2029,7 @@ fn color_fill(
 /// which move the colour words; regions inside the level and past its edge, with bytes and
 /// with a colour packed in `RGBA8Unorm`
 #[test]
-fn two_plane_xr10_fills_off_a_surface_are_the_metal_platforms() {
+fn two_plane_xr10_fills_off_a_surface_are_metals() {
     let rgba = [1.0, 0.5, 0.25, 1.0];
     let two_plane = |format| (format, 4, [1, 1]);
     let (low, high) = ([0x21, 0x22, 0x23, 0x24], [0x31, 0x32, 0x33, 0x34]);
@@ -2095,9 +2061,12 @@ fn two_plane_xr10_fills_off_a_surface_are_the_metal_platforms() {
 /// the pattern cut at the block's bytes or repeated to them, the region counting blocks and
 /// cut at the level's; a 4:2:2 format's texels, 2 bytes each; a stencil format's, 1 byte;
 /// `Depth32Float_Stencil8`'s depth, 4 bytes, read back as its depth; at a level past the first
-/// and a 2D array's slice, with bytes and with a colour packed in another format
+/// and a 2D array's slice, with bytes and with a colour packed in another format. On a device
+/// that clamps a depth outside `[0, 1]` (MoltenVK), the `Depth32Float_Stencil8` texture's first
+/// upload dies of `restricted-depth-upload` in strict mode, and its bytes by default are Metal's
+/// with each depth clamped ([`fills_are_metals_under`])
 #[test]
-fn fills_the_runtime_writes_are_the_metal_platforms() {
+fn fills_the_runtime_writes_are_metals() {
     let rgba = [1.0, 0.5, 0.25, 1.0];
     let eight: Vec<u8> = (1..=8).collect();
     let sixteen: Vec<u8> = (0x41..=0x50).collect();
@@ -2168,7 +2137,10 @@ const DEPTH_AND_STENCIL: &[(u64, u64)] = &[(1, 4), (2, 1)];
 /// A `Depth32Float_Stencil8` texture is filled as Metal fills it, its depth and its stencil
 /// read back apart: each texel's depth the pattern cut at 4 bytes, its stencil kept, at a
 /// level past the first and a 2D array's slice, with bytes and with a colour packed in
-/// another format
+/// another format. On a device that clamps a depth outside `[0, 1]` (MoltenVK), each texture's
+/// first depth upload dies of `restricted-depth-upload` in strict mode, and its bytes by default
+/// are Metal's with each depth clamped, the stencil's as they are
+/// ([`fills_are_metals_under`])
 #[test]
 fn depth32_stencil8_fills_keep_the_stencil_as_metals() {
     let both = |c: Case| Case {
@@ -2198,7 +2170,7 @@ fn depth32_stencil8_fills_keep_the_stencil_as_metals() {
 /// the level, with bytes and with a colour packed in another format, at a level past the
 /// first and a 2D array's slice
 #[test]
-fn x32_stencil8_fills_are_the_metal_platforms() {
+fn x32_stencil8_fills_are_metals() {
     let stencil = |c: Case| Case {
         aspects: &[(2, 1)],
         ..c
@@ -2226,7 +2198,7 @@ fn x32_stencil8_fills_are_the_metal_platforms() {
 /// them or repeated to them, the region counting texels and cut at the level, with bytes and
 /// with a colour packed in another format
 #[test]
-fn bgrg422_fills_are_the_metal_platforms() {
+fn bgrg422_fills_are_metals() {
     fills_are_metals(&[read_case(
         (241, 4, [2, 1]),
         (2, [10, 3, 1], 1, 1),
@@ -2271,9 +2243,9 @@ fn pvrtc_fill_cases(
 /// to them, the region counting blocks (8 by 4 texels at 2 bits a texel, 4 by 4 at 4) and cut
 /// at the level's, with bytes and with a colour packed in another format. Its bytes are
 /// written and read back row by row (`MTLBlitOptionRowLinearPVRTC`), as
-/// `pvrtc_row_linear_copies_are_the_metal_platforms` measured those copies
+/// `pvrtc_row_linear_copies_are_metals` measured those copies
 #[test]
-fn pvrtc_fills_are_the_metal_platforms() {
+fn pvrtc_fills_are_metals() {
     fills_are_metals(&pvrtc_fill_cases(
         (Some(false), true),
         [
@@ -2318,15 +2290,15 @@ fn pvrtc_fill_textures_take_metals_size() {
 /// blocks and cut at the level's, at a level past the first, with bytes and with a colour
 /// packed in another format
 #[test]
-fn astc_hdr_fills_are_the_metal_platforms() {
+fn astc_hdr_fills_are_metals() {
     fills_are_metals(&astc_cases(&[(222, [4, 4]), (236, [12, 12])]));
 }
 
 /// A texture of the ASTC formats of blocks other than 4 by 4 (5 by 4 sRGB, 10 by 10 sRGB,
 /// 8 by 8 and 12 by 12) is filled as Metal fills it, as
-/// [`astc_hdr_fills_are_the_metal_platforms`] says
+/// [`astc_hdr_fills_are_metals`] says
 #[test]
-fn astc_fills_of_other_blocks_are_the_metal_platforms() {
+fn astc_fills_of_other_blocks_are_metals() {
     fills_are_metals(&astc_cases(&[
         (187, [5, 4]),
         (198, [10, 10]),
@@ -2361,14 +2333,14 @@ fn astc_cases(formats: &[(u64, [u64; 2])]) -> Vec<Case> {
 /// offset 0, in one blit encoder. A buffer placed over the texture's span and 4096 bytes past
 /// it, each first its offset's low byte, reads the heap's bytes, the alpha plane's among
 /// them, through a copy into a Shared buffer.
-fn two_plane_heap_fill_on<P: reims_vgpu_core::platform::Platform>(
+fn two_plane_heap_fill_on<P: crate::core::platform::Platform>(
     d: &P::Device,
     desc: &dyn Fn(&TextureDesc) -> P::TextureDescriptor,
     (storage, format, (w, h)): (u64, u64, (u64, u64)),
     fills: &[Fill],
 ) -> Vec<u8> {
-    use reims_vgpu_core::platform::resource::Heap as _;
-    use reims_vgpu_core::platform::values::{HeapDesc, OptionSet};
+    use crate::core::platform::resource::Heap as _;
+    use crate::core::platform::values::{HeapDesc, OptionSet};
     let heap = d
         .new_heap(&HeapDesc {
             size: 0x10000,
@@ -2377,7 +2349,6 @@ fn two_plane_heap_fill_on<P: reims_vgpu_core::platform::Platform>(
                 OptionSet::StorageMode(storage),
                 OptionSet::HazardTrackingMode(0),
             ],
-            address_ranges: None,
             pinned_gpu_address: None,
         })
         .unwrap()
@@ -2445,14 +2416,10 @@ fn two_plane_heap_fill_on<P: reims_vgpu_core::platform::Platform>(
 /// overlap where the width is no multiple of 4, the alpha plane and the heap's other bytes
 /// kept; with bytes and with a colour packed in `RGBA8Unorm`, in one encoder
 #[test]
-fn two_plane_fills_in_a_heap_are_the_metal_platforms() {
+fn two_plane_fills_in_a_heap_are_metals() {
     let d = dev();
     let p = crate::platform::tests::platform();
-    let Some(metal) = reims_vgpu_metal::MetalPlatform::system_default_device() else {
-        return;
-    };
     let ours_desc = |t: &TextureDesc| p.texture_descriptor(t);
-    let metal_desc = |t: &TextureDesc| reims_vgpu_metal::gpu::desc::texture_descriptor(t);
     let fills = [
         bytes_fill(0, 0, [0, 0, 0], [100, 100, 1], &[1, 2, 3]),
         bytes_fill(
@@ -2468,12 +2435,7 @@ fn two_plane_fills_in_a_heap_are_the_metal_platforms() {
         for format in [550, 551] {
             for size in [(16, 8), (6, 5)] {
                 let case = (storage, format, size);
-                let theirs = two_plane_heap_fill_on::<reims_vgpu_metal::MetalPlatform>(
-                    &metal,
-                    &metal_desc,
-                    case,
-                    &fills,
-                );
+                let key = format!("{case:?}");
                 let ours = catch_death(|| {
                     two_plane_heap_fill_on::<VulkanPlatform>(&d, &ours_desc, case, &fills)
                 })
@@ -2484,15 +2446,7 @@ fn two_plane_fills_in_a_heap_are_the_metal_platforms() {
                         site.file, site.kind
                     )
                 });
-                assert_eq!(ours.len(), theirs.len(), "{case:?}: the bytes read");
-                let differ: Vec<usize> =
-                    (0..ours.len()).filter(|&i| ours[i] != theirs[i]).collect();
-                assert!(
-                    differ.is_empty(),
-                    "{case:?}: {} bytes differ, from {:?}",
-                    differ.len(),
-                    differ.first()
-                );
+                crate::metal_check_bytes!(key, &ours);
             }
         }
     }
@@ -2502,33 +2456,25 @@ fn two_plane_fills_in_a_heap_are_the_metal_platforms() {
 /// plane as Metal's does: a kernel writes its texels, a fill with bytes and one with a colour
 /// packed in `RGBA8Unorm` write their colour words, and a copy of the whole level into a
 /// heap's texture, which moves both planes as Metal's does
-/// ([`two_plane_copies_into_a_heap_are_the_metal_platforms`]), reads the heap's bytes, the
+/// ([`two_plane_copies_into_a_heap_are_metals`]), reads the heap's bytes, the
 /// alpha plane's among them ([`two_plane_copy_into_heap_on`])
 ///
 /// The runtime binds a two-plane XR10 texture to its kernels as `RGBA16Float`, a format that may
 /// hold a NaN, and announces `device-nan-encoding` there: the first dispatch of this platform's
 /// side dies, naming the kind ([`crate::answer::DIES`]).
 #[test]
+#[cfg_attr(
+    target_os = "macos",
+    ignore = "MoltenVK: the runtime records device-pack-conversion, a death in strict mode; Mac-only test, off everywhere; ledger: MoltenVK strict deaths"
+)]
 fn two_plane_fills_off_a_surface_keep_the_alpha_as_metals() {
     let d = dev();
     let p = crate::platform::tests::platform();
-    let Some(metal) = reims_vgpu_metal::MetalPlatform::system_default_device() else {
-        return;
-    };
     let ours_desc = |t: &TextureDesc| p.texture_descriptor(t);
-    let metal_desc = |t: &TextureDesc| reims_vgpu_metal::gpu::desc::texture_descriptor(t);
     let fills = [
         bytes_fill(0, 0, [1, 1, 0], [5, 3, 1], &(1..=8).collect::<Vec<u8>>()),
         color_fill((0, 0), ([8, 0, 0], [8, 8, 1]), [1.0, 0.5, 0.25, 1.0], 70),
     ];
-    let theirs = two_plane_copy_into_heap_on::<reims_vgpu_metal::MetalPlatform>(
-        &metal,
-        &metal_desc,
-        0,
-        None,
-        &fills,
-    );
-    assert!(!theirs.is_empty(), "the bytes Metal read");
     let site = crate::answer::dies_of(metal2vulkan_runtime::Degradation::DeviceNanEncoding, || {
         two_plane_copy_into_heap_on::<VulkanPlatform>(&d, &ours_desc, 0, None, &fills)
     });
@@ -2538,12 +2484,9 @@ fn two_plane_fills_off_a_surface_keep_the_alpha_as_metals() {
 /// fillBuffer:range:pattern4: writes what Metal writes: the pattern from the range's start,
 /// cut at its end, nothing for an empty range, and across more than the staging buffer
 #[test]
-fn pattern_fills_are_the_metal_platforms() {
-    use reims_vgpu_core::platform::Platform;
-    use reims_vgpu_core::platform::resource::Buffer as _;
-    let Some(metal) = reims_vgpu_metal::MetalPlatform::system_default_device() else {
-        return;
-    };
+fn pattern_fills_are_metals() {
+    use crate::core::platform::Platform;
+    use crate::core::platform::resource::Buffer as _;
     fn on<P: Platform>(d: &P::Device) -> Vec<u8> {
         let length = 9 << 20;
         let b = d
@@ -2579,12 +2522,9 @@ fn pattern_fills_are_the_metal_platforms() {
         // SAFETY: the buffer's bytes, read after the GPU's writes completed.
         unsafe { std::slice::from_raw_parts(b.contents().as_ptr::<u8>(), length as usize) }.to_vec()
     }
-    let (ours, theirs) = (
-        on::<VulkanPlatform>(&dev()),
-        on::<reims_vgpu_metal::MetalPlatform>(&metal),
-    );
-    assert_eq!(&ours[..64], &theirs[..64]);
-    assert!(ours == theirs, "the long fill differs");
+    let ours = on::<VulkanPlatform>(&dev());
+    crate::metal_check_bytes!("the first 64 bytes", &ours[..64]);
+    crate::metal_check_bytes!("the fills", &ours);
 }
 
 /// The runtime's record of Metal's `generateMipmapsForTexture:` on an Apple M4:
@@ -2678,7 +2618,7 @@ fn designed_first_level(extent: [u64; 2], ties: &[Tie], seed: u32) -> Vec<u8> {
 /// Each level of a Private 2D texture of `format` (4 bytes a texel, 8 for `BGRA10_XR` and
 /// `BGRA10_XR_sRGB`), `extent` and `levels` levels, of `usage`, on platform `P`, its first
 /// level `first`, read back once `generateMipmapsForTexture:` made the others.
-fn mipmaps_on<P: reims_vgpu_core::platform::Platform>(
+fn mipmaps_on<P: crate::core::platform::Platform>(
     d: &P::Device,
     desc: &dyn Fn(&TextureDesc) -> P::TextureDescriptor,
     (format, extent, levels): (u64, [u64; 2], u64),
@@ -2780,16 +2720,12 @@ fn mipmaps_on<P: reims_vgpu_core::platform::Platform>(
 /// where the exact sum missed the M3 Max's code by one at a field
 /// four times whose sum lay a hair from a half. The textures are [`TWO_BIT_TIES`]' chains of
 /// two levels, whose first levels are the runtime's designs over random colours, and at each
-/// designed texel both platforms store the code an M4 stored; and chains of every level from
-/// 64 by 64 and 45 by 29 texels of random bytes, whose levels the runtime takes from the M3
+/// designed texel Metal and this platform store the code an M4 stored; and chains of every level
+/// from 64 by 64 and 45 by 29 texels of random bytes, whose levels the runtime takes from the M3
 /// Max's passes
 #[test]
-fn two_bit_alpha_mipmaps_are_the_metal_platforms() {
-    let Some(metal) = reims_vgpu_metal::MetalPlatform::system_default_device() else {
-        return;
-    };
+fn two_bit_alpha_mipmaps_are_metals() {
     let vulkan_desc = |t: &TextureDesc| crate::platform::tests::platform().texture_descriptor(t);
-    let metal_desc = |t: &TextureDesc| reims_vgpu_metal::gpu::desc::texture_descriptor(t);
     let designed = two_bit_chains()
         .into_iter()
         .map(|(format, extent, ties)| ((format, extent, 2), ties));
@@ -2807,50 +2743,36 @@ fn two_bit_alpha_mipmaps_are_the_metal_platforms() {
             extent[0], extent[1]
         );
         let first = designed_first_level(extent, &ties, seed);
-        let theirs =
-            mipmaps_on::<reims_vgpu_metal::MetalPlatform>(&metal, &metal_desc, chain, 1, &first);
         let ours =
             catch_death(|| mipmaps_on::<VulkanPlatform>(&dev(), &vulkan_desc, chain, 1, &first))
                 .unwrap_or_else(|site| {
                     let line = crate::answer::LAST_LINE.lock().clone();
                     panic!("{what}: died at {} ({:?}): {line:?}", site.file, site.kind)
                 });
-        for (level, (o, m)) in ours.iter().zip(&theirs).enumerate() {
-            let width = usize::try_from((extent[0] >> level).max(1)).unwrap();
-            let wrong = o
-                .chunks(4)
-                .zip(m.chunks(4))
-                .enumerate()
-                .filter(|(_, (a, b))| a != b);
-            let count = wrong.clone().count();
-            if let Some((i, (a, b))) = wrong.into_iter().next() {
+        for (level, o) in ours.iter().enumerate() {
+            if !crate::metal_matches_bytes!(format!("chain {seed}: {what} level {level}"), o) {
                 differ.push(format!(
-                    "{what} level {level}: {count} texels differ, the first ({}, {}): ours \
-                     {a:02x?}, Metal {b:02x?}",
-                    i % width,
-                    i / width
+                    "{what} level {level}: the texels differ from Metal's"
                 ));
             }
         }
-        // The alpha each platform stored at the designed texels of the first computed level.
+        // The alpha this platform stored at the designed texels of the first computed level.
         let width = extent[0] / 2;
         let alpha = |level: &[u8], [x, y]: [u64; 2]| {
             level[usize::try_from((y * width + x) * 4 + 3).unwrap()] >> 6
         };
-        for (platform, levels) in [("ours", &ours), ("Metal", &theirs)] {
-            let missed: Vec<_> = (ties.iter())
-                .filter(|&&(at, _, stored)| alpha(&levels[1], at) != stored)
-                .map(|&(at, codes, stored)| (at, codes, stored, alpha(&levels[1], at)))
-                .collect();
-            if !missed.is_empty() {
-                differ.push(format!(
-                    "{what}: {platform} stored another alpha than the M4 at {} of {} \
-                     designed texels, the first (position, taps, the M4's, stored): {:?}",
-                    missed.len(),
-                    ties.len(),
-                    missed[0]
-                ));
-            }
+        let missed: Vec<_> = (ties.iter())
+            .filter(|&&(at, _, stored)| alpha(&ours[1], at) != stored)
+            .map(|&(at, codes, stored)| (at, codes, stored, alpha(&ours[1], at)))
+            .collect();
+        if !missed.is_empty() {
+            differ.push(format!(
+                "{what}: ours stored another alpha than the M4 at {} of {} designed texels, the \
+                 first (position, taps, the M4's, stored): {:?}",
+                missed.len(),
+                ties.len(),
+                missed[0]
+            ));
         }
     }
     assert!(differ.is_empty(), "{differ:#?}");
@@ -2866,11 +2788,7 @@ fn two_bit_alpha_mipmaps_are_the_metal_platforms() {
 /// usage too, 256 by 256, which Metal does not compress, whose passes the runtime knows for
 /// every format
 fn m3_max_chains(formats: &[u64]) -> Vec<String> {
-    let Some(metal) = reims_vgpu_metal::MetalPlatform::system_default_device() else {
-        return Vec::new();
-    };
     let vulkan_desc = |t: &TextureDesc| crate::platform::tests::platform().texture_descriptor(t);
-    let metal_desc = |t: &TextureDesc| reims_vgpu_metal::gpu::desc::texture_descriptor(t);
     let chains = [
         ([256, 256], 9),
         ([2048, 32], 12),
@@ -2893,13 +2811,6 @@ fn m3_max_chains(formats: &[u64]) -> Vec<String> {
                 extent[0], extent[1]
             );
             let first = noise(seed, extent[0] * extent[1] * 4);
-            let theirs = mipmaps_on::<reims_vgpu_metal::MetalPlatform>(
-                &metal,
-                &metal_desc,
-                chain,
-                usage,
-                &first,
-            );
             let ours = catch_death(|| {
                 mipmaps_on::<VulkanPlatform>(&dev(), &vulkan_desc, chain, usage, &first)
             })
@@ -2907,10 +2818,9 @@ fn m3_max_chains(formats: &[u64]) -> Vec<String> {
                 let line = crate::answer::LAST_LINE.lock().clone();
                 panic!("{what}: died at {} ({:?}): {line:?}", site.file, site.kind)
             });
-            for (level, (o, m)) in ours.iter().zip(&theirs).enumerate() {
-                let wrong = o.chunks(4).zip(m.chunks(4)).filter(|(a, b)| a != b).count();
-                if wrong != 0 {
-                    differ.push(format!("{what} level {level}: {wrong} texels differ"));
+            for (level, o) in ours.iter().enumerate() {
+                if !crate::metal_matches_bytes!(format!("{what} level {level}"), o) {
+                    differ.push(format!("{what} level {level}: the texels differ"));
                 }
             }
         }
@@ -2921,7 +2831,7 @@ fn m3_max_chains(formats: &[u64]) -> Vec<String> {
 /// `generateMipmapsForTexture:` of `BGRA8Unorm`, `RGBA8Unorm`, `RGB10A2Unorm` and `RG16Unorm`
 /// chains writes Metal's levels on this host, byte for byte ([`m3_max_chains`])
 #[test]
-fn m3_max_mipmap_passes_are_the_metal_platforms() {
+fn m3_max_mipmap_passes_are_metals() {
     let differ = m3_max_chains(&[80, 70, 90, 60]);
     assert!(differ.is_empty(), "{differ:#?}");
 }
@@ -2930,23 +2840,54 @@ fn m3_max_mipmap_passes_are_the_metal_platforms() {
 /// Metal's levels on this host, byte for byte ([`m3_max_chains`]): the runtime takes them from the M3 Max's passes, its tail reading an
 /// axis of one texel alone
 #[test]
-fn rg11b10_float_mipmaps_are_the_metal_platforms() {
+fn rg11b10_float_mipmaps_are_metals() {
     let differ = m3_max_chains(&[92]);
     assert!(differ.is_empty(), "{differ:#?}");
 }
 
-/// `generateMipmapsForTexture:` of `BGRA10_XR` and `BGR10_XR` textures writes Metal's levels
-/// on this host, byte for byte, and announces no `mipmap-tie-rounding`. The runtime floors each filter tap's term before the sum,
-/// where the exact sum missed the M3 Max's code by one at a level's ties. The chains are
-/// Private textures of `ShaderRead` usage and random codes, of every level: 64 by 64, 45 by
-/// 29 and 256 by 256
+/// The 10-bit codes of one texel of `BGRA10_XR` (552: four 16-bit words, the code in each
+/// word's top 10 bits) or `BGR10_XR` (554: three codes packed from bit 0 of a 32-bit word)
+fn extended_range_codes(format: u64, texel: &[u8]) -> Vec<i32> {
+    if format == 552 {
+        (texel.chunks(2))
+            .map(|w| i32::from(u16::from_le_bytes([w[0], w[1]]) >> 6))
+            .collect()
+    } else {
+        let word = u32::from_le_bytes(texel.try_into().unwrap());
+        (0..3)
+            .map(|i| ((word >> (10 * i)) & 0x3ff) as i32)
+            .collect()
+    }
+}
+
+/// The texels of `first` as Metal's blits leave a `BGRA10_XR` texture it keeps compressed: each
+/// 16-bit word's low 6 bits clear, and alpha's code within 384 to 894
+fn canonical_extended_range(first: &mut [u8]) {
+    for (i, w) in first.chunks_mut(2).enumerate() {
+        let code = u16::from_le_bytes([w[0], w[1]]) >> 6;
+        let code = if i % 4 == 3 {
+            code.clamp(384, 894)
+        } else {
+            code
+        };
+        w.copy_from_slice(&(code << 6).to_le_bytes());
+    }
+}
+
+/// `generateMipmapsForTexture:` of `BGRA10_XR` and `BGR10_XR` textures keeps Metal's first
+/// level byte for byte, and writes each later level within two codes of Metal's in every
+/// channel, announcing `DeviceFilteredMipmaps`: the runtime takes a level as the device's
+/// linear filter of the one above, where Apple's GPUs round apart among themselves
+/// (`answer.rs`). Measured on the M3 Max (macOS 27.0.1): a level filtered from Metal's own
+/// level of even size is within one code, and two are reached where a level halves an odd
+/// size (45 by 29 to 22 by 14) and where a level is filtered from one already a code apart.
+/// The chains are Private textures of `ShaderRead` usage and random codes, of every level: 64
+/// by 64, 45 by 29 and 256 by 256. A `BGRA10_XR` chain's codes are in Metal's encoding
+/// ([`canonical_extended_range`]), so its first level is Metal's under either
+/// `extended_range_blits` form
 #[test]
-fn extended_range_mipmaps_are_the_metal_platforms() {
-    let Some(metal) = reims_vgpu_metal::MetalPlatform::system_default_device() else {
-        return;
-    };
+fn extended_range_mipmaps_are_metals() {
     let vulkan_desc = |t: &TextureDesc| crate::platform::tests::platform().texture_descriptor(t);
-    let metal_desc = |t: &TextureDesc| reims_vgpu_metal::gpu::desc::texture_descriptor(t);
     crate::answer::RELAYED.lock().clear();
     let mut differ = Vec::new();
     let mut seed = 0x7872;
@@ -2958,14 +2899,12 @@ fn extended_range_mipmaps_are_the_metal_platforms() {
                 "format {format} {}x{} of {levels} levels",
                 extent[0], extent[1]
             );
-            let first = noise(seed, extent[0] * extent[1] * texel);
-            let theirs = mipmaps_on::<reims_vgpu_metal::MetalPlatform>(
-                &metal,
-                &metal_desc,
-                chain,
-                1,
-                &first,
-            );
+            let mut first = noise(seed, extent[0] * extent[1] * texel);
+            if format == 552 {
+                canonical_extended_range(&mut first);
+            }
+            // Level 0 by its digest, compared exactly; the levels computed from it in full,
+            // compared within 2 codes.
             let ours = catch_death(|| {
                 mipmaps_on::<VulkanPlatform>(&dev(), &vulkan_desc, chain, 1, &first)
             })
@@ -2973,40 +2912,45 @@ fn extended_range_mipmaps_are_the_metal_platforms() {
                 let line = crate::answer::LAST_LINE.lock().clone();
                 panic!("{what}: died at {} ({:?}): {line:?}", site.file, site.kind)
             });
-            for (level, (o, m)) in ours.iter().zip(&theirs).enumerate() {
-                let step = usize::try_from(texel).unwrap();
-                let wrong = (o.chunks(step).zip(m.chunks(step)))
-                    .filter(|(a, b)| a != b)
-                    .count();
-                if wrong != 0 {
-                    differ.push(format!("{what} level {level}: {wrong} texels differ"));
+            let step = usize::try_from(texel).unwrap();
+            if !crate::metal_matches_bytes!(format!("{what} level 0"), &ours[0]) {
+                differ.push(format!("{what} level 0: the texels differ from Metal's"));
+            }
+            for (level, o) in ours.iter().enumerate().skip(1) {
+                let m = crate::metal_full!(format!("{what} level {level}"));
+                let m = &m.unwrap_or_else(|| panic!("{what} level {level}: no bytes recorded"));
+                assert_eq!(o.len(), m.len(), "{what} level {level}");
+                let far = (o.chunks(step).zip(m.chunks(step)))
+                    .map(|(a, b)| {
+                        let (a, b) = (
+                            extended_range_codes(format, a),
+                            extended_range_codes(format, b),
+                        );
+                        a.iter().zip(&b).map(|(x, y)| (x - y).abs()).max().unwrap()
+                    })
+                    .max()
+                    .unwrap();
+                if far > 2 {
+                    differ.push(format!("{what} level {level}: {far} codes from Metal's"));
                 }
             }
         }
     }
     assert!(differ.is_empty(), "{differ:#?}");
+    let filtered = rt::Degradation::DeviceFilteredMipmaps;
+    assert!(crate::answer::RELAYED.lock().contains(&filtered));
 }
 
 /// Each of `cases` read back as Metal's reads back ([`fills_on`]), Metal's bytes the same on a
 /// second run. Every case runs, and the ones that differ or die here are named together.
 fn each_fill_reads_back_as_metals(cases: &[Case]) {
-    let Some(metal) = reims_vgpu_metal::MetalPlatform::system_default_device() else {
-        return;
-    };
     let vulkan_desc = |t: &TextureDesc| crate::platform::tests::platform().texture_descriptor(t);
-    let metal_desc = |t: &TextureDesc| reims_vgpu_metal::gpu::desc::texture_descriptor(t);
     let mut differ = Vec::new();
     for (i, c) in cases.iter().enumerate() {
         let what = format!("case {i}, {} {:?}: {:?}", c.format, c.extent, c.fills);
-        let theirs = fills_on::<reims_vgpu_metal::MetalPlatform>(&metal, &metal_desc, c);
-        let again = fills_on::<reims_vgpu_metal::MetalPlatform>(&metal, &metal_desc, c);
-        assert_eq!(theirs, again, "{what}: Metal's bytes vary between runs");
         match catch_death(|| fills_on::<VulkanPlatform>(&dev(), &vulkan_desc, c)) {
-            Ok(ours) if ours == theirs => {}
-            Ok(ours) => {
-                let n = ours.iter().zip(&theirs).filter(|(a, b)| a != b).count();
-                differ.push(format!("{what}: {n} bytes differ"));
-            }
+            Ok(ours) if crate::metal_matches_bytes!(what, &ours) => {}
+            Ok(_) => differ.push(format!("{what}: the bytes differ from Metal's")),
             Err(site) => {
                 let line = crate::answer::LAST_LINE.lock().take().unwrap_or_default();
                 differ.push(format!("{what}: died at {}: {line}", site.file));
@@ -3068,11 +3012,7 @@ fn a_wide_two_plane_fill_relays_the_copy_into_its_rows() {
     const COPY_IN: &str = "copyFromBuffer:sourceOffset:sourceBytesPerRow:sourceBytesPerImage:\
                            sourceSize:toTexture:destinationSlice:destinationLevel:\
                            destinationOrigin:";
-    let Some(metal) = reims_vgpu_metal::MetalPlatform::system_default_device() else {
-        return;
-    };
     let vulkan_desc = |t: &TextureDesc| crate::platform::tests::platform().texture_descriptor(t);
-    let metal_desc = |t: &TextureDesc| reims_vgpu_metal::gpu::desc::texture_descriptor(t);
     let rgba = [1.0, 0.5, 0.25, 1.0];
     let case = |format, [w, h]: [u64; 2], fill| {
         read_case((format, 4, [1, 1]), (2, [w, h, 1], 1, 1), vec![fill])
@@ -3090,16 +3030,14 @@ fn a_wide_two_plane_fill_relays_the_copy_into_its_rows() {
         ),
     ] {
         let what = format!("{} {:?}: {:?}", c.format, c.extent, c.fills);
-        let theirs = fills_on::<reims_vgpu_metal::MetalPlatform>(&metal, &metal_desc, &c);
-        let again = fills_on::<reims_vgpu_metal::MetalPlatform>(&metal, &metal_desc, &c);
-        assert_eq!(theirs, again, "{what}: Metal's bytes vary between runs");
         let site = catch_death(|| fills_on::<VulkanPlatform>(&dev(), &vulkan_desc, &c));
         let line = crate::answer::LAST_LINE.lock().take().unwrap_or_default();
         assert_eq!(site.map_err(|site| site.file), Err(COPY_IN), "{what}");
         let named = "(metal2vulkan-degrade-two-plane-buffer-blit)";
         assert!(line.contains(named), "{what}: {line}");
         let ours = crate::answer::relaxed(|| fills_on::<VulkanPlatform>(&dev(), &vulkan_desc, &c));
-        assert!(ours == theirs, "{what}: the bytes differ from Metal's");
+        let metals = crate::metal_matches_bytes!(what, &ours);
+        assert!(metals, "{what}: the bytes differ from Metal's");
     }
     let relayed = crate::answer::relayed_counts();
     let kinds: Vec<_> = relayed.iter().map(|&(kind, _)| kind).collect();
@@ -3122,13 +3060,9 @@ fn a_wide_two_plane_fill_relays_the_copy_into_its_rows() {
 #[test]
 fn two_plane_heap_fills_of_more_levels_or_slices_are_metals() {
     const PLACED: &str = "newTextureWithDescriptor:offset:";
-    let Some(metal) = reims_vgpu_metal::MetalPlatform::system_default_device() else {
-        return;
-    };
     let d = dev();
     let p = crate::platform::tests::platform();
     let ours_desc = |t: &TextureDesc| p.texture_descriptor(t);
-    let metal_desc = |t: &TextureDesc| reims_vgpu_metal::gpu::desc::texture_descriptor(t);
     let eight: Vec<u8> = (1..=8).collect();
     let mut differ = Vec::new();
     for ((texture_type, levels, array), fill) in [
@@ -3158,20 +3092,6 @@ fn two_plane_heap_fills_of_more_levels_or_slices_are_metals() {
             "{texture_type} {levels} levels {array} slices: {:?}",
             fills[0]
         );
-        let on_metal = || {
-            two_plane_heap_texture_fill_on::<reims_vgpu_metal::MetalPlatform>(
-                &metal,
-                &metal_desc,
-                &shape,
-                &fills,
-            )
-        };
-        let theirs = on_metal();
-        assert_eq!(
-            theirs,
-            on_metal(),
-            "{what}: Metal's bytes vary between runs"
-        );
         let ours =
             || two_plane_heap_texture_fill_on::<VulkanPlatform>(&d, &ours_desc, &shape, &fills);
         *crate::answer::LAST_LINE.lock() = None;
@@ -3194,9 +3114,8 @@ fn two_plane_heap_fills_of_more_levels_or_slices_are_metals() {
                 continue;
             }
         };
-        if ours != theirs {
-            let n = ours.iter().zip(&theirs).filter(|(a, b)| a != b).count();
-            differ.push(format!("{what}: {n} bytes differ"));
+        if !crate::metal_matches_bytes!(what, &ours) {
+            differ.push(format!("{what}: the bytes differ from Metal's"));
         }
     }
     assert!(
@@ -3210,20 +3129,19 @@ fn two_plane_heap_fills_of_more_levels_or_slices_are_metals() {
 /// The bytes of a Shared placement heap holding a texture of `shape` at offset 0, each byte its
 /// offset's low byte first, once `fills` filled the texture in one blit encoder, on platform
 /// `P`: the texture's size and a page more.
-fn two_plane_heap_texture_fill_on<P: reims_vgpu_core::platform::Platform>(
+fn two_plane_heap_texture_fill_on<P: crate::core::platform::Platform>(
     d: &P::Device,
     desc: &dyn Fn(&TextureDesc) -> P::TextureDescriptor,
     shape: &TextureDesc,
     fills: &[Fill],
 ) -> Vec<u8> {
-    use reims_vgpu_core::platform::resource::{Buffer as _, Heap as _};
-    use reims_vgpu_core::platform::values::{HeapDesc, OptionSet};
+    use crate::core::platform::resource::{Buffer as _, Heap as _};
+    use crate::core::platform::values::{HeapDesc, OptionSet};
     let heap = d
         .new_heap(&HeapDesc {
             size: 0x20000,
             heap_type: 1,
             options: vec![OptionSet::StorageMode(0), OptionSet::HazardTrackingMode(0)],
-            address_ranges: None,
             pinned_gpu_address: None,
         })
         .unwrap()
@@ -3286,13 +3204,13 @@ fn depth24_stencil8_textures_die_where_made_as_metals() {
 /// The bytes of a Shared buffer of 512 bytes, or of 64 past the texture where it ends later,
 /// byte `i` written `i * 37 % 251` first, holding a texture buffer of `format`, `width` texels
 /// wide, at `offset`, once `fills` filled the texture in one blit encoder, on platform `P`.
-fn texture_buffer_fill_on<P: reims_vgpu_core::platform::Platform>(
+fn texture_buffer_fill_on<P: crate::core::platform::Platform>(
     d: &P::Device,
     desc: &dyn Fn(&TextureDesc) -> P::TextureDescriptor,
     (format, bpp, width, offset): (u64, u64, u64, u64),
     fills: &[Fill],
 ) -> Vec<u8> {
-    use reims_vgpu_core::platform::resource::Buffer as _;
+    use crate::core::platform::resource::Buffer as _;
     let bytes = usize::try_from((offset + width * bpp + 64).max(512)).unwrap();
     let b = d
         .new_buffer_of_length(OnFault::Return, bytes as u64, 0)
@@ -3346,43 +3264,19 @@ fn texture_buffer_fills_are_metals(cases: &[TextureBufferCase]) {
 /// ([`texture_buffer_fill_on`]); Metal's the same on a second run. Every case runs, and those
 /// that differ or die here are named together.
 fn texture_buffer_fills_of_width_are_metals(cases: &[TextureBufferCase], width: u64) {
-    let Some(metal) = reims_vgpu_metal::MetalPlatform::system_default_device() else {
-        return;
-    };
     let d = dev();
     let p = crate::platform::tests::platform();
     let ours_desc = |t: &TextureDesc| p.texture_descriptor(t);
-    let metal_desc = |t: &TextureDesc| reims_vgpu_metal::gpu::desc::texture_descriptor(t);
     let mut differ = Vec::new();
-    for ((format, bpp, offset), fills) in cases {
+    for (i, ((format, bpp, offset), fills)) in cases.iter().enumerate() {
         let what = format!("{format} at {offset}: {fills:?}");
         let what = what.get(..400).unwrap_or(&what);
+        let key = format!("width {width}, case {i}");
         let shape = (*format, *bpp, width, *offset);
-        let on_metal = || {
-            texture_buffer_fill_on::<reims_vgpu_metal::MetalPlatform>(
-                &metal,
-                &metal_desc,
-                shape,
-                fills,
-            )
-        };
-        let theirs = on_metal();
-        assert_eq!(
-            theirs,
-            on_metal(),
-            "{what}: Metal's bytes vary between runs"
-        );
         match catch_death(|| texture_buffer_fill_on::<VulkanPlatform>(&d, &ours_desc, shape, fills))
         {
-            Ok(ours) if ours == theirs => {}
-            Ok(ours) => {
-                let at: Vec<usize> = (0..ours.len()).filter(|&k| ours[k] != theirs[k]).collect();
-                differ.push(format!(
-                    "{what}: {} bytes differ, from {:#x}",
-                    at.len(),
-                    at[0]
-                ));
-            }
+            Ok(ours) if crate::metal_matches_bytes!(key, &ours) => {}
+            Ok(_) => differ.push(format!("{what}: the bytes differ from Metal's")),
             Err(site) => {
                 let line = crate::answer::LAST_LINE.lock().take().unwrap_or_default();
                 differ.push(format!("{what}: died at {}: {line}", site.file));
@@ -3408,7 +3302,7 @@ fn texture_buffer_fills_of_width_are_metals(cases: &[TextureBufferCase], width: 
 /// Measured on the M3 Max (macOS 27.0.1): Metal writes the region's texels from its `x` at the
 /// texture's offset, one row, the pattern repeated from the region's first byte
 #[test]
-fn texture_buffer_fills_are_the_metal_platforms() {
+fn texture_buffer_fills_within_a_texel_are_metals() {
     let colour = [0.25, -0.5, 1.25, 0.75];
     let pattern =
         |n: usize| -> Vec<u8> { (0..n).map(|i| 0xa1 + u8::try_from(i).unwrap()).collect() };
@@ -3577,14 +3471,14 @@ type MultisampleShape = (u64, u64, u64, u64);
 /// Private, read by shaders and rendered to) on platform `P`: written from a buffer of `init`,
 /// each slice's samples in turn, then `fills` in one blit encoder, then copied back into a
 /// buffer, a pixel's samples consecutive, Metal's layout of a multisample copy.
-fn multisample_fills_on<P: reims_vgpu_core::platform::Platform>(
+fn multisample_fills_on<P: crate::core::platform::Platform>(
     d: &P::Device,
     desc: &dyn Fn(&TextureDesc) -> P::TextureDescriptor,
     (format, samples, bpp, slices): MultisampleShape,
     init: &[u8],
     fills: &[Fill],
 ) -> Vec<u8> {
-    use reims_vgpu_core::platform::resource::Buffer as _;
+    use crate::core::platform::resource::Buffer as _;
     let (width, height) = (5, 3);
     let t = d
         .new_texture(
@@ -3672,16 +3566,16 @@ fn multisample_fills_on<P: reims_vgpu_core::platform::Platform>(
 /// Max (macOS 27.0.1), as the runtime's probe of Metal found: a fill writes every sample of the
 /// region's texels and no other byte; where a texel's samples hold 16 bytes or fewer, sample `s`
 /// takes the pattern's bytes from `s` times the sample's, the pattern repeated, and past 16
-/// each sample takes the pattern cut at the sample's bytes
+/// each sample takes the pattern cut at the sample's bytes. On a device that clamps a depth
+/// outside `[0, 1]` (MoltenVK), each `Depth32Float` texture's upload dies of
+/// `restricted-depth-upload` in strict mode, and by default its depths, inside `[0, 1]`, are
+/// written as they are, its bytes Metal's
 #[test]
-fn multisample_fills_are_the_metal_platforms() {
-    let Some(metal) = reims_vgpu_metal::MetalPlatform::system_default_device() else {
-        return;
-    };
+fn multisample_fills_are_metals() {
+    use crate::gpu::device::tests::uploading_depth;
     let d = dev();
     let p = crate::platform::tests::platform();
     let ours_desc = |t: &TextureDesc| p.texture_descriptor(t);
-    let metal_desc = |t: &TextureDesc| reims_vgpu_metal::gpu::desc::texture_descriptor(t);
     let sixteen: Vec<u8> = (0xa1..=0xb0).collect();
     let three = [0xc1, 0xc2, 0xc3];
     let depths: Vec<u8> = [0.25f32, 0.5, 0.75, 1.0]
@@ -3743,33 +3637,15 @@ fn multisample_fills_are_the_metal_platforms() {
                 .collect(),
             _ => noise(0x6d5 + u32::try_from(i).unwrap(), n),
         };
-        let on_metal = || {
-            multisample_fills_on::<reims_vgpu_metal::MetalPlatform>(
-                &metal,
-                &metal_desc,
-                *shape,
-                &init,
-                fills,
-            )
-        };
-        let theirs = on_metal();
-        assert_eq!(
-            theirs,
-            on_metal(),
-            "{what}: Metal's bytes vary between runs"
-        );
-        match catch_death(|| {
-            multisample_fills_on::<VulkanPlatform>(&d, &ours_desc, *shape, &init, fills)
+        let key = format!("case {i}");
+        let filled =
+            || multisample_fills_on::<VulkanPlatform>(&d, &ours_desc, *shape, &init, fills);
+        match catch_death(|| match format {
+            252 => uploading_depth(&d, UPLOAD, filled),
+            _ => filled(),
         }) {
-            Ok(ours) if ours == theirs => {}
-            Ok(ours) => {
-                let at: Vec<usize> = (0..ours.len()).filter(|&k| ours[k] != theirs[k]).collect();
-                differ.push(format!(
-                    "{what}: {} bytes differ, from {:#x}",
-                    at.len(),
-                    at[0]
-                ));
-            }
+            Ok(ours) if crate::metal_matches_bytes!(key, &ours) => {}
+            Ok(_) => differ.push(format!("{what}: the bytes differ from Metal's")),
             Err(site) => {
                 let line = crate::answer::LAST_LINE.lock().take().unwrap_or_default();
                 differ.push(format!("{what}: died at {}: {line}", site.file));

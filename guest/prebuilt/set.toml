@@ -1,0 +1,37 @@
+# The kexts an x86-64 macOS guest's OpenCore image injects for the reims-graphics
+# device: one [[kext]] per Kernel > Add entry, in order, each the bundle
+# beside this file named by BundlePath. Written by `make -C guest prebuilt`; do not edit.
+# The keys are OpenCore's, but sha256, the SHA-256 of the entry's executable.
+format = 1
+MinKernel = "20.0.0"
+MaxKernel = ""
+
+[[kext]]
+BundlePath = "Graft.kext"
+ExecutablePath = "Contents/MacOS/Graft"
+PlistPath = "Contents/Info.plist"
+Arch = "x86_64"
+MinKernel = "20.0.0"
+MaxKernel = ""
+Comment = "Binds and routes the owned guest kexts"
+sha256 = "3a570192b76f9859f37237fbe95f92dbadc92116e10b53d30d944ff48fe95f7b"
+
+[[kext]]
+BundlePath = "ReimsGraphics.kext"
+ExecutablePath = "Contents/MacOS/ReimsGraphics"
+PlistPath = "Contents/Info.plist"
+Arch = "x86_64"
+MinKernel = "20.0.0"
+MaxKernel = ""
+Comment = "The reims-graphics display, accelerator and device control"
+sha256 = "e60c4773cc8cc272adab00e0321016f78023f448fd492c50dbc56a02160cd66a"
+
+[[kext]]
+BundlePath = "RgfxGate.kext"
+ExecutablePath = "Contents/MacOS/RgfxGate"
+PlistPath = "Contents/Info.plist"
+Arch = "x86_64"
+MinKernel = "20.0.0"
+MaxKernel = ""
+Comment = "Installs the reims-graphics Metal bundle and admits it"
+sha256 = "7df091f47fa7daca34fe19d03b7d4d760c8e24bf99bf1fcd8258407c47263f12"

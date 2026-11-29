@@ -30,13 +30,11 @@ pub struct VmConfig {
     pub stop_timeout_secs: u64,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub extra_args: Vec<String>,
-    #[serde(default, skip_serializing_if = "Graphics::is_reims_vgpu")]
-    pub graphics: Graphics,
-    /// The host's video decode, encode and scaling for the guest, on reims-vgpu: the
-    /// VideoToolbox and M2 scaler devices (`qemu`'s module doc). Off, the VM has neither, and
-    /// the guest does all three in software. On unless its settings say off.
-    #[serde(default = "on", skip_serializing_if = "is_on")]
-    pub video_acceleration: bool,
+    /// The guest's graphics device ([`VmConfig::graphics`]): None, as settings an older
+    /// reims-ctl saved may have it, is reims-vgpu's own device, the default. A create saves it
+    /// by name.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub graphics: Option<Graphics>,
     #[serde(default)]
     pub display: Display,
     #[serde(default)]
@@ -49,22 +47,15 @@ pub struct VmConfig {
     pub logs: Logs,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub q35: Option<Q35>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub vmapple: Option<Vmapple>,
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub extra_env: BTreeMap<String, String>,
+    /// The host's USB devices the guest is given while the VM runs (usb.rs), x86-64 VMs'.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub usb: Vec<UsbDevice>,
 }
 
 fn default_stop_timeout() -> u64 {
     DEFAULT_STOP_TIMEOUT.as_secs()
-}
-
-fn on() -> bool {
-    true
-}
-
-fn is_on(b: &bool) -> bool {
-    *b
 }
 
 /// How long `stop` waits for the guest by default.
@@ -105,11 +96,16 @@ impl ImageFormat {
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "kebab-case")]
 pub enum Graphics {
-    /// apple-gfx on the library: the guest's GPU, each display in a window of the library's.
+    /// reims-vgpu's own GPU device, QEMU's `reims-graphics-pci`: the guest drives it with
+    /// reims-vgpu's kexts, which reims-ctl puts in the VM's OpenCore image
+    /// ([`crate::prebuilt`]), on one display in a window of the library's. The default. Settings
+    /// an older reims-ctl saved for apple-gfx, Apple's paravirtualized GPU, which reims-vgpu no
+    /// longer has, read as it ([`crate::migrate`] makes their OpenCore image again for it).
     #[default]
+    #[serde(alias = "apple-gfx")]
     ReimsVgpu,
-    /// QEMU's VMware SVGA II, on an x86-64 VM: one display, the firmware's framebuffer, with no
-    /// GPU acceleration (macOS has no driver for the device), in QEMU's own window.
+    /// QEMU's VMware SVGA II: one display, the firmware's framebuffer, with no GPU acceleration
+    /// (macOS has no driver for the device), in QEMU's own window.
     VmwareSvga,
 }
 
@@ -123,10 +119,19 @@ impl Graphics {
         }
     }
 
-    pub fn describe(self) -> &'static str {
+    /// Its name, short, for `list`.
+    pub fn name(self) -> &'static str {
         match self {
             Graphics::ReimsVgpu => "reims-vgpu",
             Graphics::VmwareSvga => "VMware SVGA",
+        }
+    }
+
+    /// Its name for the interface's choice and `show`.
+    pub fn describe(self) -> &'static str {
+        match self {
+            Graphics::ReimsVgpu => "reims-vgpu, its own GPU device and macOS drivers",
+            Graphics::VmwareSvga => "VMware SVGA, no GPU acceleration",
         }
     }
 
@@ -137,8 +142,9 @@ impl Graphics {
             .with_context(|| format!("graphics is reims-vgpu or vmware-svga, not {s:?}"))
     }
 
-    fn is_reims_vgpu(&self) -> bool {
-        *self == Graphics::ReimsVgpu
+    /// Whether the library runs the device, and draws its display in its window.
+    pub fn library(self) -> bool {
+        self != Graphics::VmwareSvga
     }
 }
 
@@ -147,12 +153,11 @@ impl Graphics {
 #[serde(rename_all = "kebab-case")]
 pub enum DiskController {
     /// A SATA disk on ICH9's AHCI controller, at [`Q35::disk_port`]: the disk of every VM
-    /// reims-ctl makes, whose settings name no controller. macOS 26's installer, as reims-ctl
-    /// downloads it, may find no disk on NVMe.
+    /// reims-ctl makes, whose settings name no controller.
     #[default]
     Ahci,
-    /// An NVMe controller of its own, for a VM with macOS installed: macOS finds its APFS
-    /// container on either controller.
+    /// An NVMe controller of its own, at slot 10. macOS's Recovery and installer find a new disk
+    /// on it as on SATA, and an installed macOS finds its APFS container on either controller.
     Nvme,
 }
 
@@ -185,85 +190,51 @@ impl DiskController {
     }
 }
 
+/// reims-vgpu's one display: its window opens at the resolution's size
+/// ([`Display::window_size`]) and keeps the size the person gives it, which the guest follows, at
+/// the refresh rate of the host screen it is on. The guest starts a HiDPI desktop by itself in a
+/// window at least 3840 pixels wide, and offers one in its Displays settings from 2880 (the
+/// kext's HiDPI modes, whose pixels halve exactly: the guest is offered the window's pixels, the
+/// width rounded down to a multiple of 16 and the height to even). Settings an older reims-ctl saved for apple-gfx's displays (their
+/// count, HiDPI and refresh rate) are read past, and left out of the next save.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct Display {
-    /// The guest's display ports, 1 to 8, each with a window of its own.
-    pub count: u32,
-    /// The mode the guest runs first, `<width>x<height>`, or `host` for the host screen's own
-    /// modes at its density.
+    /// The size the window opens at, `<width>x<height>`.
     pub resolution: String,
-    /// Whether the guest is told a density at which it runs a HiDPI desktop at the mode's pixels
-    /// (3840x2160 then looks like 1920x1080).
-    pub hidpi: bool,
-    /// Borderless windows that fill their screens.
+    /// A borderless window that fills its screen.
     pub borderless: bool,
-    /// The refresh rate of the modes offered to the guest; the host screen's by default.
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub refresh: Option<u32>,
 }
 
 impl Default for Display {
     fn default() -> Display {
         Display {
-            count: 1,
             resolution: "1920x1080".into(),
-            hidpi: false,
             borderless: false,
-            refresh: None,
         }
     }
 }
 
 impl Display {
-    /// The `resolution` property apple-gfx takes, checked as QEMU checks it.
-    pub fn qemu_resolution(&self) -> Result<String> {
-        let r = self.resolution.trim();
-        if r == "host" {
-            if self.hidpi {
-                bail!("resolution host takes the host screen's own density: turn HiDPI off");
-            }
-            return Ok("host".into());
-        }
-        let (w, h) = parse_resolution(r)?;
-        if !self.hidpi {
-            return Ok(format!("{w}x{h}"));
-        }
-        match hidpi_ppi(w) {
-            Some(ppi) => Ok(format!("{w}x{h}@{ppi}")),
-            None => bail!(
-                "a HiDPI desktop needs a mode at least 1920 pixels wide (it looks half that size), \
-                 not {w}x{h}"
-            ),
-        }
-    }
-
-    /// The size a HiDPI desktop looks like, half the mode's pixels, where it runs one.
-    pub fn looks_like(&self) -> Option<(u32, u32)> {
-        if !self.hidpi {
-            return None;
-        }
-        let (w, h) = parse_resolution(self.resolution.trim()).ok()?;
-        hidpi_ppi(w).map(|_| (w / 2, h / 2))
+    /// The size reims-vgpu's window opens at, the resolution's, in the host's points (a guest
+    /// point per host point), shrunk to fit the screen, which its guest takes in pixels and
+    /// follows: measured on a Linux desktop at 2.1x, 1280x720 opened 1280x720 points and the
+    /// guest ran 2688x1512. None for the device's own, 1920x1080.
+    pub fn window_size(&self) -> Option<(u32, u32)> {
+        parse_resolution(self.resolution.trim())
+            .ok()
+            .filter(|&size| size != (1920, 1080))
     }
 
     pub fn check(&self) -> Result<()> {
-        if !(1..=8).contains(&self.count) {
-            bail!("displays must be 1 to 8, not {}", self.count);
-        }
-        if let Some(r) = self.refresh
-            && !(1..=1000).contains(&r)
-        {
-            bail!("refresh must be 1 to 1000 Hz, not {r}");
-        }
-        self.qemu_resolution().map(|_| ())
+        parse_resolution(self.resolution.trim()).map(|_| ())
     }
 }
 
 pub fn parse_resolution(s: &str) -> Result<(u32, u32)> {
     let (w, h) = s
         .split_once(['x', 'X'])
-        .with_context(|| format!("resolution must be <width>x<height> or host, not {s:?}"))?;
+        .with_context(|| format!("resolution must be <width>x<height>, not {s:?}"))?;
     let w: u32 = w
         .trim()
         .parse()
@@ -278,63 +249,51 @@ pub fn parse_resolution(s: &str) -> Result<(u32, u32)> {
     Ok((w, h))
 }
 
-/// The millimetres a guest is told for `width` pixels at `ppi`, as apple-gfx computes them
-/// (`apple_gfx_guest_millimeters`): in single precision, rounded.
-fn guest_millimeters(width: u32, ppi: u32) -> u64 {
-    let mm = width as f32 / (ppi as f64 / 25.46) as f32;
-    (mm as f64 + 0.5) as u64
-}
-
-/// The whole centimetres the guest reads them as, rounded up.
-fn guest_centimeters(width: u32, ppi: u32) -> u64 {
-    guest_millimeters(width, ppi).div_ceil(10)
-}
-
-/// apple-gfx's `apple_gfx_guest_scale_unknown`: whether the scale a macOS guest runs a mode at
-/// is not known from the density it is told, which QEMU refuses.
-fn guest_scale_unknown(width: u32, ppi: u32) -> bool {
-    let cm = guest_centimeters(width, ppi);
-    let w = width as u64;
-    if cm == 0 || guest_millimeters(width, ppi) > u16::MAX as u64 {
-        return true;
-    }
-    if w * 35 >= 2021 * cm {
-        return width < 1920 || cm < 29;
-    }
-    width > 3811 || w * 66 > 3811 * cm
-}
-
-/// A density at which the guest runs `width` HiDPI: about 29.5 cm across, so it reads 30 cm and
-/// at least 146.667 ppi, where apple-gfx knows the scale (widths of 1920 and more).
-pub fn hidpi_ppi(width: u32) -> Option<u32> {
-    if width < 1920 {
-        return None;
-    }
-    let ppi = (width as f64 * 25.46 / 295.0).round() as u32;
-    let cm = guest_centimeters(width, ppi);
-    let hidpi = width as u64 * 35 >= 2021 * cm;
-    (hidpi && !guest_scale_unknown(width, ppi)).then_some(ppi)
-}
-
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct Gpu {
-    /// The Vulkan driver's manifest (ICD JSON) the loader is limited to: `VK_DRIVER_FILES`.
+    /// The Vulkan driver's manifest (ICD JSON) that reaches the GPU. Where [`Gpu::select`] is
+    /// none, the loader is limited to it: `VK_DRIVER_FILES`.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub driver_file: Option<PathBuf>,
-    /// The PCI device ID the loader keeps, where the driver drives several GPUs.
+    /// The GPU's PCI device ID, where its driver drives several GPUs: the loader keeps that GPU
+    /// alone of the driver's where it is limited to [`Gpu::driver_file`],
+    /// `VK_LOADER_DEVICE_ID_FILTER`.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub device_id: Option<u32>,
+    /// The GPU's PCI vendor and device IDs in hex, `10de:2204`, which the loader lists first, its
+    /// other GPUs and every driver kept: `MESA_VK_DEVICE_SELECT` and `VK_LOADER_DEVICE_SELECT`
+    /// ([`crate::gpu`]).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub select: Option<String>,
     /// The GPU's name, for display.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub name: Option<String>,
+}
+
+impl Gpu {
+    /// The vendor and device IDs [`Gpu::select`] names, where it names any.
+    pub fn selected(&self) -> Result<Option<(u32, u32)>> {
+        let Some(s) = self.select.as_deref() else {
+            return Ok(None);
+        };
+        let hex = |x: &str| {
+            (!x.is_empty() && x.len() <= 8 && x.bytes().all(|b| b.is_ascii_hexdigit()))
+                .then(|| u32::from_str_radix(x, 16).ok())
+                .flatten()
+        };
+        s.split_once(':')
+            .and_then(|(v, d)| Some((hex(v)?, hex(d)?)))
+            .map(Some)
+            .with_context(|| format!("the GPU's select is vendor:device in hex, not {s:?}"))
+    }
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct Audio {
     pub enabled: bool,
-    /// QEMU's audio backend (`coreaudio`, `pipewire`, `pa`, `alsa`, `none`); the host's best
+    /// QEMU's audio backend (`pipewire`, `pa`, `alsa`, `none`); the host's best
     /// by default.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub backend: Option<String>,
@@ -426,8 +385,9 @@ pub struct Q35 {
     #[serde(default = "default_cpu_flags")]
     pub cpu_flags: String,
     /// The system disk's controller: SATA for every VM reims-ctl makes, which its settings may
-    /// move to NVMe once macOS is installed. OpenCore's saved boot entry names the controller
-    /// and the port, so after a move an attached installer may boot instead.
+    /// move to NVMe, before macOS is installed or after. OpenCore's saved boot entry names the
+    /// controller and the port, so after an installed VM's move an attached installer may boot
+    /// instead.
     #[serde(default, skip_serializing_if = "DiskController::is_ahci")]
     pub disk_controller: DiskController,
     /// The system disk's AHCI port, on [`DiskController::Ahci`]: 3, after OpenCore's 2.
@@ -450,13 +410,76 @@ fn default_disk_port() -> u32 {
     3
 }
 
-#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
-pub struct Vmapple {
-    /// The auxiliary storage Virtualization.framework made, relative to the VM's directory. QEMU
-    /// boots a copy without its first 16 KiB block (`aux.img.trimmed`).
-    pub aux: PathBuf,
-    /// The machine identifier's ECID, which `-M vmapple,uuid=` takes.
-    pub ecid: u64,
+/// A USB device of the host's that the guest is given while the VM runs (usb.rs): one
+/// `[[usb]]` table of the settings.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct UsbDevice {
+    /// Its vendor and product IDs, `vvvv:pppp` in hex, as lsusb shows them: the device wherever
+    /// it is plugged in.
+    pub id: String,
+    /// Where it is plugged in, for a device chosen while the host had another with its IDs:
+    /// Linux's name for the port, such as `3-2.1` (bus 3, the hub on port 2, its port 1). With
+    /// it the guest gets only the device in that port.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub port: Option<String>,
+    /// Its name when it was chosen, shown while it is not plugged in.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub name: String,
+}
+
+/// The most USB devices a VM takes: its xHCI controller's seven ports, less the keyboard's and
+/// the tablet's, and one left free, where QEMU would chain a full-speed hub (`qemu`'s module
+/// doc).
+pub const USB_DEVICES_MAX: usize = 4;
+
+impl UsbDevice {
+    /// Its vendor and product IDs.
+    pub fn ids(&self) -> Result<(u16, u16)> {
+        let bad = || {
+            anyhow::anyhow!(
+                "a USB device's ID is its vendor and product IDs in hex, as lsusb shows them, \
+                 such as 1050:0407, not {:?}",
+                self.id
+            )
+        };
+        let (v, p) = self.id.split_once(':').ok_or_else(bad)?;
+        let hex = |s: &str| {
+            (s.len() == 4 && s.bytes().all(|b| b.is_ascii_hexdigit()))
+                .then(|| u16::from_str_radix(s, 16).ok())
+                .flatten()
+        };
+        Ok((hex(v).ok_or_else(bad)?, hex(p).ok_or_else(bad)?))
+    }
+
+    /// Its port's bus and the port numbers from there, as QEMU's `hostbus` and `hostport` take
+    /// them: `3-2.1` is bus 3 and `2.1`.
+    pub fn bus_port(&self) -> Result<Option<(u32, &str)>> {
+        let Some(p) = self.port.as_deref() else {
+            return Ok(None);
+        };
+        parse_usb_port(p)
+            .map(Some)
+            .with_context(|| format!("{}: {:?} names no USB port", self.id, p))
+    }
+
+    pub fn check(&self) -> Result<()> {
+        self.ids()?;
+        self.bus_port()?;
+        Ok(())
+    }
+}
+
+/// A USB port's name as Linux gives it (`3-2.1`): its bus, and the port numbers from the bus's
+/// root hub, at most 7 (USB's tiers).
+pub fn parse_usb_port(p: &str) -> Option<(u32, &str)> {
+    let (bus, ports) = p.split_once('-')?;
+    let number = |s: &str| {
+        (1..=3).contains(&s.len()) && s.bytes().all(|b| b.is_ascii_digit()) && !s.starts_with('0')
+    };
+    if !number(bus) || ports.split('.').count() > 7 || !ports.split('.').all(number) {
+        return None;
+    }
+    Some((bus.parse().ok()?, ports))
 }
 
 impl VmConfig {
@@ -469,23 +492,38 @@ impl VmConfig {
             bail!("memory must be at least 2 GiB, not {} MiB", self.memory_mib);
         }
         self.display.check()?;
+        self.gpu.selected()?;
         for k in self.extra_env.keys() {
             check_env_name(k)?;
         }
         check_mac(&self.network.mac)?;
-        if self.graphics == Graphics::VmwareSvga && self.profile != Profile::Q35X86_64 {
+        self.check_usb()?;
+        if self.q35.is_none() {
+            bail!("{}: no [q35] settings", self.name);
+        }
+        Ok(())
+    }
+
+    /// Refuses USB devices the VM cannot be given: more than [`USB_DEVICES_MAX`]; one named
+    /// twice, which QEMU would refuse by its id; and an ID or port that names no device.
+    fn check_usb(&self) -> Result<()> {
+        if self.usb.len() > USB_DEVICES_MAX {
             bail!(
-                "{}: VMware SVGA is for x86-64 VMs: an arm64 macOS guest drives only apple-gfx",
-                self.name
+                "{}: a VM takes {USB_DEVICES_MAX} USB devices at most, not {}",
+                self.name,
+                self.usb.len()
             );
         }
-        match self.profile {
-            Profile::Q35X86_64 if self.q35.is_none() => bail!("{}: no [q35] settings", self.name),
-            Profile::VmappleArm64 if self.vmapple.is_none() => {
-                bail!("{}: no [vmapple] settings", self.name)
+        for (i, u) in self.usb.iter().enumerate() {
+            u.check().with_context(|| self.name.clone())?;
+            if self.usb[..i]
+                .iter()
+                .any(|o| crate::usb::qemu_id(o) == crate::usb::qemu_id(u))
+            {
+                bail!("{}: USB device {} is chosen twice", self.name, u.id);
             }
-            _ => Ok(()),
         }
+        Ok(())
     }
 
     /// How long `stop` waits for the guest to shut down before it powers the VM off: `None`
@@ -496,24 +534,18 @@ impl VmConfig {
         stop_timeout(self.stop_timeout_secs)
     }
 
-    /// The displays the guest has: VMware SVGA's one, or apple-gfx's.
-    pub fn display_count(&self) -> u32 {
-        match self.graphics {
-            Graphics::ReimsVgpu => self.display.count,
-            Graphics::VmwareSvga => 1,
-        }
+    /// The guest's graphics device: the settings', else reims-vgpu's own.
+    pub fn graphics(&self) -> Graphics {
+        self.graphics.unwrap_or_default()
     }
 }
 
 impl VmConfig {
     /// What in these settings the VM's guest does not work with, each a sentence to show the
-    /// user; empty for an arm64 VM. For an x86-64 VM: audio off, without which Safari's
-    /// streaming players fail (docs/qemu.md, "x86-64 macOS guests: audio").
+    /// user: audio off, without which Safari's streaming players fail (docs/qemu.md, "x86-64
+    /// macOS guests: audio").
     pub fn incompatibilities(&self) -> Vec<String> {
         let mut w = Vec::new();
-        if self.profile != Profile::Q35X86_64 {
-            return w;
-        }
         if !self.audio.enabled {
             w.push(format!(
                 "Audio is off, and without an audio device an x86-64 macOS guest's Safari can't \
@@ -697,16 +729,12 @@ impl Vm {
     }
 
     /// The files the VM runs on, wherever they are: its disk, and its OpenCore image, firmware
-    /// and installer, or its auxiliary storage and the trimmed copy QEMU boots.
+    /// and installer.
     pub fn files(&self) -> Vec<PathBuf> {
         let mut v = vec![self.disk()];
         if let Some(q) = &self.config.q35 {
             v.extend([&q.opencore, &q.firmware_code, &q.firmware_vars].map(|p| self.path(p)));
             v.extend(q.installer.as_deref().map(|p| self.path(p)));
-        }
-        if let Some(a) = &self.config.vmapple {
-            v.push(self.path(&a.aux));
-            v.extend(self.aux_trimmed());
         }
         v
     }
@@ -719,15 +747,6 @@ impl Vm {
             &paths::runtime_dir(),
             &paths::short_runtime_dir(),
         )
-    }
-
-    /// The trimmed auxiliary storage QEMU boots (vmapple).
-    pub fn aux_trimmed(&self) -> Option<PathBuf> {
-        let v = self.config.vmapple.as_ref()?;
-        let aux = self.path(&v.aux);
-        let mut name = aux.file_name()?.to_os_string();
-        name.push(".trimmed");
-        Some(aux.with_file_name(name))
     }
 }
 
@@ -833,45 +852,22 @@ impl Registry {
 mod tests {
     use super::*;
 
+    /// A resolution is the window's first size, `<width>x<height>`; reims-vgpu's window opens
+    /// at it, and the device's own 1920x1080 names none.
     #[test]
-    fn hidpi_densities_are_ones_qemu_accepts() {
-        for w in [1920, 2048, 2560, 2880, 3024, 3456, 3840, 5120, 6016] {
-            let ppi = hidpi_ppi(w).unwrap_or_else(|| panic!("no density for {w}"));
-            assert!(!guest_scale_unknown(w, ppi), "{w}@{ppi}");
-            let cm = guest_centimeters(w, ppi);
-            assert!(
-                w as f64 / cm as f64 * 2.54 >= 146.667,
-                "{w}@{ppi} is not HiDPI ({cm} cm)"
-            );
+    fn reims_vgpu_s_window_opens_at_the_resolution_s_size() {
+        let d = |resolution: &str| Display {
+            resolution: resolution.into(),
+            ..Default::default()
+        };
+        assert_eq!(d("2560x1440").window_size(), Some((2560, 1440)));
+        assert_eq!(d(" 3840x2160").window_size(), Some((3840, 2160)));
+        assert_eq!(d("1920x1080").window_size(), None);
+        assert!(d("2560x1600").check().is_ok());
+        for bad in ["host", "2560", "19x", "0x1080", "70000x10"] {
+            assert!(d(bad).check().is_err(), "{bad}");
+            assert_eq!(d(bad).window_size(), None, "{bad}");
         }
-        assert_eq!(hidpi_ppi(1280), None);
-    }
-
-    #[test]
-    fn densities_match_apple_gfx_examples() {
-        // docs/qemu.md: 2560x1600@200 runs HiDPI; @148 reads 44 cm, @146 45 cm.
-        assert_eq!(guest_centimeters(2560, 148), 44);
-        assert_eq!(guest_centimeters(2560, 146), 45);
-        assert!(!guest_scale_unknown(2560, 200));
-    }
-
-    #[test]
-    fn resolution_property() {
-        let mut d = Display::default();
-        assert_eq!(d.qemu_resolution().unwrap(), "1920x1080");
-        d.hidpi = true;
-        d.resolution = "3840x2160".into();
-        assert!(d.qemu_resolution().unwrap().starts_with("3840x2160@"));
-        assert_eq!(d.looks_like(), Some((1920, 1080)));
-        d.resolution = "1280x800".into();
-        assert!(d.qemu_resolution().is_err());
-        assert_eq!(d.looks_like(), None);
-        d.resolution = "host".into();
-        assert!(d.qemu_resolution().is_err());
-        d.hidpi = false;
-        assert_eq!(d.qemu_resolution().unwrap(), "host");
-        d.resolution = "19x".into();
-        assert!(d.qemu_resolution().is_err());
     }
 
     #[test]
@@ -956,12 +952,24 @@ mod tests {
             qmp_socket_in(&dir, &long, runtime, short),
             qmp_socket_in(&dir, &other, runtime, short)
         );
+        // Bound where it falls, in the runtime directory or the short one: under a `$TMPDIR`
+        // too long for even a hashed name, as a CI job's can be, the short one.
         let tmp = std::env::temp_dir().join(format!("reims-ctl-qmp-{}", std::process::id()));
-        std::fs::create_dir_all(&tmp).unwrap();
-        let s = qmp_socket_in(&dir, &long, &tmp, short);
-        let bound = std::os::unix::net::UnixListener::bind(&s)
-            .and_then(|_l| std::os::unix::net::UnixStream::connect(&s));
-        let _ = std::fs::remove_dir_all(&tmp);
+        #[cfg(unix)]
+        let short_tmp = Path::new("/tmp").join(format!("reims-ctl-qmp-{}", std::process::id()));
+        // Windows' short directory is the runtime one (`paths::short_runtime_dir`).
+        #[cfg(windows)]
+        let short_tmp = tmp.join("short");
+        for d in [&tmp, &short_tmp] {
+            std::fs::create_dir_all(d).unwrap();
+        }
+        let s = qmp_socket_in(&dir, &long, &tmp, &short_tmp);
+        let bound =
+            crate::os::UnixListener::bind(&s).and_then(|_l| crate::os::UnixStream::connect(&s));
+        for d in [&tmp, &short_tmp] {
+            let _ = std::fs::remove_dir_all(d);
+        }
+        assert!(s.as_os_str().len() <= SOCKET_PATH_MAX, "{}", s.display());
         bound.unwrap_or_else(|e| panic!("{}: {e}", s.display()));
     }
 
@@ -982,6 +990,7 @@ mod tests {
             qmp_socket_in(&dir, &"n".repeat(64), &fits, short).parent(),
             Some(fits.as_path())
         );
+        #[cfg(unix)]
         assert!(
             paths::short_runtime_dir()
                 .join("0123456789abcdef.qmp")
@@ -1001,12 +1010,12 @@ mod tests {
             disk_format: ImageFormat::Qcow2,
             stop_timeout_secs: 90,
             extra_args: vec!["-boot".into(), "menu=on".into()],
-            graphics: Graphics::ReimsVgpu,
-            video_acceleration: true,
+            graphics: None,
             display: Display::default(),
             gpu: Gpu {
                 driver_file: Some("/usr/share/vulkan/icd.d/nvidia_icd.json".into()),
                 device_id: Some(0x2204),
+                select: Some("10de:2204".into()),
                 name: None,
             },
             audio: Audio::default(),
@@ -1027,9 +1036,80 @@ mod tests {
                 disk_controller: DiskController::Nvme,
                 disk_port: 3,
             }),
-            vmapple: None,
             extra_env: BTreeMap::from([("A".into(), "b".into())]),
+            usb: vec![],
         }
+    }
+
+    /// The USB devices a VM is given are kept as `[[usb]]` tables, checked as QEMU takes them:
+    /// an x86-64 VM's, at most four, each once, by IDs and a port that name a device.
+    #[test]
+    fn usb_devices_are_checked_as_qemu_takes_them() {
+        let mut c = x86_64_config();
+        c.usb = vec![UsbDevice {
+            id: "1050:0407".into(),
+            port: Some("3-2.1".into()),
+            name: "Yubico YubiKey".into(),
+        }];
+        assert!(c.check().is_ok());
+        let text = toml::to_string_pretty(&c).unwrap();
+        assert_eq!(toml::from_str::<VmConfig>(&text).unwrap(), c);
+        assert!(
+            text.ends_with(
+                "\n[[usb]]\nid = \"1050:0407\"\nport = \"3-2.1\"\nname = \"Yubico YubiKey\"\n"
+            ),
+            "{text}"
+        );
+        let u = |id: &str, port: Option<&str>| UsbDevice {
+            id: id.into(),
+            port: port.map(String::from),
+            name: String::new(),
+        };
+        // Saved without a port or a name, it reads back so.
+        c.usb = vec![u("0403:6001", None)];
+        let text = toml::to_string_pretty(&c).unwrap();
+        assert!(text.ends_with("\n[[usb]]\nid = \"0403:6001\"\n"), "{text}");
+        assert_eq!(toml::from_str::<VmConfig>(&text).unwrap(), c);
+        let refused = |c: &VmConfig| format!("{:#}", c.check().unwrap_err());
+        c.usb = (1..=5).map(|i| u(&format!("1050:000{i}"), None)).collect();
+        assert!(
+            refused(&c).contains("4 USB devices at most"),
+            "{}",
+            refused(&c)
+        );
+        c.usb.pop();
+        assert!(c.check().is_ok());
+        c.usb = vec![u("1050:0407", None), u("1050:0407", None)];
+        assert!(refused(&c).contains("chosen twice"), "{}", refused(&c));
+        // Two alike, each in its port, are two devices.
+        c.usb = vec![u("0403:6001", Some("1-4")), u("0403:6001", Some("2-1.2"))];
+        assert!(c.check().is_ok());
+        for bad in [
+            "1050:407",
+            "1050-0407",
+            "10500407",
+            "1050:04g7",
+            ":0407",
+            "1050:0407 ",
+        ] {
+            c.usb = vec![u(bad, None)];
+            assert!(refused(&c).contains("such as 1050:0407"), "{bad:?}");
+        }
+        for bad in [
+            "3",
+            "3-",
+            "0-1",
+            "3-0",
+            "3-2.1,x=y",
+            "3-2.1.1.1.1.1.1.1",
+            "3-02",
+            "a-1",
+        ] {
+            c.usb = vec![u("1050:0407", Some(bad))];
+            assert!(refused(&c).contains("names no USB port"), "{bad:?}");
+        }
+        assert_eq!(parse_usb_port("3-2.1"), Some((3, "2.1")));
+        assert_eq!(parse_usb_port("1-10"), Some((1, "10")));
     }
 
     #[test]
@@ -1037,12 +1117,41 @@ mod tests {
         let mut c = x86_64_config();
         let text = toml::to_string_pretty(&c).unwrap();
         assert_eq!(toml::from_str::<VmConfig>(&text).unwrap(), c);
-        // A VM on reims-vgpu saves as it did before the choice existed.
-        assert!(!text.contains("graphics"), "{text}");
-        c.graphics = Graphics::VmwareSvga;
+        for g in Graphics::ALL {
+            c.graphics = Some(g);
+            let text = toml::to_string_pretty(&c).unwrap();
+            assert!(
+                text.contains(&format!("graphics = \"{}\"\n", g.id())),
+                "{text}"
+            );
+            assert_eq!(toml::from_str::<VmConfig>(&text).unwrap(), c);
+        }
+    }
+
+    /// A VM whose settings name no graphics runs reims-vgpu's own device. Settings an older
+    /// reims-ctl saved for apple-gfx read as reims-vgpu, and save naming it; the names parse
+    /// back to their devices.
+    #[test]
+    fn a_vm_naming_no_graphics_or_apple_gfx_runs_reims_vgpu() {
+        let mut c = x86_64_config();
         let text = toml::to_string_pretty(&c).unwrap();
-        assert!(text.contains("graphics = \"vmware-svga\""), "{text}");
-        assert_eq!(toml::from_str::<VmConfig>(&text).unwrap(), c);
+        assert!(!text.contains("graphics"), "{text}");
+        let loaded = toml::from_str::<VmConfig>(&text).unwrap();
+        assert_eq!(loaded.graphics(), Graphics::ReimsVgpu);
+        assert_eq!(toml::to_string_pretty(&loaded).unwrap(), text);
+        c.graphics = Some(Graphics::ReimsVgpu);
+        let ours = toml::to_string_pretty(&c).unwrap();
+        let apple = ours.replace("graphics = \"reims-vgpu\"", "graphics = \"apple-gfx\"");
+        assert_ne!(apple, ours);
+        let loaded = toml::from_str::<VmConfig>(&apple).unwrap();
+        assert_eq!(loaded.graphics, Some(Graphics::ReimsVgpu));
+        assert_eq!(toml::to_string_pretty(&loaded).unwrap(), ours);
+        for g in Graphics::ALL {
+            assert_eq!(Graphics::parse(g.id()).unwrap(), g);
+        }
+        for gone in ["apple-gfx", "vga"] {
+            assert!(Graphics::parse(gone).is_err(), "{gone}");
+        }
     }
 
     /// A VM whose settings name no controller has its disk on SATA, and one on SATA saves
@@ -1066,20 +1175,20 @@ mod tests {
         }
     }
 
-    /// A VM whose settings don't name video acceleration has it on, and saves as it did before
-    /// the switch existed; one with it off saves it off.
+    /// What an older reims-ctl saved for apple-gfx alone (video acceleration, the displays'
+    /// count, HiDPI and refresh rate) is read past, and left out of the next save.
     #[test]
-    fn video_acceleration_is_on_unless_the_settings_say_off() {
-        let mut c = x86_64_config();
+    fn apple_gfx_s_settings_are_read_past() {
+        let c = x86_64_config();
         let text = toml::to_string_pretty(&c).unwrap();
-        assert!(!text.contains("video_acceleration"), "{text}");
-        let loaded = toml::from_str::<VmConfig>(&text).unwrap();
-        assert!(loaded.video_acceleration);
+        let old = text.replace(
+            "[display]\n",
+            "video_acceleration = false\n\n[display]\ncount = 2\nhidpi = true\nrefresh = 120\n",
+        );
+        assert_ne!(old, text);
+        let loaded = toml::from_str::<VmConfig>(&old).unwrap();
+        assert_eq!(loaded, c);
         assert_eq!(toml::to_string_pretty(&loaded).unwrap(), text);
-        c.video_acceleration = false;
-        let off = toml::to_string_pretty(&c).unwrap();
-        assert!(off.contains("video_acceleration = false\n"), "{off}");
-        assert_eq!(toml::from_str::<VmConfig>(&off).unwrap(), c);
     }
 
     /// A VM an earlier create saved with an SSH port of 0 has no forward, as `set --ssh-port 0`
@@ -1099,31 +1208,48 @@ mod tests {
         assert_eq!(toml::from_str::<VmConfig>(&none).unwrap(), c);
     }
 
+    /// A VM is an x86-64 one, with its [q35] settings; VMware SVGA is one of its devices.
     #[test]
-    fn vmware_svga_is_an_x86_64_vms_one_display() {
+    fn a_vm_has_its_q35_settings() {
         let mut c = x86_64_config();
-        c.display.count = 2;
-        c.graphics = Graphics::parse("vmware-svga").unwrap();
+        c.graphics = Some(Graphics::parse("vmware-svga").unwrap());
         assert!(c.check().is_ok());
-        assert_eq!(c.display_count(), 1);
-        c.profile = Profile::VmappleArm64;
         c.q35 = None;
-        c.vmapple = Some(Vmapple {
-            aux: "aux.img".into(),
-            ecid: 1,
-        });
-        assert!(c.check().is_err());
-        c.graphics = Graphics::ReimsVgpu;
+        let e = format!("{:#}", c.check().unwrap_err());
+        assert!(e.contains("no [q35] settings"), "{e}");
+    }
+
+    /// A GPU's select names its vendor and device IDs in hex, as `MESA_VK_DEVICE_SELECT` takes
+    /// them; the check refuses anything else.
+    #[test]
+    fn a_gpu_s_select_is_its_vendor_and_device_in_hex() {
+        let mut c = x86_64_config();
+        assert_eq!(c.gpu.selected().unwrap(), Some((0x10de, 0x2204)));
+        c.gpu.select = Some("10005:0".into());
+        assert_eq!(c.gpu.selected().unwrap(), Some((0x10005, 0)));
+        for bad in [
+            "",
+            "10de",
+            "10de:",
+            ":2204",
+            "0x10de:0x2204",
+            "10de:2204!",
+            "10de:22g4",
+            "123456789:0",
+        ] {
+            c.gpu.select = Some(bad.into());
+            assert!(c.check().is_err(), "{bad:?}");
+        }
+        c.gpu.select = None;
+        assert_eq!(c.gpu.selected().unwrap(), None);
         assert!(c.check().is_ok());
-        assert_eq!(c.display_count(), 2);
-        assert!(Graphics::parse("vga").is_err());
     }
 
     #[test]
     fn incompatibilities_are_an_x86_64_vms_silence() {
         let mut c = x86_64_config();
         assert!(c.incompatibilities().is_empty());
-        // Wide displays are the OpenCore image's ReimsVgpu.kext's (runtime::warnings).
+        // A wide window is none.
         c.display.resolution = "2560x1600".into();
         assert!(c.incompatibilities().is_empty());
         c.audio.enabled = false;
@@ -1133,7 +1259,5 @@ mod tests {
             w[0].contains("reims-ctl set t --audio-backend none"),
             "{w:?}"
         );
-        c.profile = Profile::VmappleArm64;
-        assert!(c.incompatibilities().is_empty());
     }
 }

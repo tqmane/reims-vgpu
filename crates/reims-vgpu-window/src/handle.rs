@@ -47,14 +47,13 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::time::Duration;
 
-use reims_vgpu_core::platform::os::MonoTime;
-use reims_vgpu_core::sync::Mutex;
+use reims_vgpu_vulkan::core::platform::os::MonoTime;
+use reims_vgpu_vulkan::core::sync::Mutex;
 
-pub use crate::native::FrameSink;
+pub use crate::present::FrameSink;
 
 use crate::config::{WindowCallbacks, WindowConfig};
 use crate::native::{self, Surface};
-use crate::policy;
 
 /// The next window's id.
 static NEXT_ID: AtomicU64 = AtomicU64::new(1);
@@ -216,21 +215,14 @@ pub struct Window {
     port: u64,
     /// The window's title.
     title: String,
-    /// The config's flag.
-    match_host_screen: bool,
-    /// The config's chosen mode.
-    chosen_mode: Option<(u16, u16)>,
-    /// The config's density for the chosen mode.
-    chosen_ppi: Option<f64>,
+    /// The config's `keeps_its_size`.
+    keeps_its_size: bool,
     /// The host's callbacks, until the window's end takes them out.
     callbacks: Mutex<Option<WindowCallbacks>>,
     /// What the guest last reported.
     guest: Mutex<GuestState>,
     /// The first mode the display offers the guest, once it offers one.
     offered: Mutex<Option<(u16, u16)>>,
-    /// The size in millimetres the display tells the guest, once it is known: what the guest's
-    /// scale follows ([`policy::guest_scale`]).
-    told_size: Mutex<Option<(f64, f64)>>,
     /// What draws the display's frames, once the display exists.
     sink: Mutex<Option<Arc<dyn FrameSink>>>,
     /// Set at the window's end.
@@ -242,10 +234,8 @@ pub struct Window {
     open_posted: AtomicBool,
     /// A cursor refresh is posted to the UI thread and has not run yet.
     cursor_posted: AtomicBool,
-    /// Host-only cursor policy, independent of the guest's visibility byte.
-    hide_host_cursor: AtomicBool,
-    /// Requested relative-input policy, independent of the guest's display and cursor state.
-    relative_mouse: AtomicBool,
+    /// How many frames the window was asked to draw ([`Window::new_frame`]).
+    frames_asked: AtomicU64,
     /// What the render thread draws with.
     surface: Surface,
     /// What it posts to the UI thread.
@@ -280,20 +270,16 @@ impl Window {
             id: NEXT_ID.fetch_add(1, Ordering::Relaxed),
             port,
             title,
-            match_host_screen: config.match_host_screen,
-            chosen_mode: config.mode,
-            chosen_ppi: config.mode_ppi,
+            keeps_its_size: config.keeps_its_size,
             callbacks: Mutex::new(Some(config.callbacks)),
             guest: Mutex::new(GuestState::default()),
             offered: Mutex::new(None),
-            told_size: Mutex::new(None),
             sink: Mutex::new(None),
             closed: AtomicBool::new(false),
             attached: AtomicBool::new(false),
             open_posted: AtomicBool::new(false),
             cursor_posted: AtomicBool::new(false),
-            hide_host_cursor: AtomicBool::new(config.hide_host_cursor),
-            relative_mouse: AtomicBool::new(config.relative_mouse),
+            frames_asked: AtomicU64::new(0),
             surface: Surface::new(),
             posts,
         })
@@ -307,11 +293,6 @@ impl Window {
     /// The window's title.
     pub fn title(&self) -> &str {
         &self.title
-    }
-
-    /// Whether the config asked for modes and a density matching the host's screen.
-    pub fn match_host_screen(&self) -> bool {
-        self.match_host_screen
     }
 
     /// Opens the window over `sink`, the display's: its render thread starts, and the window
@@ -343,7 +324,14 @@ impl Window {
 
     /// The guest presented a frame: the window draws it.
     pub fn new_frame(&self) {
+        self.frames_asked.fetch_add(1, Ordering::Relaxed);
         self.surface.request_draw();
+    }
+
+    /// How many frames the window was asked to draw ([`Window::new_frame`]) since it was made,
+    /// whether it drew each or took several in one draw.
+    pub fn frames_asked(&self) -> u64 {
+        self.frames_asked.load(Ordering::Relaxed)
     }
 
     /// The display offers the guest `width` by `height` first: the window opens sized for it
@@ -427,54 +415,6 @@ impl Window {
         }
     }
 
-    /// Whether host cursor hiding is implemented on this host. macOS keeps its current policy.
-    pub const fn supports_host_cursor_hiding() -> bool {
-        cfg!(any(target_os = "linux", windows))
-    }
-
-    /// The requested host-only policy, not proof that the UI thread has applied it.
-    pub fn host_cursor_hidden(&self) -> bool {
-        self.hide_host_cursor.load(Ordering::Acquire)
-    }
-
-    /// Records the host-only policy and queues the normal coalesced cursor refresh.
-    /// False means this host is unsupported or the window has closed. Never waits for the UI.
-    pub fn set_host_cursor_hidden(&self, hidden: bool) -> bool {
-        if !Self::supports_host_cursor_hiding() || self.is_closed() {
-            return false;
-        }
-        self.hide_host_cursor.store(hidden, Ordering::Release);
-        self.post_cursor_refresh();
-        true
-    }
-
-    /// Whether relative input is implemented on this host. macOS keeps its existing input.
-    pub const fn supports_relative_mouse() -> bool {
-        cfg!(any(target_os = "linux", windows))
-    }
-
-    /// The requested relative-input policy, not proof that SDL has activated it.
-    pub fn relative_mouse_mode(&self) -> bool {
-        self.relative_mouse.load(Ordering::Acquire)
-    }
-
-    /// Stores the policy and queues a UI refresh. Enabling requires a relative callback;
-    /// without one the absolute callback is never reinterpreted. Never waits for the UI.
-    pub fn set_relative_mouse_mode(&self, enabled: bool) -> bool {
-        if !Self::supports_relative_mouse()
-            || self.is_closed()
-            || enabled
-                && !self
-                    .callbacks()
-                    .is_some_and(|c| c.pointer_relative.is_some())
-        {
-            return false;
-        }
-        self.relative_mouse.store(enabled, Ordering::Release);
-        self.post_cursor_refresh();
-        true
-    }
-
     /// Posts a cursor refresh to the UI thread, unless one is posted and has not run yet: it
     /// reads the latest glyph and visibility when it runs.
     fn post_cursor_refresh(&self) {
@@ -516,20 +456,9 @@ impl Window {
         *self.offered.lock()
     }
 
-    /// The config's chosen mode (`WindowConfig::mode`).
-    pub fn chosen_mode(&self) -> Option<(u16, u16)> {
-        self.chosen_mode
-    }
-
-    /// The config's density for its chosen mode (`WindowConfig::mode_ppi`).
-    pub fn chosen_ppi(&self) -> Option<f64> {
-        self.chosen_ppi
-    }
-
-    /// The display tells the guest it is `size_in_millimeters`: the window opens and resizes at
-    /// a guest point per host point, the guest's scale for each mode following it.
-    pub fn told_size(&self, size_in_millimeters: (f64, f64)) {
-        *self.told_size.lock() = Some(size_in_millimeters);
+    /// Whether the window never resizes for the guest's mode (`WindowConfig::keeps_its_size`).
+    pub fn keeps_its_size(&self) -> bool {
+        self.keeps_its_size
     }
 }
 
@@ -602,14 +531,6 @@ impl Window {
         self.guest.lock().mode
     }
 
-    /// The scale the guest runs `mode` at: 2 or 1 by the size the display tells it
-    /// ([`policy::guest_scale`]), 1 before the display says.
-    pub(crate) fn guest_scale(&self, mode: (u16, u16)) -> u8 {
-        self.told_size
-            .lock()
-            .map_or(1, |size| policy::guest_scale(mode, size))
-    }
-
     /// The sink, copied out of its lock, until the window's end.
     pub(crate) fn sink(&self) -> Option<Arc<dyn FrameSink>> {
         self.sink.lock().clone()
@@ -643,74 +564,6 @@ mod tests {
         assert_eq!(title(0), "Reims vGPU");
         assert_eq!(title(1), "Reims vGPU (port 1)");
         assert_eq!(title(7), "Reims vGPU (port 7)");
-    }
-
-    #[test]
-    fn host_cursor_policy_is_separate_from_guest_state_and_ends_with_the_window() {
-        let window = Window::new(WindowConfig::default(), 0, title(0));
-        assert!(!window.host_cursor_hidden());
-        window.cursor_show(true);
-        let supported = Window::supports_host_cursor_hiding();
-        assert_eq!(window.set_host_cursor_hidden(true), supported);
-        assert_eq!(window.host_cursor_hidden(), supported);
-        assert!(window.guest().cursor_visible);
-        window.cursor_show(false);
-        assert_eq!(window.host_cursor_hidden(), supported);
-        assert_eq!(window.set_host_cursor_hidden(false), supported);
-        assert!(!window.host_cursor_hidden());
-        window.close();
-        assert!(!window.set_host_cursor_hidden(true));
-        assert!(!window.host_cursor_hidden());
-    }
-
-    #[test]
-    fn host_cursor_policy_initial_value_is_stored_before_attach() {
-        let window = Window::new(
-            WindowConfig {
-                hide_host_cursor: true,
-                ..WindowConfig::default()
-            },
-            0,
-            title(0),
-        );
-        assert!(window.host_cursor_hidden());
-        assert!(!window.guest().cursor_visible);
-        assert!(!window.is_open());
-        assert!(!window.cursor_posted.load(Ordering::Acquire));
-        window.close();
-    }
-
-    #[test]
-    fn relative_mouse_initial_policy_callback_requirement_and_lifetime() {
-        let plain = Window::new(WindowConfig::default(), 0, title(0));
-        assert!(!plain.relative_mouse_mode());
-        assert!(!plain.set_relative_mouse_mode(true));
-        assert!(!plain.relative_mouse_mode());
-        let window = Window::new(
-            WindowConfig {
-                relative_mouse: true,
-                callbacks: WindowCallbacks {
-                    pointer_relative: Some(Arc::new(|_, _, _| {})),
-                    ..WindowCallbacks::default()
-                },
-                ..WindowConfig::default()
-            },
-            1,
-            title(1),
-        );
-        assert!(window.relative_mouse_mode());
-        assert!(!window.is_open());
-        assert!(!window.cursor_posted.load(Ordering::Acquire));
-        assert_eq!(
-            window.set_relative_mouse_mode(false),
-            Window::supports_relative_mouse()
-        );
-        if Window::supports_relative_mouse() {
-            assert!(!window.relative_mouse_mode());
-            assert!(window.set_relative_mouse_mode(true));
-        }
-        window.close();
-        assert!(!window.set_relative_mouse_mode(false));
     }
 
     /// Events go to the host's callbacks in order while the window lives; its end, inside the
@@ -914,30 +767,6 @@ mod tests {
     /// A sink that answers only the guest's cursor position, as the test sets it.
     struct PositionSink(Mutex<Option<(u16, u16)>>);
 
-    #[cfg(target_os = "macos")]
-    impl FrameSink for PositionSink {
-        fn device(
-            &self,
-        ) -> Option<objc2::rc::Retained<objc2::runtime::ProtocolObject<dyn objc2_metal::MTLDevice>>>
-        {
-            None
-        }
-
-        fn draw(
-            &self,
-            _drawable: &objc2::runtime::ProtocolObject<dyn objc2_quartz_core::CAMetalDrawable>,
-            _region: PixelRect,
-            _cursor: Option<&DrawnCursor>,
-        ) -> bool {
-            false
-        }
-
-        fn guest_cursor_position(&self) -> Option<(u16, u16)> {
-            *self.0.lock()
-        }
-    }
-
-    #[cfg(not(target_os = "macos"))]
     impl FrameSink for PositionSink {
         fn presenter(
             &self,
