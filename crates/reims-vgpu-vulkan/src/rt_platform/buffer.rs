@@ -1743,26 +1743,6 @@ pub(super) fn import_pages(
         crate::answer::count_kind(IMPORTS_READ_ONLY);
         return Some(made_import(sel, codes, made, first - start, &noted));
     }
-    #[cfg(not(target_os = "linux"))]
-    if codes.made == "rt-imports-pages-view" {
-        // Without dma-bufs, textures over a HostMemory import fall back to GPU over-copies
-        // (`OverCause::HostMemory`) and trigger expensive WDDM host-pointer pins on each view.
-        // Back surface page views with a Shared Vulkan copy so textures stay in place.
-        let why = "pages view on a host without dma-bufs";
-        let made = copied(
-            device,
-            sel,
-            codes,
-            (at, len),
-            &then,
-            &why,
-            Kind::of(access),
-            |uncopied| {
-                refused_uncopied(sel, uncopied);
-            },
-        )?;
-        return Some(made_import(sel, codes, made, first - start, &noted));
-    }
     // Held from before the pages' mappings are asked about, so no fold maps them through dma-bufs
     // before rt takes their pointer, nor while rt holds it.
     let held = Held::of(at, len);
@@ -5926,5 +5906,68 @@ mod tests {
                 set.len()
             );
         }
+    }
+
+    /// A writable `rt-imports-pages-view` no-copy buffer imports its pages by pointer (not an
+    /// unshared `Copied` copy) whenever the host device takes host-memory pointers for unnamed
+    /// imports: cross-context shared `IOSurface` textures rely on seeing each other's writes in
+    /// place without per-import copy divergence.
+    #[test]
+    fn writable_pages_view_imports_by_pointer_when_host_memory_works() {
+        let platform = RtPlatform::new();
+        let device = (platform.system_default_device()).expect("an rt device on the GPU it holds");
+        let on = OnFault::Return;
+        let page = usize::try_from(device.facts().page_size).expect("page size");
+        let layout = Layout::from_size_align(page, page.max(0x1000)).expect("a page layout");
+        let alloc_zeroed_pages = || {
+            // SAFETY: non-zero page-aligned layout, freed once its buffer's deallocator runs.
+            let mem = unsafe { std::alloc::alloc_zeroed(layout) };
+            assert!(!mem.is_null());
+            let freed = Arc::new(AtomicBool::new(false));
+            let done = Arc::clone(&freed);
+            let at = mem.expose_provenance();
+            let dealloc: NoCopyDeallocator = Box::new(move || {
+                // SAFETY: matches `alloc_zeroed` above; called once when rt frees the import.
+                unsafe { std::alloc::dealloc(std::ptr::with_exposed_provenance_mut(at), layout) };
+                done.store(true, Ordering::Release);
+            });
+            // SAFETY: `mem` stays allocated until `dealloc` runs after the buffer drops.
+            let range = unsafe {
+                HostRange::new(HostPtr::from_ptr(mem), u64::try_from(page).expect("u64"))
+            };
+            (range, dealloc, freed)
+        };
+
+        let (base_range, base_dealloc, base_freed) = alloc_zeroed_pages();
+        let unnamed = device
+            .new_buffer_over_host_memory(on, base_range, 0, Some(base_dealloc))
+            .expect("never a raise")
+            .expect("an unnamed no-copy buffer");
+        let host_pointer_supported = unnamed.copied().is_none();
+        drop(unnamed);
+        assert!(waits_for(|| base_freed.load(Ordering::Acquire)));
+        if !host_pointer_supported {
+            return;
+        }
+
+        const PAGES_VIEW: crate::answer::MadeCodes = crate::answer::MadeCodes {
+            made: "rt-imports-pages-view",
+            live_most: "rt-imports-pages-view-live-most",
+        };
+        let (ptr_before, copied_before) = (counted(IMPORTS_POINTER), counted(IMPORTS_COPIED));
+        let (view_range, view_dealloc, view_freed) = alloc_zeroed_pages();
+        let view = crate::answer::making_as(PAGES_VIEW, || {
+            device.new_buffer_over_host_memory(on, view_range, 0, Some(view_dealloc))
+        })
+        .expect("never a raise")
+        .expect("a writable pages-view no-copy buffer");
+        assert!(
+            view.copied().is_none(),
+            "writable pages-view must not divert to copied()"
+        );
+        assert_eq!(counted(IMPORTS_POINTER), ptr_before + 1);
+        assert_eq!(counted(IMPORTS_COPIED), copied_before);
+        drop(view);
+        assert!(waits_for(|| view_freed.load(Ordering::Acquire)));
     }
 }
