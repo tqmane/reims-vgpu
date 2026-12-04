@@ -189,6 +189,8 @@ fn start_video() -> bool {
         );
         return false;
     }
+    #[cfg(target_os = "windows")]
+    crate::native::windows::install_message_hook();
     // SAFETY: SDL's video runs.
     let kind = unsafe { SDL_RegisterEvents(1) };
     WAKE.store(kind, Ordering::Release);

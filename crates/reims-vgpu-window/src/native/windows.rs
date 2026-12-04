@@ -41,13 +41,20 @@
 //!   so until it hides at the display's end: Microsoft's documentation of the call says the
 //!   taskbar then goes to the bottom of the z-order while the window is active, and that taking
 //!   the mark away leaves the window to the shell's own detection.
+//! - **Apple JIS language keys.** On Windows, Raw Input reports Apple JIS Eisu and Kana with
+//!   break/E1 flags even on press, and SDL's normal message path can treat them as IME keys.
+//!   [`install_message_hook`] translates the focused window's measured Win32 Eisu
+//!   (`0x19`/`0x1a`, scan `0x71`/`0xf1`) and Kana (`0x15`/`0x16`, scan `0x72`/`0xf2`) key
+//!   messages into USB HID usage `0x91` / `0x90` SDL key events.
 
 use std::ffi::c_void;
 use std::ptr::{NonNull, null, null_mut};
 
 use sdl3_sys::everything::{
-    SDL_GetPointerProperty, SDL_GetWindowFlags, SDL_GetWindowProperties,
-    SDL_PROP_WINDOW_WIN32_HWND_POINTER, SDL_WINDOW_FULLSCREEN, SDL_Window,
+    MSG, SDL_EVENT_KEY_DOWN, SDL_EVENT_KEY_UP, SDL_Event, SDL_GetKeyboardFocus,
+    SDL_GetPointerProperty, SDL_GetTicksNS, SDL_GetWindowFlags, SDL_GetWindowID,
+    SDL_GetWindowProperties, SDL_KeyboardEvent, SDL_PROP_WINDOW_WIN32_HWND_POINTER, SDL_PushEvent,
+    SDL_Scancode, SDL_SetWindowsMessageHook, SDL_WINDOW_FULLSCREEN, SDL_Window,
 };
 use windows_sys::Win32::Foundation::{FALSE, HWND, RPC_E_CHANGED_MODE, S_FALSE, S_OK, TRUE};
 use windows_sys::Win32::System::Com::{
@@ -272,6 +279,86 @@ fn hresult(result: HRESULT) -> String {
     format!("{:#010x}", result.cast_unsigned())
 }
 
+/// The documented prefix of Win32 `MSG`; [`message_hook`] does not read its trailing fields.
+#[repr(C)]
+struct MessagePrefix {
+    window: *mut c_void,
+    message: u32,
+    wparam: usize,
+    lparam: isize,
+}
+
+/// Maps measured Windows Apple JIS Eisu/Kana virtual-key and scan-code pairs to USB HID
+/// Keyboard/Keypad usages (`0x91` LANG2/Eisu, `0x90` LANG1/Kana).
+fn language_usage(vkey: usize, scan: u8) -> Option<u16> {
+    match (vkey, scan) {
+        (0x19 | 0x1a, 0x71 | 0xf1) => Some(0x91),
+        (0x15 | 0x16, 0x72 | 0xf2) => Some(0x90),
+        _ => None,
+    }
+}
+
+/// Translates focused-window Apple JIS Eisu/Kana Win32 key messages into SDL key events carrying
+/// USB usages `0x91` / `0x90`, leaving all other messages to SDL.
+unsafe extern "C" fn message_hook(_: *mut c_void, message: *mut MSG) -> bool {
+    // SAFETY: SDL passes a mutable MSG on its UI thread; its documented prefix fits here.
+    let Some(message) = (unsafe { message.cast::<MessagePrefix>().as_ref() }) else {
+        return true;
+    };
+    if !matches!(message.message, 0x100 | 0x101 | 0x104 | 0x105) {
+        return true;
+    }
+    let scan = ((message.lparam as usize >> 16) & 0xff) as u8;
+    let Some(usage) = language_usage(message.wparam, scan) else {
+        return true;
+    };
+    // SAFETY: SDL video is initialized and this callback runs on its UI thread.
+    let focus = unsafe { SDL_GetKeyboardFocus() };
+    if focus.is_null() {
+        return true;
+    }
+    // SAFETY: focus is a live SDL window. Only that window's key messages are consumed.
+    let window = unsafe {
+        SDL_GetPointerProperty(
+            SDL_GetWindowProperties(focus),
+            SDL_PROP_WINDOW_WIN32_HWND_POINTER,
+            null_mut(),
+        )
+    };
+    if window != message.window {
+        return true;
+    }
+    let down = matches!(message.message, 0x100 | 0x104);
+    // SAFETY: initialize the keyboard variant and its tag together. SDL copies it.
+    unsafe {
+        let mut event = SDL_Event {
+            key: SDL_KeyboardEvent {
+                r#type: if down {
+                    SDL_EVENT_KEY_DOWN
+                } else {
+                    SDL_EVENT_KEY_UP
+                },
+                timestamp: SDL_GetTicksNS(),
+                windowID: SDL_GetWindowID(focus),
+                scancode: SDL_Scancode::new(i32::from(usage)),
+                down,
+                repeat: down && (message.lparam as usize & (1 << 30)) != 0,
+                raw: u16::from(scan),
+                ..Default::default()
+            },
+        };
+        SDL_PushEvent(&mut event);
+    }
+    false
+}
+
+/// Installs the Win32 message hook that forwards Apple JIS Eisu/Kana language keys to the focused
+/// SDL window.
+pub(super) fn install_message_hook() {
+    // SAFETY: called after SDL_Init on the UI thread; the callback has static lifetime.
+    unsafe { SDL_SetWindowsMessageHook(Some(message_hook), null_mut()) };
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -286,5 +373,17 @@ mod tests {
             title.contains("Ctrl+Alt+Win") && !title.contains("Super"),
             "{title}"
         );
+    }
+
+    #[test]
+    fn language_messages_preserve_jis_and_leave_other_keys_alone() {
+        assert_eq!(language_usage(0x1a, 0xf1), Some(0x91));
+        assert_eq!(language_usage(0x16, 0xf2), Some(0x90));
+        assert_eq!(language_usage(0x19, 0x71), Some(0x91));
+        assert_eq!(language_usage(0x15, 0x72), Some(0x90));
+        assert_eq!(language_usage(0x41, 0x1e), None);
+        assert_eq!(language_usage(0x41, 0xf1), None);
+        assert_eq!(language_usage(0x1a, 0x1e), None);
+        assert_eq!(language_usage(0x5b, 0x5b), None);
     }
 }
