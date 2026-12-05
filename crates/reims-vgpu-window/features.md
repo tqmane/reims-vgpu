@@ -771,9 +771,12 @@ runtime's own device. The switches above apply, and `resolution=` too.
   `test: reims-vgpu-graphics::device::tests::motion::a_crossing_s_hide_is_not_a_game_s`,
   `manual` (as on macOS, on a Linux host's guest boot)
 - Keys by position, as evdev reports them, so the guest's layout applies and
-  ISO keys arrive as on a real ISO keyboard; media keys are dropped.
+  ISO keys arrive as on a real ISO keyboard; media keys are dropped. On Windows,
+  Apple JIS Eisu and Kana key messages are translated to USB HID usages `0x91`
+  and `0x90` via SDL's Windows message hook.
   `test: native::sdl_thread::keymap::scancodes_are_usb_usages`,
-  `test: native::sdl_thread::keymap::keys_off_the_keyboard_page_are_dropped`
+  `test: native::sdl_thread::keymap::keys_off_the_keyboard_page_are_dropped`,
+  `test: native::windows::language_messages_preserve_jis_and_leave_other_keys_alone`
 - Held keys repeat at the guest's rate; host repeats are dropped. No stuck
   keys: losing the keyboard, the release chord or closing lifts every key, and
   so does the compositor taking the keyboard while the window keeps its focus
