@@ -65,6 +65,11 @@
 //!   OK is named Turn Off as it activates, through a CBT hook of the question thread's own
 //!   (`SetDlgItemTextW`): Turn Off left of Cancel, the default, which Return and Escape answer. The
 //!   display's end sends it Cancel ([`end_message_box`]).
+//! - **Apple JIS language keys.** On Windows, Raw Input reports Apple JIS Eisu and Kana with
+//!   break/E1 flags even on press, and SDL's normal message path can treat them as IME keys.
+//!   [`message_hook`] translates the focused window's measured Win32 Eisu (`0x19`/`0x1a`, scan
+//!   `0x71`/`0xf1`) and Kana (`0x15`/`0x16`, scan `0x72`/`0xf2`) key messages into USB HID usage
+//!   `0x91` / `0x90` SDL key events.
 
 use std::cell::Cell;
 use std::ffi::c_void;
@@ -72,9 +77,10 @@ use std::ptr::{NonNull, null, null_mut};
 use std::sync::OnceLock;
 
 use sdl3_sys::everything::{
-    MSG, SDL_GetPointerProperty, SDL_GetWindowFlags, SDL_GetWindowProperties,
-    SDL_PROP_WINDOW_WIN32_HWND_POINTER, SDL_SetWindowsMessageHook, SDL_WINDOW_FULLSCREEN,
-    SDL_Window,
+    MSG, SDL_EVENT_KEY_DOWN, SDL_EVENT_KEY_UP, SDL_Event, SDL_GetKeyboardFocus,
+    SDL_GetPointerProperty, SDL_GetTicksNS, SDL_GetWindowFlags, SDL_GetWindowID,
+    SDL_GetWindowProperties, SDL_KeyboardEvent, SDL_PROP_WINDOW_WIN32_HWND_POINTER, SDL_PushEvent,
+    SDL_Scancode, SDL_SetWindowsMessageHook, SDL_WINDOW_FULLSCREEN, SDL_Window,
 };
 use windows_sys::Win32::Foundation::{
     FALSE, HWND, LPARAM, LRESULT, RPC_E_CHANGED_MODE, S_FALSE, S_OK, TRUE, WPARAM,
@@ -180,10 +186,11 @@ pub(super) fn hook_messages() {
     unsafe { SDL_SetWindowsMessageHook(Some(message_hook), null_mut()) };
 }
 
-/// SDL's message hook (the module doc, "Modal loops"), on the UI thread: each message SDL takes
-/// from the thread's queue, and each a window gets as a modal loop starts and while it runs. A
-/// loop's start has the window's input lift what it holds; SDL handles every message as it would
-/// without the hook.
+/// SDL's message hook (the module doc, "Modal loops" and "Apple JIS language keys"), on the UI
+/// thread: each message SDL takes from the thread's queue, and each a window gets as a modal loop
+/// starts and while it runs. A loop's start has the window's input lift what it holds; focused
+/// Apple JIS Eisu/Kana key messages are translated to USB HID usage `0x91`/`0x90` SDL key events;
+/// SDL handles every other message as it would without the hook.
 unsafe extern "C" fn message_hook(_userdata: *mut c_void, msg: *mut MSG) -> bool {
     // SAFETY: SDL hands a Win32 MSG, which sdl3-sys leaves opaque without a windows-sys feature
     // of its own (it has none for this windows-sys): windows-sys's is the same C struct.
@@ -192,6 +199,60 @@ unsafe extern "C" fn message_hook(_userdata: *mut c_void, msg: *mut MSG) -> bool
     };
     if starts_modal_loop(msg.message) {
         super::sdl_thread::sdl::modal_loop_started(msg.hwnd);
+    }
+    !translate_jis_language_key(msg)
+}
+
+/// Maps measured Windows Apple JIS Eisu/Kana virtual-key and scan-code pairs to USB HID
+/// Keyboard/Keypad usages (`0x91` LANG2/Eisu, `0x90` LANG1/Kana).
+fn language_usage(vkey: usize, scan: u8) -> Option<u16> {
+    match (vkey, scan) {
+        (0x19 | 0x1a, 0x71 | 0xf1) => Some(0x91),
+        (0x15 | 0x16, 0x72 | 0xf2) => Some(0x90),
+        _ => None,
+    }
+}
+
+/// Translates focused-window Apple JIS Eisu/Kana Win32 key messages into SDL key events carrying
+/// USB usages `0x91` / `0x90`. Returns `true` when the message was consumed.
+fn translate_jis_language_key(msg: &WinMsg) -> bool {
+    if !matches!(msg.message, 0x100 | 0x101 | 0x104 | 0x105) {
+        return false;
+    }
+    let scan = ((msg.lParam as usize >> 16) & 0xff) as u8;
+    let Some(usage) = language_usage(msg.wParam, scan) else {
+        return false;
+    };
+    // SAFETY: SDL video is initialized and this callback runs on its UI thread.
+    let focus = unsafe { SDL_GetKeyboardFocus() };
+    if focus.is_null() {
+        return false;
+    }
+    // SAFETY: focus is a live SDL window on its UI thread. Only its key messages are consumed.
+    let window = unsafe { handle_of(focus) };
+    if window != msg.hwnd {
+        return false;
+    }
+    let down = matches!(msg.message, 0x100 | 0x104);
+    // SAFETY: initialize the keyboard variant and its tag together. SDL copies it.
+    unsafe {
+        let mut event = SDL_Event {
+            key: SDL_KeyboardEvent {
+                r#type: if down {
+                    SDL_EVENT_KEY_DOWN
+                } else {
+                    SDL_EVENT_KEY_UP
+                },
+                timestamp: SDL_GetTicksNS(),
+                windowID: SDL_GetWindowID(focus),
+                scancode: SDL_Scancode::new(i32::from(usage)),
+                down,
+                repeat: down && (msg.lParam as usize & (1 << 30)) != 0,
+                raw: u16::from(scan),
+                ..Default::default()
+            },
+        };
+        SDL_PushEvent(&mut event);
     }
     true
 }
@@ -563,5 +624,17 @@ mod tests {
             // SAFETY: a valid MSG, on a thread with no window open.
             assert!(unsafe { message_hook(null_mut(), (&raw mut msg).cast()) });
         }
+    }
+
+    #[test]
+    fn language_messages_preserve_jis_and_leave_other_keys_alone() {
+        assert_eq!(language_usage(0x1a, 0xf1), Some(0x91));
+        assert_eq!(language_usage(0x16, 0xf2), Some(0x90));
+        assert_eq!(language_usage(0x19, 0x71), Some(0x91));
+        assert_eq!(language_usage(0x15, 0x72), Some(0x90));
+        assert_eq!(language_usage(0x41, 0x1e), None);
+        assert_eq!(language_usage(0x41, 0xf1), None);
+        assert_eq!(language_usage(0x1a, 0x1e), None);
+        assert_eq!(language_usage(0x5b, 0x5b), None);
     }
 }
