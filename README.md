@@ -2,6 +2,11 @@
 
 [![License: GPL-2.0-or-later OR LGPL-3.0-or-later](https://img.shields.io/badge/License-GPL--2.0--or--later%20OR%20LGPL--3.0--or--later-blue.svg)](LICENSE) [![Discord](https://img.shields.io/badge/Discord-Join%20the%20community-5865F2?logo=discord&logoColor=white)](https://discord.gg/D2AM9mrDgs)
 
+> [!NOTE]
+> **vphone（Intel macOS x86_64 / Metal バックエンド）向けブランチはこちら → [`vphone-macos-x86_64`](https://github.com/tqmane/reims-vgpu/tree/vphone-macos-x86_64)**
+>
+> Looking for the Intel macOS x86_64 vphone Metal backend? See the [`vphone-macos-x86_64`](https://github.com/tqmane/reims-vgpu/tree/vphone-macos-x86_64) branch (paired with [`tqmane/vphone-cli`](https://github.com/tqmane/vphone-cli) and [`tqmane/qemu-vphone`](https://github.com/tqmane/qemu-vphone)).
+
 > **Beta.** reims-vgpu has largely stabilized. We're now working through differences between
 > platforms and GPU drivers, so how well it runs can still depend on your host and its GPU.
 > [docs/known-issues.md](docs/known-issues.md) lists what we know is wrong right now.
