@@ -76,6 +76,10 @@ unsafe extern "C" {
     fn IOSurfaceGetBytesPerElement(buffer: &IOSurfaceRef) -> usize;
     fn IOSurfaceGetBytesPerRow(buffer: &IOSurfaceRef) -> usize;
     fn IOSurfaceGetPlaneCount(buffer: &IOSurfaceRef) -> usize;
+    fn IOSurfaceGetBaseAddressOfPlane(buffer: &IOSurfaceRef, plane_index: usize) -> *mut c_void;
+    fn IOSurfaceGetBytesPerRowOfPlane(buffer: &IOSurfaceRef, plane_index: usize) -> usize;
+    fn IOSurfaceGetWidthOfPlane(buffer: &IOSurfaceRef, plane_index: usize) -> usize;
+    fn IOSurfaceGetHeightOfPlane(buffer: &IOSurfaceRef, plane_index: usize) -> usize;
     fn IOSurfaceAllowsPixelSizeCasting(buffer: &IOSurfaceRef) -> u8;
     /// SPI, declared here: `extern "C" uint64_t IOSurfaceGetProtectionOptions(IOSurfaceRef)`.
     fn IOSurfaceGetProtectionOptions(buffer: &IOSurfaceRef) -> u64;
@@ -83,6 +87,7 @@ unsafe extern "C" {
     fn IOSurfaceUnlock(buffer: &IOSurfaceRef, options: u32, seed: *mut u32) -> i32;
     fn IOSurfaceGetBaseAddress(buffer: &IOSurfaceRef) -> *mut c_void;
     fn IOSurfaceGetAllocSize(buffer: &IOSurfaceRef) -> usize;
+    fn IOSurfaceGetSeed(buffer: &IOSurfaceRef) -> u32;
     /// `mach_port_t IOSurfaceCreateMachPort(IOSurfaceRef)`: a send right the caller owns.
     fn IOSurfaceCreateMachPort(buffer: &IOSurfaceRef) -> u32;
     /// `IOSurfaceRef IOSurfaceLookupFromMachPort(mach_port_t)`: +1 or NULL.
@@ -167,8 +172,16 @@ impl Drop for MetalSurface {
         if reims_vgpu_core::tasks::isolation::life::leaks_objects() {
             return;
         }
-        // SAFETY: this value owns one reference to a live IOSurfaceRef (`from_retained`).
-        unsafe { CFRelease(self.ptr.as_ptr().cast_const().cast()) }
+        // Remove fallback guest-RAM mappings when the last reference to this IOSurface goes,
+        // preventing any recycled IOSurfaceID from ever writing into freed guest physical pages.
+        unsafe {
+            let cf = self.ptr.as_ptr().cast_const().cast();
+            if CFGetRetainCount(cf) == 1 {
+                let id = iosurface_get_id(self.as_iosurface_ref());
+                remove_fallback_ranges(id, Some(self.ptr.as_ptr() as usize));
+            }
+            CFRelease(cf);
+        }
     }
 }
 
@@ -234,15 +247,20 @@ impl reims_vgpu_core::platform::os::surface::Surface for MetalSurface {
     }
 
     fn lock(&self, options: u32) -> KernReturn {
+        sync_fallback_surface(self, false);
         // SAFETY: a live IOSurfaceRef; a NULL seed is allowed.
         KernReturn(unsafe { IOSurfaceLock(self.as_iosurface_ref(), options, std::ptr::null_mut()) })
     }
 
     fn unlock(&self, options: u32) -> KernReturn {
         // SAFETY: a live IOSurfaceRef; a NULL seed is allowed.
-        KernReturn(unsafe {
+        let ret = KernReturn(unsafe {
             IOSurfaceUnlock(self.as_iosurface_ref(), options, std::ptr::null_mut())
-        })
+        });
+        if ret.0 == 0 && (options & 1) == 0 {
+            writeback_fallback_surface_on_unlock(self);
+        }
+        ret
     }
 
     fn base_address(&self) -> HostPtr {
@@ -568,10 +586,60 @@ impl reims_vgpu_core::platform::os::surface::IoSurfaces<MetalPlatform> for Metal
         // SAFETY: a live dictionary (toll-free bridged with CFDictionaryRef); the result is +1
         // or NULL.
         let ptr = unsafe { IOSurfaceCreate(&dictionary) };
-        // SAFETY: IOSurfaceCreate's +1 reference, handed over.
-        let made = NonNull::new(ptr).map(|p| unsafe { MetalSurface::from_retained(p) })?;
-        crate::os::surface_bytes::record(&made, Some(spec));
-        Some(made)
+        if let Some(p) = NonNull::new(ptr) {
+            // SAFETY: IOSurfaceCreate's +1 reference, handed over.
+            let made = unsafe { MetalSurface::from_retained(p) };
+            let id = unsafe { iosurface_get_id(made.as_iosurface_ref()) };
+            remove_fallback_ranges(id, None);
+            crate::os::surface_bytes::record(&made, Some(spec));
+            return Some(made);
+        }
+        // Fallback on x86_64 macOS hosts where IOSurfaceCreate refuses kIOSurfaceClientAddressRanges:
+        // create a host-backed IOSurface with the same geometry/format and copy initial guest bytes.
+        if let Some(ranges) = &spec.client_address_ranges {
+            let mut fallback = spec.clone();
+            fallback.client_address_ranges = None;
+            fallback.client_direction = None;
+            let dict = surface_dictionary(&fallback);
+            let ptr = unsafe { IOSurfaceCreate(&dict) };
+            let made = NonNull::new(ptr).map(|p| unsafe { MetalSurface::from_retained(p) })?;
+            unsafe {
+                if IOSurfaceLock(made.as_iosurface_ref(), 0, std::ptr::null_mut()) == 0 {
+                    let base = IOSurfaceGetBaseAddress(made.as_iosurface_ref()) as *mut u8;
+                    let alloc_size = IOSurfaceGetAllocSize(made.as_iosurface_ref());
+                    if !base.is_null() && alloc_size > 0 {
+                        let skip = (spec.offset as usize).min(alloc_size);
+                        let cap = alloc_size - skip;
+                        let mut src_pos: usize = 0;
+                        let mut dst_pos: usize = 0;
+                        for r in ranges {
+                            let r_len = r.physical_length as usize;
+                            let r_end = src_pos.saturating_add(r_len);
+                            if r_end > skip && dst_pos < cap {
+                                let start_in_r = skip.saturating_sub(src_pos);
+                                let avail_in_r = r_len - start_in_r;
+                                let n = avail_in_r.min(cap - dst_pos);
+                                if r.physical_address != 0 && n > 0 {
+                                    let src_ptr = (r.physical_address as usize + start_in_r) as *const u8;
+                                    std::ptr::copy_nonoverlapping(src_ptr, base.add(dst_pos), n);
+                                }
+                                dst_pos += n;
+                            }
+                            src_pos = r_end;
+                            if dst_pos >= cap {
+                                break;
+                            }
+                        }
+                    }
+                    IOSurfaceUnlock(made.as_iosurface_ref(), 0, std::ptr::null_mut());
+                }
+            }
+            crate::os::surface_bytes::record(&made, Some(&fallback));
+            let ro = spec.client_direction.is_some();
+            record_fallback_ranges(&made, spec.offset as usize, ranges, ro);
+            return Some(made);
+        }
+        None
     }
 
     /// `[[IOSurface alloc] initWithProperties:properties]`, not checked for nil. A raise there has
@@ -1087,6 +1155,607 @@ mod tests {
                 ..backing()
             };
             assert!(MetalSurfaces::new().create_backing(&spec).is_none());
+        }
+    }
+}
+
+
+const MAX_FALLBACK_WRITEBACK_BYTES: usize = 64 * 1024 * 1024;
+
+struct FallbackEntry {
+    owner_ptr: usize,
+    skip: usize,
+    ranges: Vec<PhysicalMemoryRange>,
+    in_flight_writes: u32,
+    read_only: bool,
+    last_synced_epoch: u64,
+}
+
+static FALLBACK_RANGES: std::sync::OnceLock<
+    reims_vgpu_core::sync::Mutex<std::collections::BTreeMap<u32, FallbackEntry>>,
+> = std::sync::OnceLock::new();
+
+static PENDING_WRITEBACK: std::sync::OnceLock<
+    reims_vgpu_core::sync::Mutex<std::collections::BTreeMap<usize, Vec<MetalSurface>>>,
+> = std::sync::OnceLock::new();
+
+static ENCODER_CB_MAP: std::sync::OnceLock<
+    reims_vgpu_core::sync::Mutex<std::collections::BTreeMap<usize, usize>>,
+> = std::sync::OnceLock::new();
+
+static SYNC_EPOCH: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+
+pub(crate) fn sync_epoch() -> u64 {
+    SYNC_EPOCH.load(std::sync::atomic::Ordering::Acquire)
+}
+
+pub(crate) fn bump_sync_epoch() {
+    SYNC_EPOCH.fetch_add(1, std::sync::atomic::Ordering::Release);
+}
+
+pub(crate) unsafe fn lock_readonly(s: &IOSurfaceRef) -> bool {
+    unsafe { IOSurfaceLock(s, 1, std::ptr::null_mut()) == 0 }
+}
+
+pub(crate) unsafe fn unlock_readonly(s: &IOSurfaceRef) {
+    unsafe {
+        IOSurfaceUnlock(s, 1, std::ptr::null_mut());
+    }
+}
+
+pub(crate) unsafe fn lock_readwrite(s: &IOSurfaceRef) -> bool {
+    unsafe { IOSurfaceLock(s, 0, std::ptr::null_mut()) == 0 }
+}
+
+pub(crate) unsafe fn unlock_readwrite(s: &IOSurfaceRef) {
+    unsafe {
+        IOSurfaceUnlock(s, 0, std::ptr::null_mut());
+    }
+}
+
+pub(crate) unsafe fn surface_plane_info_mut(
+    s: &IOSurfaceRef,
+    plane: usize,
+) -> (*mut u8, usize, usize, usize) {
+    unsafe {
+        if IOSurfaceGetPlaneCount(s) == 0 {
+            if plane > 0 {
+                return (std::ptr::null_mut(), 0, 0, 0);
+            }
+            (
+                IOSurfaceGetBaseAddress(s).cast::<u8>(),
+                IOSurfaceGetBytesPerRow(s),
+                IOSurfaceGetWidth(s),
+                IOSurfaceGetHeight(s),
+            )
+        } else {
+            (
+                IOSurfaceGetBaseAddressOfPlane(s, plane).cast::<u8>(),
+                IOSurfaceGetBytesPerRowOfPlane(s, plane),
+                IOSurfaceGetWidthOfPlane(s, plane),
+                IOSurfaceGetHeightOfPlane(s, plane),
+            )
+        }
+    }
+}
+
+pub(crate) unsafe fn surface_plane_count(s: &IOSurfaceRef) -> usize {
+    unsafe { IOSurfaceGetPlaneCount(s) }
+}
+
+pub(crate) unsafe fn surface_pixel_format(s: &IOSurfaceRef) -> u32 {
+    unsafe { IOSurfaceGetPixelFormat(s) }
+}
+
+
+pub(crate) unsafe fn surface_alloc_size(s: &IOSurfaceRef) -> usize {
+    unsafe { IOSurfaceGetAllocSize(s) }
+}
+
+pub(crate) unsafe fn surface_seed(s: &IOSurfaceRef) -> u32 {
+    unsafe { IOSurfaceGetSeed(s) }
+}
+
+pub(crate) unsafe fn surface_plane_info(
+    s: &IOSurfaceRef,
+    plane: usize,
+) -> (*const u8, usize, usize, usize) {
+    unsafe {
+        if IOSurfaceGetPlaneCount(s) == 0 {
+            if plane > 0 {
+                return (std::ptr::null(), 0, 0, 0);
+            }
+            (
+                IOSurfaceGetBaseAddress(s).cast::<u8>(),
+                IOSurfaceGetBytesPerRow(s),
+                IOSurfaceGetWidth(s),
+                IOSurfaceGetHeight(s),
+            )
+        } else {
+            (
+                IOSurfaceGetBaseAddressOfPlane(s, plane).cast::<u8>(),
+                IOSurfaceGetBytesPerRowOfPlane(s, plane),
+                IOSurfaceGetWidthOfPlane(s, plane),
+                IOSurfaceGetHeightOfPlane(s, plane),
+            )
+        }
+    }
+}
+
+pub(crate) fn register_encoder_cb(enc_ptr: usize, cb_key: usize) {
+    let map = ENCODER_CB_MAP
+        .get_or_init(|| reims_vgpu_core::sync::Mutex::new(std::collections::BTreeMap::new()));
+    map.lock().insert(enc_ptr, cb_key);
+}
+
+pub(crate) fn lookup_encoder_cb(enc_ptr: usize) -> Option<usize> {
+    ENCODER_CB_MAP.get()?.lock().get(&enc_ptr).copied()
+}
+
+pub(crate) fn unregister_encoder_cb(enc_ptr: usize) {
+    if let Some(map) = ENCODER_CB_MAP.get() {
+        map.lock().remove(&enc_ptr);
+    }
+}
+
+pub(crate) fn resolve_texture_surface(
+    tex: &objc2::runtime::ProtocolObject<dyn objc2_metal::MTLTexture>,
+) -> *mut IOSurfaceRef {
+    let assoc = associated_surface(tex as *const _ as *const std::ffi::c_void);
+    if !assoc.is_null() {
+        return assoc;
+    }
+    let direct = crate::spi::methods::TextureSpi::iosurface(tex);
+    if !direct.is_null() {
+        return direct;
+    }
+    crate::gpu::xr10::associated_decode_surface(tex)
+}
+
+pub(crate) fn is_fallback_surface(ios: *mut IOSurfaceRef) -> bool {
+    let Some(ios_ref) = (unsafe { ios.as_ref() }) else {
+        return false;
+    };
+    let Some(map) = FALLBACK_RANGES.get() else {
+        return false;
+    };
+    let id = unsafe { iosurface_get_id(ios_ref) };
+    map.lock().contains_key(&id)
+}
+
+#[link(name = "IOSurface", kind = "framework")]
+unsafe extern "C" {
+    #[link_name = "IOSurfaceGetID"]
+    fn iosurface_get_id(buffer: &IOSurfaceRef) -> u32;
+}
+
+fn record_fallback_ranges(
+    made: &MetalSurface,
+    offset: usize,
+    ranges: &[PhysicalMemoryRange],
+    read_only: bool,
+) {
+    let ios_ref = made.as_iosurface_ref();
+    let id = unsafe { iosurface_get_id(ios_ref) };
+    let owner_ptr = ios_ref as *const IOSurfaceRef as usize;
+    let map = FALLBACK_RANGES
+        .get_or_init(|| reims_vgpu_core::sync::Mutex::new(std::collections::BTreeMap::new()));
+    map.lock().insert(
+        id,
+        FallbackEntry {
+            owner_ptr,
+            skip: offset,
+            ranges: ranges.to_vec(),
+            in_flight_writes: 0,
+            read_only,
+            last_synced_epoch: 0,
+        },
+    );
+}
+
+fn remove_fallback_ranges(id: u32, owner_ptr: Option<usize>) {
+    let Some(map) = FALLBACK_RANGES.get() else {
+        return;
+    };
+    let mut guard = map.lock();
+    let matches = match (guard.get(&id), owner_ptr) {
+        (Some(_), None) => true,
+        (Some(e), Some(addr)) => e.owner_ptr == addr,
+        (None, _) => false,
+    };
+    if matches {
+        guard.remove(&id);
+    }
+}
+
+fn writeback_fallback_surface_on_unlock(surface: &MetalSurface) {
+    let Some(map) = FALLBACK_RANGES.get() else {
+        return;
+    };
+    let ios_ref = surface.as_iosurface_ref();
+    let alloc_size = unsafe { IOSurfaceGetAllocSize(ios_ref) };
+    if alloc_size == 0 || alloc_size > MAX_FALLBACK_WRITEBACK_BYTES {
+        return;
+    }
+    let id = unsafe { iosurface_get_id(ios_ref) };
+    let cloned = {
+        let guard = map.lock();
+        guard
+            .get(&id)
+            .filter(|e| !e.read_only && e.in_flight_writes == 0)
+            .map(|e| (e.skip, e.ranges.clone()))
+    };
+    if let Some((skip, ranges)) = cloned {
+        copy_surface_to_guest_ranges_ref(ios_ref, skip, &ranges);
+        let mut guard = map.lock();
+        if let Some(entry) = guard.get_mut(&id) {
+            entry.last_synced_epoch = 0;
+        }
+        bump_sync_epoch();
+    }
+}
+
+fn copy_guest_ranges_to_surface_ref(
+    surface: &IOSurfaceRef,
+    skip: usize,
+    ranges: &[PhysicalMemoryRange],
+) -> bool {
+    unsafe {
+        let mut dirty = false;
+        if IOSurfaceLock(surface, 1, std::ptr::null_mut()) == 0 {
+            let base = IOSurfaceGetBaseAddress(surface) as *const u8;
+            let alloc_size = IOSurfaceGetAllocSize(surface);
+            if !base.is_null() && alloc_size > 0 {
+                let skip = skip.min(alloc_size);
+                let cap = alloc_size - skip;
+                let mut src_pos: usize = 0;
+                let mut dst_pos: usize = 0;
+                for r in ranges {
+                    let r_len = r.physical_length as usize;
+                    let r_end = src_pos.saturating_add(r_len);
+                    if r_end > skip && dst_pos < cap {
+                        let start_in_r = skip.saturating_sub(src_pos);
+                        let avail_in_r = r_len - start_in_r;
+                        let n = avail_in_r.min(cap - dst_pos);
+                        if r.physical_address != 0 && n > 0 {
+                            let src_slice = std::slice::from_raw_parts(
+                                (r.physical_address as usize + start_in_r) as *const u8,
+                                n,
+                            );
+                            let dst_slice = std::slice::from_raw_parts(base.add(dst_pos), n);
+                            if src_slice != dst_slice {
+                                dirty = true;
+                                break;
+                            }
+                        }
+                        dst_pos += n;
+                    }
+                    src_pos = r_end;
+                    if dst_pos >= cap {
+                        break;
+                    }
+                }
+            }
+            IOSurfaceUnlock(surface, 1, std::ptr::null_mut());
+        } else {
+            dirty = true;
+        }
+        if !dirty {
+            return false;
+        }
+        if IOSurfaceLock(surface, 0, std::ptr::null_mut()) == 0 {
+            let base = IOSurfaceGetBaseAddress(surface) as *mut u8;
+            let alloc_size = IOSurfaceGetAllocSize(surface);
+            if !base.is_null() && alloc_size > 0 {
+                let skip = skip.min(alloc_size);
+                let cap = alloc_size - skip;
+                let mut src_pos: usize = 0;
+                let mut dst_pos: usize = 0;
+                for r in ranges {
+                    let r_len = r.physical_length as usize;
+                    let r_end = src_pos.saturating_add(r_len);
+                    if r_end > skip && dst_pos < cap {
+                        let start_in_r = skip.saturating_sub(src_pos);
+                        let avail_in_r = r_len - start_in_r;
+                        let n = avail_in_r.min(cap - dst_pos);
+                        if r.physical_address != 0 && n > 0 {
+                            let src_slice = std::slice::from_raw_parts(
+                                (r.physical_address as usize + start_in_r) as *const u8,
+                                n,
+                            );
+                            let dst_slice = std::slice::from_raw_parts_mut(base.add(dst_pos), n);
+                            const CHUNK: usize = 4096;
+                            let mut off = 0usize;
+                            while off < n {
+                                let end = (off + CHUNK).min(n);
+                                if src_slice[off..end] != dst_slice[off..end] {
+                                    dst_slice[off..end].copy_from_slice(&src_slice[off..end]);
+                                }
+                                off = end;
+                            }
+                        }
+                        dst_pos += n;
+                    }
+                    src_pos = r_end;
+                    if dst_pos >= cap {
+                        break;
+                    }
+                }
+            }
+            IOSurfaceUnlock(surface, 0, std::ptr::null_mut());
+            return true;
+        }
+        false
+    }
+}
+
+fn copy_surface_to_guest_ranges_ref(
+    surface: &IOSurfaceRef,
+    skip: usize,
+    ranges: &[PhysicalMemoryRange],
+) {
+    unsafe {
+        if IOSurfaceLock(surface, 1, std::ptr::null_mut()) == 0 {
+            let base = IOSurfaceGetBaseAddress(surface) as *const u8;
+            let alloc_size = IOSurfaceGetAllocSize(surface);
+            if !base.is_null() && alloc_size > 0 && alloc_size <= MAX_FALLBACK_WRITEBACK_BYTES {
+                let skip = skip.min(alloc_size);
+                let cap = alloc_size - skip;
+                let mut dst_pos: usize = 0;
+                let mut src_pos: usize = 0;
+                for r in ranges {
+                    let r_len = r.physical_length as usize;
+                    let r_end = dst_pos.saturating_add(r_len);
+                    if r_end > skip && src_pos < cap {
+                        let start_in_r = skip.saturating_sub(dst_pos);
+                        let avail_in_r = r_len - start_in_r;
+                        let n = avail_in_r.min(cap - src_pos);
+                        if r.physical_address != 0 && n > 0 {
+                            let src_slice = std::slice::from_raw_parts(base.add(src_pos), n);
+                            let dst_slice = std::slice::from_raw_parts_mut(
+                                (r.physical_address as usize + start_in_r) as *mut u8,
+                                n,
+                            );
+                            const CHUNK: usize = 4096;
+                            let mut off = 0usize;
+                            while off < n {
+                                let end = (off + CHUNK).min(n);
+                                if src_slice[off..end] != dst_slice[off..end] {
+                                    dst_slice[off..end].copy_from_slice(&src_slice[off..end]);
+                                }
+                                off = end;
+                            }
+                        }
+                        src_pos += n;
+                    }
+                    dst_pos = r_end;
+                    if src_pos >= cap {
+                        break;
+                    }
+                }
+            }
+            IOSurfaceUnlock(surface, 1, std::ptr::null_mut());
+        }
+    }
+}
+
+pub(crate) fn mark_fallback_surface_gpu_written(_ios: *mut IOSurfaceRef) {
+    // Tracked balanced 1-for-1 via in_flight_writes in queue_fallback_writeback / run_fallback_writebacks.
+}
+
+pub(crate) fn queue_fallback_writeback(cb_key: usize, ios: *mut IOSurfaceRef) {
+    let Some(nn) = NonNull::new(ios) else {
+        return;
+    };
+    let ios_ref = unsafe { nn.as_ref() };
+    let alloc_size = unsafe { IOSurfaceGetAllocSize(ios_ref) };
+    if alloc_size == 0 || alloc_size > MAX_FALLBACK_WRITEBACK_BYTES {
+        return;
+    }
+    let Some(map) = FALLBACK_RANGES.get() else {
+        return;
+    };
+    let id = unsafe { iosurface_get_id(ios_ref) };
+    let eligible = {
+        let guard = map.lock();
+        matches!(guard.get(&id), Some(e) if !e.read_only)
+    };
+    if !eligible {
+        return;
+    }
+    let retained = unsafe { MetalSurface::retain(nn) };
+    let pending = PENDING_WRITEBACK
+        .get_or_init(|| reims_vgpu_core::sync::Mutex::new(std::collections::BTreeMap::new()));
+    let added = {
+        let mut guard = pending.lock();
+        let list = guard.entry(cb_key).or_default();
+        if !list
+            .iter()
+            .any(|s| unsafe { iosurface_get_id(s.as_iosurface_ref()) } == id)
+        {
+            list.push(retained);
+            true
+        } else {
+            false
+        }
+    };
+    if added {
+        let mut guard = map.lock();
+        if let Some(entry) = guard.get_mut(&id) {
+            entry.in_flight_writes = entry.in_flight_writes.saturating_add(1);
+        }
+    }
+}
+
+pub(crate) fn has_fallback_writebacks(cb_key: usize) -> bool {
+    let Some(pending) = PENDING_WRITEBACK.get() else {
+        return false;
+    };
+    pending
+        .lock()
+        .get(&cb_key)
+        .is_some_and(|v| !v.is_empty())
+}
+
+pub(crate) fn take_fallback_writebacks(cb_key: usize) -> Vec<MetalSurface> {
+    let Some(pending) = PENDING_WRITEBACK.get() else {
+        return Vec::new();
+    };
+    pending.lock().remove(&cb_key).unwrap_or_default()
+}
+
+pub(crate) fn run_fallback_writebacks(surfaces: &[MetalSurface]) {
+    let Some(map) = FALLBACK_RANGES.get() else {
+        return;
+    };
+    for surface in surfaces {
+        let ios_ref = surface.as_iosurface_ref();
+        let id = unsafe { iosurface_get_id(ios_ref) };
+        let cloned = {
+            let guard = map.lock();
+            guard
+                .get(&id)
+                .filter(|e| !e.read_only)
+                .map(|e| (e.skip, e.ranges.clone()))
+        };
+        if let Some((skip, ranges)) = cloned {
+            copy_surface_to_guest_ranges_ref(ios_ref, skip, &ranges);
+        }
+        let mut guard = map.lock();
+        if let Some(entry) = guard.get_mut(&id) {
+            entry.in_flight_writes = entry.in_flight_writes.saturating_sub(1);
+            entry.last_synced_epoch = 0;
+        }
+    }
+    bump_sync_epoch();
+}
+
+pub(crate) fn flush_cb_writebacks(cb_key: usize) {
+    crate::gpu::xr10::flush_xr10_writebacks(cb_key);
+    let wbs = take_fallback_writebacks(cb_key);
+    if !wbs.is_empty() {
+        run_fallback_writebacks(&wbs);
+    }
+}
+
+pub(crate) fn writeback_fallback_surface_ref_now(ios: *mut IOSurfaceRef) {
+    let Some(ios_ref) = (unsafe { ios.as_ref() }) else {
+        return;
+    };
+    let alloc_size = unsafe { IOSurfaceGetAllocSize(ios_ref) };
+    if alloc_size == 0 || alloc_size > MAX_FALLBACK_WRITEBACK_BYTES {
+        return;
+    }
+    let Some(map) = FALLBACK_RANGES.get() else {
+        return;
+    };
+    let id = unsafe { iosurface_get_id(ios_ref) };
+    let cloned = {
+        let guard = map.lock();
+        guard
+            .get(&id)
+            .filter(|e| !e.read_only && e.in_flight_writes == 0)
+            .map(|e| (e.skip, e.ranges.clone()))
+    };
+    if let Some((skip, ranges)) = cloned {
+        copy_surface_to_guest_ranges_ref(ios_ref, skip, &ranges);
+        let mut guard = map.lock();
+        if let Some(entry) = guard.get_mut(&id) {
+            entry.last_synced_epoch = 0;
+        }
+        bump_sync_epoch();
+    }
+}
+
+pub(crate) fn sync_fallback_surface_ref(ios: *mut IOSurfaceRef) -> (bool, bool) {
+    let Some(ios_ref) = (unsafe { ios.as_ref() }) else {
+        return (false, false);
+    };
+    let Some(map) = FALLBACK_RANGES.get() else {
+        return (false, false);
+    };
+    let id = unsafe { iosurface_get_id(ios_ref) };
+    let epoch = sync_epoch();
+    let (is_fallback, cloned) = {
+        let mut guard = map.lock();
+        match guard.get_mut(&id) {
+            Some(entry) => {
+                if entry.in_flight_writes == 0 && entry.last_synced_epoch != epoch {
+                    entry.last_synced_epoch = epoch;
+                    (true, Some((entry.skip, entry.ranges.clone())))
+                } else {
+                    (true, None)
+                }
+            }
+            None => (false, None),
+        }
+    };
+    if let Some((skip, ranges)) = cloned {
+        let changed = copy_guest_ranges_to_surface_ref(ios_ref, skip, &ranges);
+        (true, changed)
+    } else {
+        (is_fallback, false)
+    }
+}
+
+pub(crate) fn sync_fallback_surface(surface: &MetalSurface, _is_gpu_write: bool) {
+    let ptr = surface.as_iosurface_ref() as *const IOSurfaceRef as *mut IOSurfaceRef;
+    let _ = sync_fallback_surface_ref(ptr);
+}
+
+static ASSOCIATED_SURFACE_KEY: u8 = 0;
+
+unsafe extern "C" {
+    fn objc_setAssociatedObject(
+        object: *const std::ffi::c_void,
+        key: *const std::ffi::c_void,
+        value: *const std::ffi::c_void,
+        policy: usize,
+    );
+    fn objc_getAssociatedObject(
+        object: *const std::ffi::c_void,
+        key: *const std::ffi::c_void,
+    ) -> *mut std::ffi::c_void;
+}
+
+/// Associates an `IOSurfaceRef` with a fallback `MTLTexture` when Metal refused direct
+/// `newTextureWithDescriptor:iosurface:plane:` creation, so `MetalTexture::iosurface()` still
+/// reports the original surface identity to `reims-vgpu-core` on release.
+pub(crate) fn attach_associated_surface(tex_ptr: *const std::ffi::c_void, surf: &MetalSurface) {
+    let surf_ptr = surf.as_iosurface_ref() as *const IOSurfaceRef as *const std::ffi::c_void;
+    unsafe {
+        objc_setAssociatedObject(
+            tex_ptr,
+            &ASSOCIATED_SURFACE_KEY as *const u8 as *const std::ffi::c_void,
+            surf_ptr,
+            1, // OBJC_ASSOCIATION_RETAIN_NONATOMIC
+        );
+    }
+}
+
+pub(crate) fn associated_surface(tex_ptr: *const std::ffi::c_void) -> *mut IOSurfaceRef {
+    unsafe {
+        objc_getAssociatedObject(
+            tex_ptr,
+            &ASSOCIATED_SURFACE_KEY as *const u8 as *const std::ffi::c_void,
+        )
+        .cast::<IOSurfaceRef>()
+    }
+}
+
+pub(crate) fn propagate_associated_surface(
+    parent_ptr: *const std::ffi::c_void,
+    view_ptr: *const std::ffi::c_void,
+) {
+    let surf_ptr = associated_surface(parent_ptr);
+    if !surf_ptr.is_null() {
+        unsafe {
+            objc_setAssociatedObject(
+                view_ptr,
+                &ASSOCIATED_SURFACE_KEY as *const u8 as *const std::ffi::c_void,
+                surf_ptr.cast::<std::ffi::c_void>(),
+                1, // OBJC_ASSOCIATION_RETAIN_NONATOMIC
+            );
         }
     }
 }

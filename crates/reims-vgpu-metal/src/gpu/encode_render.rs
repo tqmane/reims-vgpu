@@ -422,6 +422,9 @@ impl reims_vgpu_core::platform::render::RenderEncoder<MetalPlatform> for MetalRe
             // A pass over a map that is not immutable, in which the guest drew no triangles, draws
             // no vertices first ([`crate::gpu::rate_map`]).
             RenderCmd::EndEncoding => {
+                crate::os::iosurface::unregister_encoder_cb(
+                    std::ptr::from_ref(e) as *const () as usize,
+                );
                 crate::gpu::rate_map::end_pass(on, e)?;
                 msg::send("endEncoding", Policy::On(on), || e.endEncoding())
             }
@@ -653,6 +656,13 @@ impl reims_vgpu_core::platform::render::RenderEncoder<MetalPlatform> for MetalRe
                 })
             }
             RenderCmd::SetFragmentTexture { texture, index } => {
+                if let Some(t) = texture {
+                    crate::os::iosurface::sync_fallback_surface_ref(
+                        crate::os::iosurface::resolve_texture_surface(t.get()),
+                    );
+                    crate::gpu::resource::sync_linear_buffer_shadow(t.get());
+                    crate::gpu::xr10::sync_surface_decode_shadow(t.get());
+                }
                 let (texture, index) = (texture.map(Obj::get), index.to_usize());
                 msg::send("setFragmentTexture:atIndex:", Policy::Fatal, || unsafe {
                     e.setFragmentTexture_atIndex(texture, index)
@@ -661,6 +671,13 @@ impl reims_vgpu_core::platform::render::RenderEncoder<MetalPlatform> for MetalRe
             RenderCmd::SetFragmentTextures { textures, range } => {
                 let sel = "setFragmentTextures:withRange:";
                 check_len(sel, textures.len(), range);
+                for t in textures.iter().flatten() {
+                    crate::os::iosurface::sync_fallback_surface_ref(
+                        crate::os::iosurface::resolve_texture_surface(t.get()),
+                    );
+                    crate::gpu::resource::sync_linear_buffer_shadow(t.get());
+                    crate::gpu::xr10::sync_surface_decode_shadow(t.get());
+                }
                 let textures = objects(textures.iter().map(|o| o.map(Obj::get)));
                 let (list, range) = (array(&textures), range.mtl());
                 msg::send(sel, Policy::Caught, || unsafe {
@@ -735,6 +752,13 @@ impl reims_vgpu_core::platform::render::RenderEncoder<MetalPlatform> for MetalRe
             RenderCmd::SetMeshTextures { textures, range } => {
                 let sel = "setMeshTextures:withRange:";
                 check_len(sel, textures.len(), range);
+                for t in textures.iter().flatten() {
+                    crate::os::iosurface::sync_fallback_surface_ref(
+                        crate::os::iosurface::resolve_texture_surface(t.get()),
+                    );
+                    crate::gpu::resource::sync_linear_buffer_shadow(t.get());
+                    crate::gpu::xr10::sync_surface_decode_shadow(t.get());
+                }
                 let textures = objects(textures.iter().map(|o| o.map(Obj::get)));
                 let (list, range) = (array(&textures), range.mtl());
                 msg::send(sel, Policy::Caught, || unsafe {
@@ -798,6 +822,13 @@ impl reims_vgpu_core::platform::render::RenderEncoder<MetalPlatform> for MetalRe
             RenderCmd::SetObjectTextures { textures, range } => {
                 let sel = "setObjectTextures:withRange:";
                 check_len(sel, textures.len(), range);
+                for t in textures.iter().flatten() {
+                    crate::os::iosurface::sync_fallback_surface_ref(
+                        crate::os::iosurface::resolve_texture_surface(t.get()),
+                    );
+                    crate::gpu::resource::sync_linear_buffer_shadow(t.get());
+                    crate::gpu::xr10::sync_surface_decode_shadow(t.get());
+                }
                 let textures = objects(textures.iter().map(|o| o.map(Obj::get)));
                 let (list, range) = (array(&textures), range.mtl());
                 msg::send(sel, Policy::Caught, || unsafe {
@@ -993,6 +1024,13 @@ impl reims_vgpu_core::platform::render::RenderEncoder<MetalPlatform> for MetalRe
             RenderCmd::SetTileTextures { textures, range } => {
                 let sel = "setTileTextures:withRange:";
                 check_len(sel, textures.len(), range);
+                for t in textures.iter().flatten() {
+                    crate::os::iosurface::sync_fallback_surface_ref(
+                        crate::os::iosurface::resolve_texture_surface(t.get()),
+                    );
+                    crate::gpu::resource::sync_linear_buffer_shadow(t.get());
+                    crate::gpu::xr10::sync_surface_decode_shadow(t.get());
+                }
                 let textures = objects(textures.iter().map(|o| o.map(Obj::get)));
                 let (list, range) = (array(&textures), range.mtl());
                 msg::send(sel, Policy::Caught, || unsafe {
@@ -1122,6 +1160,13 @@ impl reims_vgpu_core::platform::render::RenderEncoder<MetalPlatform> for MetalRe
             RenderCmd::SetVertexTextures { textures, range } => {
                 let sel = "setVertexTextures:withRange:";
                 check_len(sel, textures.len(), range);
+                for t in textures.iter().flatten() {
+                    crate::os::iosurface::sync_fallback_surface_ref(
+                        crate::os::iosurface::resolve_texture_surface(t.get()),
+                    );
+                    crate::gpu::resource::sync_linear_buffer_shadow(t.get());
+                    crate::gpu::xr10::sync_surface_decode_shadow(t.get());
+                }
                 let textures = objects(textures.iter().map(|o| o.map(Obj::get)));
                 let (list, range) = (array(&textures), range.mtl());
                 msg::send(sel, Policy::Caught, || unsafe {
@@ -1171,6 +1216,30 @@ impl reims_vgpu_core::platform::render::RenderEncoder<MetalPlatform> for MetalRe
                 })
             }
             RenderCmd::UseResources { resources, usage } => {
+                let enc_cb = if (usage & 2) != 0 && (usage & 1) == 0 {
+                    crate::os::iosurface::lookup_encoder_cb(
+                        std::ptr::from_ref(e) as *const () as usize,
+                    )
+                } else {
+                    None
+                };
+                for r in resources.iter().flatten() {
+                    if let crate::gpu::ResourceRef::Texture(t) = r {
+                        let ios = crate::os::iosurface::resolve_texture_surface(t.get());
+                        crate::os::iosurface::sync_fallback_surface_ref(ios);
+                        crate::gpu::resource::sync_linear_buffer_shadow(t.get());
+                        crate::gpu::xr10::sync_surface_decode_shadow(t.get());
+                        if (usage & 2) != 0 && (usage & 1) == 0 {
+                            crate::os::iosurface::mark_fallback_surface_gpu_written(ios);
+                            crate::gpu::resource::mark_linear_buffer_shadow_gpu_written(t.get());
+                            crate::gpu::xr10::mark_surface_decode_shadow_gpu_written(t.get());
+                            if let Some(cb_key) = enc_cb {
+                                crate::os::iosurface::queue_fallback_writeback(cb_key, ios);
+                                crate::gpu::xr10::queue_xr10_writeback(cb_key, t.get());
+                            }
+                        }
+                    }
+                }
                 let resources = objects(resources.iter().map(|r| r.map(resource)));
                 let (list, count) = (array(&resources), resources.len());
                 let usage = MTLResourceUsage(usage.to_usize());
@@ -1183,6 +1252,30 @@ impl reims_vgpu_core::platform::render::RenderEncoder<MetalPlatform> for MetalRe
                 usage,
                 stages,
             } => {
+                let enc_cb = if (usage & 2) != 0 && (usage & 1) == 0 {
+                    crate::os::iosurface::lookup_encoder_cb(
+                        std::ptr::from_ref(e) as *const () as usize,
+                    )
+                } else {
+                    None
+                };
+                for r in resources.iter().flatten() {
+                    if let crate::gpu::ResourceRef::Texture(t) = r {
+                        let ios = crate::os::iosurface::resolve_texture_surface(t.get());
+                        crate::os::iosurface::sync_fallback_surface_ref(ios);
+                        crate::gpu::resource::sync_linear_buffer_shadow(t.get());
+                        crate::gpu::xr10::sync_surface_decode_shadow(t.get());
+                        if (usage & 2) != 0 && (usage & 1) == 0 {
+                            crate::os::iosurface::mark_fallback_surface_gpu_written(ios);
+                            crate::gpu::resource::mark_linear_buffer_shadow_gpu_written(t.get());
+                            crate::gpu::xr10::mark_surface_decode_shadow_gpu_written(t.get());
+                            if let Some(cb_key) = enc_cb {
+                                crate::os::iosurface::queue_fallback_writeback(cb_key, ios);
+                                crate::gpu::xr10::queue_xr10_writeback(cb_key, t.get());
+                            }
+                        }
+                    }
+                }
                 let resources = objects(resources.iter().map(|r| r.map(resource)));
                 let (list, count) = (array(&resources), resources.len());
                 let (usage, stages) = (

@@ -5,7 +5,7 @@ use std::ptr::NonNull;
 
 use block2::RcBlock;
 use objc2::runtime::ProtocolObject;
-use objc2_metal::{MTLCommandBuffer, MTLCommandQueue};
+use objc2_metal::{MTLCommandBuffer, MTLCommandQueue, MTLLoadAction, MTLStoreAction};
 use reims_vgpu_core::num::ToU64;
 use reims_vgpu_core::platform::Platform;
 use reims_vgpu_core::platform::command::{CompletedHandler, CompletedInfo, ScheduledHandler};
@@ -31,6 +31,7 @@ impl reims_vgpu_core::platform::command::CommandQueue<MetalPlatform> for MetalCo
         &self,
         on: OnFault,
     ) -> RaiseResult<Option<<MetalPlatform as Platform>::CommandBuffer>> {
+        crate::os::iosurface::bump_sync_epoch();
         msg::send("commandBuffer", Policy::On(on), || self.commandBuffer())
             .map(|b| b.map(Obj::from_retained))
     }
@@ -76,6 +77,8 @@ impl reims_vgpu_core::platform::command::CommandBuffer<MetalPlatform> for MetalC
             };
             // SAFETY: Metal passes the live command buffer the handler was added to.
             let cb = unsafe { cb.as_ref() };
+            let cb_key = std::ptr::from_ref(cb) as *const () as usize;
+            crate::os::iosurface::flush_cb_writebacks(cb_key);
             reims_vgpu_core::platform::command::run_completed(
                 carried,
                 || completed_info(cb),
@@ -119,12 +122,34 @@ impl reims_vgpu_core::platform::command::CommandBuffer<MetalPlatform> for MetalC
         &self,
         on: OnFault,
     ) -> RaiseResult<Option<<MetalPlatform as Platform>::BlitEncoder>> {
-        msg::send("blitCommandEncoder", Policy::On(on), || {
+        let res = msg::send("blitCommandEncoder", Policy::On(on), || {
             self.blitCommandEncoder()
         })
-        .map(|e| e.map(Obj::from_retained))
+        .map(|e| e.map(Obj::from_retained));
+        if let Ok(Some(ref enc)) = res {
+            let enc_ptr = std::ptr::from_ref(enc.get()) as *const () as usize;
+            let cb_key = std::ptr::from_ref(self.get()) as *const () as usize;
+            crate::os::iosurface::register_encoder_cb(enc_ptr, cb_key);
+        }
+        res
     }
     fn commit(&self, on: OnFault) -> RaiseResult<()> {
+        crate::gpu::xr10::stage_xr10_writebacks(self.get());
+        crate::os::iosurface::bump_sync_epoch();
+        let cb_key = std::ptr::from_ref(self.get()) as *const () as usize;
+        if crate::os::iosurface::has_fallback_writebacks(cb_key)
+            || crate::gpu::xr10::has_xr10_writebacks(cb_key)
+        {
+            let handler = RcBlock::new(move |cb: NonNull<ProtocolObject<dyn MTLCommandBuffer>>| {
+                let _env = reims_vgpu_core::rt::BlockEnv::foreign();
+                let key = cb.as_ptr() as *const () as usize;
+                crate::os::iosurface::flush_cb_writebacks(key);
+            });
+            let handler_ptr = RcBlock::as_ptr(&handler);
+            let _ = msg::send("addCompletedHandler:", Policy::Caught, || unsafe {
+                self.addCompletedHandler(handler_ptr)
+            });
+        }
         msg::send("commit", Policy::On(on), || self.get().commit())
     }
     /// `computeCommandEncoder`: a `+0` encoder, retained.
@@ -132,10 +157,16 @@ impl reims_vgpu_core::platform::command::CommandBuffer<MetalPlatform> for MetalC
         &self,
         on: OnFault,
     ) -> RaiseResult<Option<<MetalPlatform as Platform>::ComputeEncoder>> {
-        msg::send("computeCommandEncoder", Policy::On(on), || {
+        let res = msg::send("computeCommandEncoder", Policy::On(on), || {
             self.computeCommandEncoder()
         })
-        .map(|e| e.map(Obj::from_retained))
+        .map(|e| e.map(Obj::from_retained));
+        if let Ok(Some(ref enc)) = res {
+            let enc_ptr = std::ptr::from_ref(enc.get()) as *const () as usize;
+            let cb_key = std::ptr::from_ref(self.get()) as *const () as usize;
+            crate::os::iosurface::register_encoder_cb(enc_ptr, cb_key);
+        }
+        res
     }
     /// `device`: a `+0` device, retained.
     fn device(&self) -> Option<<MetalPlatform as Platform>::Device> {
@@ -154,16 +185,28 @@ impl reims_vgpu_core::platform::command::CommandBuffer<MetalPlatform> for MetalC
             CommandBufferSpi::encodeSignalEvent_value(self.get(), event, value)
         })
     }
-    /// `encodeSignalEventScheduled:value:` (SPI).
+    /// `encodeSignalEventScheduled:value:` (SPI), falling back to `encodeSignalEvent:value:`
+    /// when the host command buffer (e.g. paravirt `RgfxCmdBuffer`) lacks the private selector.
     fn encode_signal_when_scheduled(
         &self,
         signal_event_scheduled: Option<&<MetalPlatform as Platform>::SharedEvent>,
         value: u64,
     ) -> RaiseResult<()> {
-        let event = signal_event_scheduled.map(|e| e.get());
-        msg::send("encodeSignalEventScheduled:value:", Policy::Caught, || {
-            self.encodeSignalEventScheduled_value(event, value)
-        })
+        let cb = self.get();
+        let has_sel = msg::get("respondsToSelector:", || {
+            objc2_foundation::NSObjectProtocol::respondsToSelector(
+                cb,
+                objc2::sel!(encodeSignalEventScheduled:value:),
+            )
+        });
+        if has_sel {
+            let event = signal_event_scheduled.map(|e| e.get());
+            msg::send("encodeSignalEventScheduled:value:", Policy::Caught, || {
+                self.encodeSignalEventScheduled_value(event, value)
+            })
+        } else {
+            self.encode_signal(signal_event_scheduled.map(EventRef::Shared), value)
+        }
     }
     /// A nil event is sent as it is.
     fn encode_wait(
@@ -188,12 +231,43 @@ impl reims_vgpu_core::platform::command::CommandBuffer<MetalPlatform> for MetalC
         on: OnFault,
         render_pass_descriptor: &<MetalPlatform as Platform>::RenderPassDescriptor,
     ) -> RaiseResult<Option<<MetalPlatform as Platform>::RenderEncoder>> {
+        let cb_key = std::ptr::from_ref(self.get()) as *const () as usize;
+        let atts = render_pass_descriptor.get().colorAttachments();
+        for i in 0..8usize {
+            let ca = unsafe { atts.objectAtIndexedSubscript(i) };
+            if let Some(tex) = ca.texture() {
+                let ios = crate::os::iosurface::resolve_texture_surface(&*tex);
+                if ca.loadAction() == MTLLoadAction::Load {
+                    let _ = crate::os::iosurface::sync_fallback_surface_ref(ios);
+                    crate::gpu::resource::sync_linear_buffer_shadow(&*tex);
+                    crate::gpu::xr10::sync_surface_decode_shadow(&*tex);
+                }
+                let sa = ca.storeAction();
+                if sa != MTLStoreAction::DontCare && sa != MTLStoreAction::MultisampleResolve {
+                    crate::os::iosurface::mark_fallback_surface_gpu_written(ios);
+                    crate::gpu::resource::mark_linear_buffer_shadow_gpu_written(&*tex);
+                    crate::gpu::xr10::mark_surface_decode_shadow_gpu_written(&*tex);
+                    crate::os::iosurface::queue_fallback_writeback(cb_key, ios);
+                    crate::gpu::xr10::queue_xr10_writeback(cb_key, &*tex);
+                }
+            }
+            if let Some(rtex) = ca.resolveTexture() {
+                let rios = crate::os::iosurface::resolve_texture_surface(&*rtex);
+                crate::os::iosurface::mark_fallback_surface_gpu_written(rios);
+                crate::gpu::resource::mark_linear_buffer_shadow_gpu_written(&*rtex);
+                crate::gpu::xr10::mark_surface_decode_shadow_gpu_written(&*rtex);
+                crate::os::iosurface::queue_fallback_writeback(cb_key, rios);
+                crate::gpu::xr10::queue_xr10_writeback(cb_key, &*rtex);
+            }
+        }
         let sel = "renderCommandEncoderWithDescriptor:";
         let encoder = msg::send(sel, Policy::On(on), || {
             self.renderCommandEncoderWithDescriptor(render_pass_descriptor)
         })?
         .map(Obj::from_retained);
         if let Some(e) = &encoder {
+            let enc_ptr = std::ptr::from_ref(e.get()) as *const () as usize;
+            crate::os::iosurface::register_encoder_cb(enc_ptr, cb_key);
             crate::gpu::rate_map::mark_pass(e, render_pass_descriptor);
         }
         Ok(encoder)
@@ -209,9 +283,12 @@ impl reims_vgpu_core::platform::command::CommandBuffer<MetalPlatform> for MetalC
         CommandBufferStatus(msg::get("status", || self.get().status()).0.to_u64())
     }
     fn wait_until_completed(&self, on: OnFault) -> RaiseResult<()> {
-        msg::send("waitUntilCompleted", Policy::On(on), || {
+        let res = msg::send("waitUntilCompleted", Policy::On(on), || {
             self.waitUntilCompleted()
-        })
+        });
+        let cb_key = std::ptr::from_ref(self.get()) as *const () as usize;
+        crate::os::iosurface::flush_cb_writebacks(cb_key);
+        res
     }
     fn wait_until_scheduled(&self) -> RaiseResult<()> {
         msg::send("waitUntilScheduled", Policy::Caught, || {
@@ -236,10 +313,16 @@ fn compute_encoder_with_descriptor(
     compute_pass_descriptor: &crate::gpu::desc::MetalComputePassDescriptor,
 ) -> RaiseResult<Option<<MetalPlatform as Platform>::ComputeEncoder>> {
     let sel = "computeCommandEncoderWithDescriptor:";
-    msg::send(sel, Policy::Caught, || {
+    let res = msg::send(sel, Policy::Caught, || {
         buffer.computeCommandEncoderWithDescriptor(compute_pass_descriptor)
     })
-    .map(|e| e.map(Obj::from_retained))
+    .map(|e| e.map(Obj::from_retained));
+    if let Ok(Some(ref enc)) = res {
+        let enc_ptr = std::ptr::from_ref(enc.get()) as *const () as usize;
+        let cb_key = std::ptr::from_ref(buffer.get()) as *const () as usize;
+        crate::os::iosurface::register_encoder_cb(enc_ptr, cb_key);
+    }
+    res
 }
 
 #[cfg(test)]

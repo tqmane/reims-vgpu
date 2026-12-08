@@ -198,6 +198,11 @@ impl<P: Platform> ResourceClass<P> for LegacyHeapResource<P> {
         Ok(self.heap.as_ref().map(Handle::clone_ref))
     }
 
+    fn get_buffer(&self, this: &Resource<P>) -> RaiseResult<Option<P::Buffer>> {
+        let _ = this;
+        Ok(self.transfer_heap_buffer.as_ref().map(Handle::clone_ref))
+    }
+
     fn prepare_in_encoder(
         &self,
         hold: Hold<'_>,

@@ -138,7 +138,10 @@ impl reims_vgpu_core::platform::compute::ComputeEncoder<MetalPlatform> for Metal
                     },
                 )
             }
-            ComputeCmd::EndEncoding => msg::send("endEncoding", Policy::On(on), || e.endEncoding()),
+            ComputeCmd::EndEncoding => {
+                crate::os::iosurface::unregister_encoder_cb(std::ptr::from_ref(e) as *const () as usize);
+                msg::send("endEncoding", Policy::On(on), || e.endEncoding())
+            }
             ComputeCmd::ExecuteCommandsIndirect {
                 indirect_commandbuffer,
                 indirect_range_buffer,
@@ -299,6 +302,26 @@ impl reims_vgpu_core::platform::compute::ComputeEncoder<MetalPlatform> for Metal
                 )
             }
             ComputeCmd::SetTexture { texture, index } => {
+                if let Some(t) = texture {
+                    let ios = crate::os::iosurface::resolve_texture_surface(t.get());
+                    crate::os::iosurface::sync_fallback_surface_ref(ios);
+                    crate::gpu::resource::sync_linear_buffer_shadow(t.get());
+                    crate::gpu::xr10::sync_surface_decode_shadow(t.get());
+                    if (objc2_metal::MTLTexture::usage(t.get()).0
+                        & objc2_metal::MTLTextureUsage::ShaderWrite.0)
+                        != 0
+                    {
+                        crate::os::iosurface::mark_fallback_surface_gpu_written(ios);
+                        crate::gpu::resource::mark_linear_buffer_shadow_gpu_written(t.get());
+                        crate::gpu::xr10::mark_surface_decode_shadow_gpu_written(t.get());
+                        if let Some(cb_key) = crate::os::iosurface::lookup_encoder_cb(
+                            std::ptr::from_ref(e) as *const () as usize,
+                        ) {
+                            crate::os::iosurface::queue_fallback_writeback(cb_key, ios);
+                            crate::gpu::xr10::queue_xr10_writeback(cb_key, t.get());
+                        }
+                    }
+                }
                 let (texture, index) = (texture.map(Obj::get), index.to_usize());
                 msg::send("setTexture:atIndex:", Policy::Caught, || unsafe {
                     e.setTexture_atIndex(texture, index)
@@ -307,6 +330,27 @@ impl reims_vgpu_core::platform::compute::ComputeEncoder<MetalPlatform> for Metal
             ComputeCmd::SetTextures { textures, range } => {
                 let sel = "setTextures:withRange:";
                 check_len(sel, textures.len(), range);
+                let enc_cb = crate::os::iosurface::lookup_encoder_cb(
+                    std::ptr::from_ref(e) as *const () as usize,
+                );
+                for t in textures.iter().flatten() {
+                    let ios = crate::os::iosurface::resolve_texture_surface(t.get());
+                    crate::os::iosurface::sync_fallback_surface_ref(ios);
+                    crate::gpu::resource::sync_linear_buffer_shadow(t.get());
+                    crate::gpu::xr10::sync_surface_decode_shadow(t.get());
+                    if (objc2_metal::MTLTexture::usage(t.get()).0
+                        & objc2_metal::MTLTextureUsage::ShaderWrite.0)
+                        != 0
+                    {
+                        crate::os::iosurface::mark_fallback_surface_gpu_written(ios);
+                        crate::gpu::resource::mark_linear_buffer_shadow_gpu_written(t.get());
+                        crate::gpu::xr10::mark_surface_decode_shadow_gpu_written(t.get());
+                        if let Some(cb_key) = enc_cb {
+                            crate::os::iosurface::queue_fallback_writeback(cb_key, ios);
+                            crate::gpu::xr10::queue_xr10_writeback(cb_key, t.get());
+                        }
+                    }
+                }
                 let textures = objects(textures.iter().map(|o| o.map(Obj::get)));
                 let (list, range) = (array(&textures), range.mtl());
                 msg::send(sel, Policy::Caught, || unsafe {
@@ -333,6 +377,30 @@ impl reims_vgpu_core::platform::compute::ComputeEncoder<MetalPlatform> for Metal
                 })
             }
             ComputeCmd::UseResources { resources, usage } => {
+                let enc_cb = if (usage & 2) != 0 {
+                    crate::os::iosurface::lookup_encoder_cb(
+                        std::ptr::from_ref(e) as *const () as usize,
+                    )
+                } else {
+                    None
+                };
+                for r in resources.iter().flatten() {
+                    if let crate::gpu::ResourceRef::Texture(t) = r {
+                        let ios = crate::os::iosurface::resolve_texture_surface(t.get());
+                        crate::os::iosurface::sync_fallback_surface_ref(ios);
+                        crate::gpu::resource::sync_linear_buffer_shadow(t.get());
+                        crate::gpu::xr10::sync_surface_decode_shadow(t.get());
+                        if (usage & 2) != 0 {
+                            crate::os::iosurface::mark_fallback_surface_gpu_written(ios);
+                            crate::gpu::resource::mark_linear_buffer_shadow_gpu_written(t.get());
+                            crate::gpu::xr10::mark_surface_decode_shadow_gpu_written(t.get());
+                            if let Some(cb_key) = enc_cb {
+                                crate::os::iosurface::queue_fallback_writeback(cb_key, ios);
+                                crate::gpu::xr10::queue_xr10_writeback(cb_key, t.get());
+                            }
+                        }
+                    }
+                }
                 let resources = objects(resources.iter().map(|r| r.map(resource)));
                 let (list, count) = (array(&resources), resources.len());
                 let usage = MTLResourceUsage(usage.to_usize());

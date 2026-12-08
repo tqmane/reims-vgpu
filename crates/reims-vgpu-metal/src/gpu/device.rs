@@ -26,7 +26,8 @@ use objc2::rc::Retained;
 use objc2::runtime::{AnyObject, NSObjectProtocol, ProtocolObject, Sel};
 use objc2::{AnyThread as _, Message, sel};
 use objc2_foundation::{NSData, NSError};
-use objc2_metal::{MTLDevice, MTLGPUFamily, MTLPixelFormat, MTLResourceOptions};
+use objc2_metal::MTLStorageMode;
+use objc2_metal::{MTLTileRenderPipelineDescriptor, MTLRenderPipelineDescriptor, MTLMeshRenderPipelineDescriptor, MTLDevice, MTLGPUFamily, MTLPixelFormat, MTLResourceOptions};
 use reims_vgpu_core::num::{ToU64, ToUsize};
 use reims_vgpu_core::platform::HostRange;
 use reims_vgpu_core::platform::caps::{
@@ -47,7 +48,7 @@ use reims_vgpu_core::platform::values::{
 };
 use reims_vgpu_core::raise::death::DeathKind;
 use reims_vgpu_core::raise::{Kept, keep_forever};
-use reims_vgpu_core::raise::{OnFault, RaiseResult};
+use reims_vgpu_core::raise::{OnFault, Raise, RaiseResult};
 use reims_vgpu_core::rt::Hold;
 use reims_vgpu_core::sync::Mutex;
 
@@ -72,6 +73,118 @@ use crate::platform::{MetalPlatform, Obj, ns_error_text};
 use crate::spi::classes::DeserializationContext;
 use crate::spi::functions;
 use crate::spi::methods::{Deallocator, DeviceSpi};
+
+/// Substitutes Apple-Silicon-only XR10 pixel formats on non-Apple GPUs with byte-size-matched
+/// Metal formats (4-bpp `550|551|554|555` -> `BGR10A2Unorm` (94), 8-bpp `552|553` ->
+/// `RGBA16Float` (115)) so iOS CoreAnimation IOSurface textures, heaps, views, and pipelines
+/// match and succeed without faulting.
+fn is_two_plane_non_xr10_format(pf: usize) -> bool {
+    matches!(
+        pf,
+        500 | 502..=503 | 505..=510 | 520 | 522..=523 | 525..=530 | 540..=545
+    )
+}
+
+fn info_substitute_non_apple_pixel_format(pf: usize) -> Option<MTLPixelFormat> {
+    match pf {
+        // Single-plane sRGB variants absent on non-Apple GPUs (same bpp)
+        11 => Some(MTLPixelFormat::R8Unorm),
+        31 => Some(MTLPixelFormat::RG8Unorm),
+        // Two-plane 8-bit YCbCr / RGB formats: plane 0 is 1 bpp
+        500 | 502..=503 | 505..=510 | 520 | 522..=523 | 525..=530 | 540..=545 => {
+            Some(MTLPixelFormat::R8Unorm)
+        }
+        // 4-bpp XR10 formats (RGB10A8_2P_XR10 / BGR10_XR): must report 4 bpp to core!
+        550 | 551 | 554 | 555 => Some(MTLPixelFormat::BGR10A2Unorm),
+        // 8-bpp XR10 formats (BGRA10_XR): 8 bpp
+        552 | 553 => Some(MTLPixelFormat::RGBA16Float),
+        _ => None,
+    }
+}
+
+pub(crate) fn substitute_non_apple_pixel_format(pf: usize) -> Option<MTLPixelFormat> {
+    match pf {
+        // Single-plane sRGB variants absent on non-Apple GPUs (same bpp)
+        11 => Some(MTLPixelFormat::R8Unorm),
+        31 => Some(MTLPixelFormat::RG8Unorm),
+        // Two-plane YCbCr / RGB formats (500..=545) absent on non-Apple GPUs
+        500 | 502..=503 | 505..=510 | 520 | 522..=523 | 525..=530 | 540..=545 => {
+            Some(MTLPixelFormat::BGRA8Unorm)
+        }
+        // All extended-range XR10 formats (RGB10A8_2P_XR10, BGRA10_XR, BGR10_XR) -> RGBA16Float (115)
+        550..=555 => Some(MTLPixelFormat::RGBA16Float),
+        _ => None,
+    }
+}
+
+/// Pixel formats supported only on Apple Silicon GPUs that cannot be substituted transparently
+/// (packed 16-bit, three-channel, PVRTC, EAC/ETC2, Apple-only depth/stencil).
+pub(crate) fn is_apple_only_pixel_format(pf: usize) -> bool {
+    matches!(
+        pf,
+        40..=42
+            | 45..=48
+            | 95..=100
+            | 120..=122
+            | 160..=167
+            | 170
+            | 172
+            | 174
+            | 176
+            | 178..=183
+            | 255
+            | 262
+            | 263
+    )
+}
+
+fn rewrite_render_pipeline_formats(
+    d: &ProtocolObject<dyn MTLDevice>,
+    desc: &MTLRenderPipelineDescriptor,
+) {
+    if d.supportsFamily(MTLGPUFamily::Apple1) {
+        return;
+    }
+    let atts = desc.colorAttachments();
+    for i in 0..8usize {
+        let ca = unsafe { atts.objectAtIndexedSubscript(i) };
+        if let Some(sub) = substitute_non_apple_pixel_format(ca.pixelFormat().0) {
+            ca.setPixelFormat(sub);
+        }
+    }
+}
+
+fn rewrite_tile_pipeline_formats(
+    d: &ProtocolObject<dyn MTLDevice>,
+    desc: &MTLTileRenderPipelineDescriptor,
+) {
+    if d.supportsFamily(MTLGPUFamily::Apple1) {
+        return;
+    }
+    let atts = desc.colorAttachments();
+    for i in 0..8usize {
+        let ca = unsafe { atts.objectAtIndexedSubscript(i) };
+        if let Some(sub) = substitute_non_apple_pixel_format(ca.pixelFormat().0) {
+            ca.setPixelFormat(sub);
+        }
+    }
+}
+
+fn rewrite_mesh_pipeline_formats(
+    d: &ProtocolObject<dyn MTLDevice>,
+    desc: &MTLMeshRenderPipelineDescriptor,
+) {
+    if d.supportsFamily(MTLGPUFamily::Apple1) {
+        return;
+    }
+    let atts = desc.colorAttachments();
+    for i in 0..8usize {
+        let ca = unsafe { atts.objectAtIndexedSubscript(i) };
+        if let Some(sub) = substitute_non_apple_pixel_format(ca.pixelFormat().0) {
+            ca.setPixelFormat(sub);
+        }
+    }
+}
 
 /// `id<MTLDevice>`.
 pub type MetalDevice = Obj<ProtocolObject<dyn MTLDevice>>;
@@ -365,12 +478,39 @@ impl GpuDevice<MetalPlatform> for MetalDevice {
         desc: &MetalTextureDescriptor,
     ) -> RaiseResult<SizeAndAlign> {
         let d = self.get();
-        msg::send(
+        let td = desc.get();
+        let non_apple = !d.supportsFamily(MTLGPUFamily::Apple1);
+        let orig_pf = td.pixelFormat();
+        let sub_pf = if non_apple {
+            substitute_non_apple_pixel_format(orig_pf.0)
+                .or_else(|| crate::gpu::astc::backing_pixel_format(orig_pf.0))
+        } else {
+            None
+        };
+        if non_apple && sub_pf.is_none() && is_apple_only_pixel_format(orig_pf.0) {
+            return Err(Raise::platform("heapTextureSizeAndAlignWithDescriptor:")
+                .with_detail("unsupported pixel format"));
+        }
+        if let Some(sub) = sub_pf {
+            td.setPixelFormat(sub);
+        }
+        let restore_memoryless = non_apple && td.storageMode() == MTLStorageMode::Memoryless;
+        if restore_memoryless {
+            td.setStorageMode(MTLStorageMode::Private);
+        }
+        let res = msg::send(
             "heapTextureSizeAndAlignWithDescriptor:",
             Policy::Caught,
-            || d.heapTextureSizeAndAlignWithDescriptor(desc),
+            || d.heapTextureSizeAndAlignWithDescriptor(td),
         )
-        .map(SizeAndAlign::from_mtl)
+        .map(SizeAndAlign::from_mtl);
+        if sub_pf.is_some() {
+            td.setPixelFormat(orig_pf);
+        }
+        if restore_memoryless {
+            td.setStorageMode(MTLStorageMode::Memoryless);
+        }
+        res
     }
 
     /// The deallocator becomes a block that calls it at most once, when Metal frees the buffer;
@@ -427,10 +567,26 @@ impl GpuDevice<MetalPlatform> for MetalDevice {
         iosurface: Option<&MetalSurface>,
     ) -> RaiseResult<Option<MetalBuffer>> {
         let (d, surface) = (self.get(), iosurface.map(MetalSurface::as_iosurface_ref));
-        msg::send("newBufferWithIOSurface:", Policy::Caught, || {
+        if let Some(surf) = iosurface {
+            crate::os::iosurface::sync_fallback_surface(surf, false);
+        }
+        let res = msg::send("newBufferWithIOSurface:", Policy::Caught, || {
             d.newBufferWithIOSurface(surface)
         })
-        .map(created)
+        .map(created);
+        if let (Ok(Some(buf)), Some(surf)) = (&res, iosurface) {
+            let got = crate::spi::methods::BufferSpi::iosurface(buf.get());
+            let expected = surf.as_iosurface_ref()
+                as *const objc2_io_surface::IOSurfaceRef
+                as *mut objc2_io_surface::IOSurfaceRef;
+            if got != expected {
+                crate::os::iosurface::attach_associated_surface(
+                    buf.get() as *const _ as *const std::ffi::c_void,
+                    surf,
+                );
+            }
+        }
+        res
     }
 
     fn new_buffer_of_length(
@@ -493,7 +649,7 @@ impl GpuDevice<MetalPlatform> for MetalDevice {
     ) -> RaiseResult<Result<Option<MetalComputePipeline>, NsErrorText>> {
         let (d, descriptor) = (self.get(), descriptor.map(Obj::get));
         // SAFETY: `create_or_error`'s out-parameter.
-        create_or_error(
+        let res = create_or_error(
             Policy::Caught,
             "newComputePipelineStateWithDescriptor:options:reflection:error:",
             |error| unsafe {
@@ -501,7 +657,8 @@ impl GpuDevice<MetalPlatform> for MetalDevice {
                     d, descriptor, options, error,
                 )
             },
-        )
+        );
+        res
     }
 
     fn new_compute_pipeline_state_for_function(
@@ -546,11 +703,12 @@ impl GpuDevice<MetalPlatform> for MetalDevice {
         let ir: &DispatchData = unsafe { ir.as_ref() };
         let d = self.get();
         // SAFETY: `create_or_error`'s out-parameter.
-        create_or_error(
+        let res = create_or_error(
             Policy::Caught,
             "newLibraryWithData:error:",
             |error| unsafe { DeviceSpi::newLibraryWithData_error(d, ir, error) },
-        )
+        );
+        res
     }
 
     /// Metal's own assertion ends the process for a third layer on the reference host.
@@ -595,8 +753,11 @@ impl GpuDevice<MetalPlatform> for MetalDevice {
         options: u64,
     ) -> RaiseResult<Result<Option<MetalRenderPipeline>, NsErrorText>> {
         let (d, descriptor) = (self.get(), descriptor.map(Obj::get));
+        if let Some(rp) = descriptor {
+            rewrite_render_pipeline_formats(d, rp);
+        }
         // SAFETY: `create_or_error`'s out-parameter.
-        create_or_error(
+        let res = create_or_error(
             Policy::Caught,
             "newRenderPipelineStateWithDescriptor:options:reflection:error:",
             |error| unsafe {
@@ -604,7 +765,8 @@ impl GpuDevice<MetalPlatform> for MetalDevice {
                     d, descriptor, options, error,
                 )
             },
-        )
+        );
+        res
     }
 
     /// Reflection is nil; a nil descriptor is passed as it is.
@@ -614,8 +776,11 @@ impl GpuDevice<MetalPlatform> for MetalDevice {
         options: u64,
     ) -> RaiseResult<Result<Option<MetalRenderPipeline>, NsErrorText>> {
         let (d, descriptor) = (self.get(), descriptor.map(Obj::get));
+        if let Some(tp) = descriptor {
+            rewrite_tile_pipeline_formats(d, tp);
+        }
         // SAFETY: `create_or_error`'s out-parameter.
-        create_or_error(
+        let res = create_or_error(
             Policy::Caught,
             "newRenderPipelineStateWithTileDescriptor:options:reflection:error:",
             |error| unsafe {
@@ -623,7 +788,8 @@ impl GpuDevice<MetalPlatform> for MetalDevice {
                     d, descriptor, options, error,
                 )
             },
-        )
+        );
+        res
     }
 
     fn new_shared_event(&self) -> Option<MetalSharedEvent> {
@@ -647,10 +813,49 @@ impl GpuDevice<MetalPlatform> for MetalDevice {
         descriptor: &MetalTextureDescriptor,
     ) -> RaiseResult<Option<MetalTexture>> {
         let d = self.get();
-        msg::send("newSharedTextureWithDescriptor:", Policy::Caught, || {
-            d.newSharedTextureWithDescriptor(descriptor)
+        let td = descriptor.get();
+        let non_apple = !d.supportsFamily(MTLGPUFamily::Apple1);
+        let orig_pf = td.pixelFormat();
+        let sub_pf = if non_apple {
+            substitute_non_apple_pixel_format(orig_pf.0)
+                .or_else(|| crate::gpu::astc::backing_pixel_format(orig_pf.0))
+        } else {
+            None
+        };
+        if non_apple && sub_pf.is_none() && is_apple_only_pixel_format(orig_pf.0) {
+            return Ok(None);
+        }
+        if let Some(sub) = sub_pf {
+            td.setPixelFormat(sub);
+        }
+        let restore_memoryless = non_apple && td.storageMode() == MTLStorageMode::Memoryless;
+        if restore_memoryless {
+            td.setStorageMode(MTLStorageMode::Private);
+        }
+        let res = msg::send("newSharedTextureWithDescriptor:", Policy::Caught, || {
+            d.newSharedTextureWithDescriptor(td)
         })
-        .map(created)
+        .map(created);
+        if sub_pf.is_some() {
+            td.setPixelFormat(orig_pf);
+        }
+        if restore_memoryless {
+            td.setStorageMode(MTLStorageMode::Memoryless);
+        }
+        if non_apple && let Ok(Some(tex)) = &res {
+            if crate::gpu::astc::backing_pixel_format(orig_pf.0).is_some() {
+                crate::gpu::astc::attach_astc_format(
+                    tex.get() as *const _ as *const std::ffi::c_void,
+                    orig_pf.0,
+                );
+            } else if crate::gpu::xr10::is_xr10_format(orig_pf.0) {
+                crate::gpu::xr10::attach_xr10_format(
+                    tex.get() as *const _ as *const std::ffi::c_void,
+                    orig_pf.0,
+                );
+            }
+        }
+        res
     }
 
     /// The resource index is the caller's, unverified.
@@ -674,10 +879,49 @@ impl GpuDevice<MetalPlatform> for MetalDevice {
         descriptor: &MetalTextureDescriptor,
     ) -> RaiseResult<Option<MetalTexture>> {
         let d = self.get();
-        msg::send("newTextureWithDescriptor:", Policy::On(on), || {
-            d.newTextureWithDescriptor(descriptor)
+        let td = descriptor.get();
+        let non_apple = !d.supportsFamily(MTLGPUFamily::Apple1);
+        let orig_pf = td.pixelFormat();
+        let sub_pf = if non_apple {
+            substitute_non_apple_pixel_format(orig_pf.0)
+                .or_else(|| crate::gpu::astc::backing_pixel_format(orig_pf.0))
+        } else {
+            None
+        };
+        if non_apple && sub_pf.is_none() && is_apple_only_pixel_format(orig_pf.0) {
+            return Ok(None);
+        }
+        if let Some(sub) = sub_pf {
+            td.setPixelFormat(sub);
+        }
+        let restore_memoryless = non_apple && td.storageMode() == MTLStorageMode::Memoryless;
+        if restore_memoryless {
+            td.setStorageMode(MTLStorageMode::Private);
+        }
+        let res = msg::send("newTextureWithDescriptor:", Policy::On(on), || {
+            d.newTextureWithDescriptor(td)
         })
-        .map(created)
+        .map(created);
+        if sub_pf.is_some() {
+            td.setPixelFormat(orig_pf);
+        }
+        if restore_memoryless {
+            td.setStorageMode(MTLStorageMode::Memoryless);
+        }
+        if non_apple && let Ok(Some(tex)) = &res {
+            if crate::gpu::astc::backing_pixel_format(orig_pf.0).is_some() {
+                crate::gpu::astc::attach_astc_format(
+                    tex.get() as *const _ as *const std::ffi::c_void,
+                    orig_pf.0,
+                );
+            } else if crate::gpu::xr10::is_xr10_format(orig_pf.0) {
+                crate::gpu::xr10::attach_xr10_format(
+                    tex.get() as *const _ as *const std::ffi::c_void,
+                    orig_pf.0,
+                );
+            }
+        }
+        res
     }
 
     /// The texture retains the surface. Metal's own validation ends the process for some
@@ -689,12 +933,116 @@ impl GpuDevice<MetalPlatform> for MetalDevice {
         plane: u64,
     ) -> RaiseResult<Option<MetalTexture>> {
         let (d, surface) = (self.get(), iosurface.map(MetalSurface::as_iosurface_ref));
-        msg::send(
-            "newTextureWithDescriptor:iosurface:plane:",
-            Policy::Caught,
-            || DeviceSpi::newTextureWithDescriptor_iosurface_plane(d, descriptor, surface, plane),
-        )
-        .map(created)
+        let td = descriptor.get();
+        let non_apple = !d.supportsFamily(MTLGPUFamily::Apple1);
+        let orig_pf = td.pixelFormat();
+        let sub_pf = if non_apple {
+            substitute_non_apple_pixel_format(orig_pf.0)
+                .or_else(|| crate::gpu::astc::backing_pixel_format(orig_pf.0))
+        } else {
+            None
+        };
+        if non_apple && sub_pf.is_none() && is_apple_only_pixel_format(orig_pf.0) {
+            return Ok(None);
+        }
+        if let Some(surf) = iosurface {
+            crate::os::iosurface::sync_fallback_surface(surf, false);
+        }
+        let needs_decode_shadow = non_apple
+            && (crate::gpu::xr10::is_xr10_format(orig_pf.0)
+                || crate::gpu::xr10::is_ycbcr_2p_format(orig_pf.0)
+                || crate::gpu::astc::backing_pixel_format(orig_pf.0).is_some());
+        let res = if let Some(sub) = sub_pf {
+            td.setPixelFormat(sub);
+            let orig_storage = td.storageMode();
+            let changed_storage = if needs_decode_shadow {
+                orig_storage != MTLStorageMode::Shared
+            } else {
+                orig_storage == MTLStorageMode::Memoryless
+            };
+            if changed_storage {
+                td.setStorageMode(if needs_decode_shadow {
+                    MTLStorageMode::Shared
+                } else {
+                    MTLStorageMode::Private
+                });
+            }
+            let res = if needs_decode_shadow || is_two_plane_non_xr10_format(orig_pf.0) {
+                msg::send("newTextureWithDescriptor:", Policy::Caught, || {
+                    d.newTextureWithDescriptor(td)
+                })
+                .map(created)
+            } else {
+                match msg::send(
+                    "newTextureWithDescriptor:iosurface:plane:",
+                    Policy::Caught,
+                    || DeviceSpi::newTextureWithDescriptor_iosurface_plane(d, td, surface, plane),
+                )
+                .map(created)
+                {
+                    Ok(Some(tex)) => Ok(Some(tex)),
+                    _ => msg::send("newTextureWithDescriptor:", Policy::Caught, || {
+                        d.newTextureWithDescriptor(td)
+                    })
+                    .map(created),
+                }
+            };
+            td.setPixelFormat(orig_pf);
+            if changed_storage {
+                td.setStorageMode(orig_storage);
+            }
+            res
+        } else {
+            let restore_memoryless = non_apple && td.storageMode() == MTLStorageMode::Memoryless;
+            if restore_memoryless {
+                td.setStorageMode(MTLStorageMode::Private);
+            }
+            let res = msg::send(
+                "newTextureWithDescriptor:iosurface:plane:",
+                Policy::Caught,
+                || DeviceSpi::newTextureWithDescriptor_iosurface_plane(d, td, surface, plane),
+            )
+            .map(created);
+            if restore_memoryless {
+                td.setStorageMode(MTLStorageMode::Memoryless);
+            }
+            res
+        };
+        if let (Ok(Some(tex)), Some(surf)) = (&res, iosurface) {
+            let got = crate::spi::methods::TextureSpi::iosurface(tex.get());
+            let expected = surf.as_iosurface_ref()
+                as *const objc2_io_surface::IOSurfaceRef
+                as *mut objc2_io_surface::IOSurfaceRef;
+            if got != expected {
+                crate::os::iosurface::attach_associated_surface(
+                    tex.get() as *const _ as *const std::ffi::c_void,
+                    surf,
+                );
+            }
+        }
+        if non_apple && let Ok(Some(tex)) = &res {
+            if crate::gpu::astc::backing_pixel_format(orig_pf.0).is_some() {
+                crate::gpu::astc::attach_astc_format(
+                    tex.get() as *const _ as *const std::ffi::c_void,
+                    orig_pf.0,
+                );
+            }
+            if needs_decode_shadow && let Some(surf) = iosurface {
+                crate::gpu::xr10::attach_surface_decode_shadow(
+                    tex.get(),
+                    surf,
+                    orig_pf.0,
+                    td.width(),
+                    td.height(),
+                );
+            } else if crate::gpu::xr10::is_xr10_format(orig_pf.0) {
+                crate::gpu::xr10::attach_xr10_format(
+                    tex.get() as *const _ as *const std::ffi::c_void,
+                    orig_pf.0,
+                );
+            }
+        }
+        res
     }
 
     fn deserialize_tile_render_pipeline_descriptor(
@@ -731,6 +1079,18 @@ impl GpuDevice<MetalPlatform> for MetalDevice {
 
     /// `MTLPixelFormatGetInfoForDevice(device, format)`: the 0x38 bytes, copied out whole.
     fn pixel_format_info(&self, format: u64) -> PixelFormatInfo {
+        let non_apple = !self.get().supportsFamily(MTLGPUFamily::Apple1);
+        if non_apple
+            && let Some(info) = crate::gpu::astc::pixel_format_info(format.to_usize())
+        {
+            return info;
+        }
+        let format = if non_apple {
+            info_substitute_non_apple_pixel_format(format.to_usize())
+                .map_or(format, |sub| sub.0.to_u64())
+        } else {
+            format
+        };
         // SAFETY: a C function of a live device and an integer; it returns a struct by value.
         msg::get("MTLPixelFormatGetInfoForDevice()", || unsafe {
             functions::MTLPixelFormatGetInfoForDevice(self, format)
@@ -740,7 +1100,12 @@ impl GpuDevice<MetalPlatform> for MetalDevice {
 
     /// `MTLGetTextureLevelInfoForDeviceWithOptions(device, …)`: the 0x68 bytes.
     fn texture_level_info(&self, q: &TextureLevelQuery) -> TextureLevelInfo {
-        let q = *q;
+        let mut q = *q;
+        if !self.get().supportsFamily(MTLGPUFamily::Apple1) {
+            if let Some(sub) = info_substitute_non_apple_pixel_format(q.pixel_format.to_usize()) {
+                q.pixel_format = sub.0.to_u64();
+            }
+        }
         // SAFETY: as `pixel_format_info`.
         msg::get("MTLGetTextureLevelInfoForDeviceWithOptions()", || unsafe {
             functions::MTLGetTextureLevelInfoForDeviceWithOptions(
@@ -888,6 +1253,7 @@ impl GpuDevice<MetalPlatform> for MetalDevice {
         let d = crate::platform::class_new(objc2_metal::MTLMeshRenderPipelineDescriptor::new);
         desc::apply_full_mesh_render_pipeline(desc, &d);
         let (device, descriptor) = (self.get(), d.get());
+        rewrite_mesh_pipeline_formats(device, descriptor);
         // SAFETY: `create_or_die`'s out-parameter.
         create_or_die(
             "newRenderPipelineStateWithMeshDescriptor:options:reflection:error:",
@@ -955,10 +1321,20 @@ fn heap_with_descriptor(
     descriptor: &MetalHeapDescriptor,
 ) -> RaiseResult<Option<MetalHeap>> {
     let d = device.get();
-    msg::send("newHeapWithDescriptor:", Policy::Caught, || {
-        d.newHeapWithDescriptor(descriptor)
+    let hd = descriptor.get();
+    let restore_memoryless = hd.storageMode() == MTLStorageMode::Memoryless
+        && !d.supportsFamily(MTLGPUFamily::Apple1);
+    if restore_memoryless {
+        hd.setStorageMode(MTLStorageMode::Private);
+    }
+    let res = msg::send("newHeapWithDescriptor:", Policy::Caught, || {
+        d.newHeapWithDescriptor(hd)
     })
-    .map(created)
+    .map(created);
+    if restore_memoryless {
+        hd.setStorageMode(MTLStorageMode::Memoryless);
+    }
+    res
 }
 
 /// `newIndirectCommandBufferWithDescriptor:maxCommandCount:options:`.
@@ -989,6 +1365,7 @@ fn render_pipeline_state_with_descriptor(
     descriptor: &MetalRenderPipelineDescriptor,
 ) -> Result<Option<MetalRenderPipeline>, NsErrorText> {
     let d = device.get();
+    rewrite_render_pipeline_formats(d, descriptor.get());
     // SAFETY: `create_or_die`'s out-parameter.
     create_or_die(
         "newRenderPipelineStateWithDescriptor:error:",
@@ -1079,12 +1456,26 @@ fn read_caps(device: &MetalDevice, page_size: u64) -> DeviceCaps {
         max_threads_per_threadgroup: MtlSize::from_mtl(get!(maxThreadsPerThreadgroup)),
         max_vertex_amplification_count: get!(maxVertexAmplificationCount),
         limits: Limits {
-            device_linear_texture_alignment_bytes: get!(deviceLinearTextureAlignmentBytes),
+            device_linear_texture_alignment_bytes: {
+                let v = get!(deviceLinearTextureAlignmentBytes);
+                if !d.supportsFamily(MTLGPUFamily::Apple1) && v > 16 {
+                    16
+                } else {
+                    v
+                }
+            },
             iosurface_read_only_texture_alignment_bytes: get!(
                 iosurfaceReadOnlyTextureAlignmentBytes
             ),
             iosurface_texture_alignment_bytes: get!(iosurfaceTextureAlignmentBytes),
-            linear_texture_alignment_bytes: get!(linearTextureAlignmentBytes),
+            linear_texture_alignment_bytes: {
+                let v = get!(linearTextureAlignmentBytes);
+                if !d.supportsFamily(MTLGPUFamily::Apple1) && v > 16 {
+                    16
+                } else {
+                    v
+                }
+            },
             max_compute_buffers: get!(maxComputeBuffers),
             max_compute_local_memory_sizes: get!(maxComputeLocalMemorySizes),
             max_compute_samplers: get!(maxComputeSamplers),
@@ -1123,7 +1514,7 @@ fn read_caps(device: &MetalDevice, page_size: u64) -> DeviceCaps {
             supports_compute_compressed_texture_write: get!(supportsComputeCompressedTextureWrite),
             supports_conditional_load_store: get!(supportsConditionalLoadStore),
             supports_dynamic_attribute_stride: get!(supportsDynamicAttributeStride),
-            supports_extended_xr10_formats: get!(supportsExtendedXR10Formats),
+            supports_extended_xr10_formats: d.supportsFamily(MTLGPUFamily::Apple1) && get!(supportsExtendedXR10Formats),
             supports_float16_bcubic_filtering: get!(supportsFloat16BCubicFiltering),
             supports_heap_with_address_ranges: get!(supportsHeapWithAddressRanges),
             supports_image_blocks: get!(supportsImageBlocks),
@@ -1163,7 +1554,15 @@ fn read_caps(device: &MetalDevice, page_size: u64) -> DeviceCaps {
             })
         }),
         heap_buffer_page_private: heap_buffer_size_and_align(d, page_size, HEAP_QUERY_OPTIONS),
-        min_linear_alignment_bgra8: minimum_linear_alignment(d, LINEAR_ALIGNMENT_FORMAT),
+        min_linear_alignment_bgra8: minimum_linear_alignment(d, LINEAR_ALIGNMENT_FORMAT).map(
+            |v| {
+                if !d.supportsFamily(MTLGPUFamily::Apple1) && v > 16 {
+                    16
+                } else {
+                    v
+                }
+            },
+        ),
     }
 }
 

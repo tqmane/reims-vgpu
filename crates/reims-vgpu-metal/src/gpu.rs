@@ -9,6 +9,8 @@
 //! exhaustive `match` in their trait's `encode`, one call per variant.
 
 mod argument;
+pub(crate) mod astc;
+pub(crate) mod xr10;
 pub mod command;
 pub mod desc;
 pub mod device;

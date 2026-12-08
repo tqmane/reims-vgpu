@@ -6,9 +6,13 @@
 //! Creators return Metal's `+1` object (nil is `None`); a `+0` object result is retained
 //! ([`Obj::from_retained`]).
 
+use std::ffi::c_void;
 use std::ptr::NonNull;
+use std::sync::atomic::{AtomicU64, Ordering};
 
+use objc2::msg_send;
 use objc2::runtime::ProtocolObject;
+use objc2_foundation::NSMutableData;
 use objc2_metal::*;
 use reims_vgpu_core::host::HostPtr;
 use reims_vgpu_core::num::{ToU64, ToUsize};
@@ -37,6 +41,343 @@ fn surface_plus_one(surface: *mut objc2_io_surface::IOSurfaceRef) -> Option<Meta
     let surface = NonNull::new(surface)?;
     // SAFETY: the getter's `+0` surface is live while its owner is.
     Some(unsafe { MetalSurface::retain(surface) })
+}
+
+
+static LINEAR_SHADOW_BUF_KEY: u8 = 0;
+static LINEAR_SHADOW_META_KEY: u8 = 0;
+
+unsafe extern "C" {
+    fn objc_setAssociatedObject(
+        object: *const c_void,
+        key: *const c_void,
+        value: *const c_void,
+        policy: usize,
+    );
+    fn objc_getAssociatedObject(object: *const c_void, key: *const c_void) -> *mut c_void;
+}
+
+#[inline]
+fn hash_linear_rows(base: *const u8, offset: u64, bpr: u64, height: u64, buf_len: u64) -> u64 {
+    let mut h: u64 = 0xcbf29ce484222325;
+    for r in 0..height {
+        let row_start = offset + r * bpr;
+        if row_start >= buf_len {
+            break;
+        }
+        let row_len = bpr.min(buf_len - row_start) as usize;
+        let row_ptr = unsafe { base.add(row_start as usize) };
+        let chunks = row_len / 8;
+        for c in 0..chunks {
+            let word = unsafe { std::ptr::read_unaligned(row_ptr.add(c * 8).cast::<u64>()) };
+            h ^= word;
+            h = h.wrapping_mul(0x100000001b3);
+        }
+        for i in (chunks * 8)..row_len {
+            h ^= unsafe { *row_ptr.add(i) } as u64;
+            h = h.wrapping_mul(0x100000001b3);
+        }
+    }
+    h
+}
+
+/// Fallback for non-Apple GPUs whose linear texture alignment (e.g. 128 B on ReimsGraphics)
+/// exceeds Apple GPU alignment (16 B). Creates a standalone Shared 2D texture and attaches the
+/// backing `MTLBuffer` and layout metadata via ObjC associated objects so CPU writes to the
+/// buffer are synced via `replaceRegion` before GPU reads.
+fn make_linear_buffer_shadow(
+    b: &ProtocolObject<dyn MTLBuffer>,
+    td: &MTLTextureDescriptor,
+    offset: u64,
+    bytes_per_row: u64,
+    orig_pf: usize,
+) -> RaiseResult<Option<<MetalPlatform as Platform>::Texture>> {
+    if td.textureType() != MTLTextureType::Type2D
+        || td.width() == 0
+        || td.height() == 0
+        || bytes_per_row == 0
+    {
+        return Ok(None);
+    }
+    let saved_pf = td.pixelFormat();
+    let sub_pf = crate::gpu::device::substitute_non_apple_pixel_format(orig_pf)
+        .or_else(|| crate::gpu::astc::backing_pixel_format(orig_pf));
+    if let Some(sub) = sub_pf {
+        td.setPixelFormat(sub);
+    }
+    let orig_storage = td.storageMode();
+    let changed_storage = orig_storage != MTLStorageMode::Shared;
+    if changed_storage {
+        td.setStorageMode(MTLStorageMode::Shared);
+    }
+    let made = msg::send("newTextureWithDescriptor:", Policy::Caught, || {
+        b.device().newTextureWithDescriptor(td)
+    });
+    if sub_pf.is_some() {
+        td.setPixelFormat(saved_pf);
+    }
+    if changed_storage {
+        td.setStorageMode(orig_storage);
+    }
+    let Some(tex) = made? else {
+        return Ok(None);
+    };
+    if crate::gpu::astc::backing_pixel_format(orig_pf).is_some() {
+        crate::gpu::astc::attach_astc_format(
+            (&*tex) as *const ProtocolObject<dyn MTLTexture> as *const c_void,
+            orig_pf,
+        );
+    } else if crate::gpu::xr10::is_xr10_format(orig_pf) {
+        crate::gpu::xr10::attach_xr10_format(
+            (&*tex) as *const ProtocolObject<dyn MTLTexture> as *const c_void,
+            orig_pf,
+        );
+    }
+    let meta_words: [u64; 8] = [
+        offset,
+        bytes_per_row,
+        td.width().to_u64(),
+        td.height().to_u64(),
+        0, // last_hash
+        0, // flags: bit 0 = hash_valid, bit 1 = gpu_written
+        0, // last_checked_epoch
+        orig_pf as u64,
+    ];
+    let meta_bytes: &[u8] =
+        unsafe { std::slice::from_raw_parts(meta_words.as_ptr().cast::<u8>(), 64) };
+    let meta = NSMutableData::with_bytes(meta_bytes);
+    let tex_ptr = (&*tex) as *const ProtocolObject<dyn MTLTexture> as *const c_void;
+    let buf_ptr = b as *const ProtocolObject<dyn MTLBuffer> as *const c_void;
+    let meta_ptr = (&*meta) as *const NSMutableData as *const c_void;
+    unsafe {
+        objc_setAssociatedObject(
+            tex_ptr,
+            &LINEAR_SHADOW_BUF_KEY as *const u8 as *const c_void,
+            buf_ptr,
+            1, // OBJC_ASSOCIATION_RETAIN_NONATOMIC
+        );
+        objc_setAssociatedObject(
+            tex_ptr,
+            &LINEAR_SHADOW_META_KEY as *const u8 as *const c_void,
+            meta_ptr,
+            1, // OBJC_ASSOCIATION_RETAIN_NONATOMIC
+        );
+    }
+    sync_linear_buffer_shadow(&*tex);
+    Ok(created(Some(tex)))
+}
+
+fn propagate_linear_buffer_shadow(
+    parent: &ProtocolObject<dyn MTLTexture>,
+    view: &ProtocolObject<dyn MTLTexture>,
+) {
+    let parent_ptr = parent as *const ProtocolObject<dyn MTLTexture> as *const c_void;
+    let buf_ptr = unsafe {
+        objc_getAssociatedObject(
+            parent_ptr,
+            &LINEAR_SHADOW_BUF_KEY as *const u8 as *const c_void,
+        )
+    };
+    if buf_ptr.is_null() {
+        return;
+    }
+    let meta_ptr = unsafe {
+        objc_getAssociatedObject(
+            parent_ptr,
+            &LINEAR_SHADOW_META_KEY as *const u8 as *const c_void,
+        )
+    };
+    if meta_ptr.is_null() {
+        return;
+    }
+    let view_ptr = view as *const ProtocolObject<dyn MTLTexture> as *const c_void;
+    unsafe {
+        objc_setAssociatedObject(
+            view_ptr,
+            &LINEAR_SHADOW_BUF_KEY as *const u8 as *const c_void,
+            buf_ptr,
+            1,
+        );
+        objc_setAssociatedObject(
+            view_ptr,
+            &LINEAR_SHADOW_META_KEY as *const u8 as *const c_void,
+            meta_ptr,
+            1,
+        );
+    }
+}
+
+pub(crate) fn mark_linear_buffer_shadow_gpu_written(tex: &ProtocolObject<dyn MTLTexture>) {
+    let tex_ptr = tex as *const ProtocolObject<dyn MTLTexture> as *const c_void;
+    let buf_ptr = unsafe {
+        objc_getAssociatedObject(
+            tex_ptr,
+            &LINEAR_SHADOW_BUF_KEY as *const u8 as *const c_void,
+        )
+    };
+    let meta_ptr = unsafe {
+        objc_getAssociatedObject(
+            tex_ptr,
+            &LINEAR_SHADOW_META_KEY as *const u8 as *const c_void,
+        )
+    };
+    if buf_ptr.is_null() || meta_ptr.is_null() {
+        return;
+    }
+    // Snapshot current CPU buffer hash so unchanged buffer bytes won't clobber GPU writes,
+    // while later CPU rewrites to a pooled linear buffer are still detected and uploaded.
+    unsafe {
+        let meta = &*(meta_ptr as *const NSMutableData);
+        let raw: *mut c_void = msg_send![meta, mutableBytes];
+        if raw.is_null() {
+            return;
+        }
+        let words = raw.cast::<u64>();
+        let offset = *words.add(0);
+        let bpr = *words.add(1);
+        let h = *words.add(3);
+        let last_hash_slot = &*(words.add(4).cast::<AtomicU64>());
+        let flags_slot = &*(words.add(5).cast::<AtomicU64>());
+        let last_epoch_slot = &*(words.add(6).cast::<AtomicU64>());
+        let buf = &*(buf_ptr as *const ProtocolObject<dyn MTLBuffer>);
+        let contents = BufferSpi::contents(buf) as *const u8;
+        let buf_len = buf.length().to_u64();
+        if !contents.is_null() && h > 0 && bpr > 0 && offset < buf_len {
+            let hash = hash_linear_rows(contents, offset, bpr, h, buf_len);
+            last_hash_slot.store(hash, Ordering::Relaxed);
+            last_epoch_slot.store(crate::os::iosurface::sync_epoch(), Ordering::Relaxed);
+            flags_slot.fetch_or(1, Ordering::Release);
+        }
+    }
+}
+
+pub(crate) fn sync_linear_buffer_shadow(tex: &ProtocolObject<dyn MTLTexture>) {
+    let tex_ptr = tex as *const ProtocolObject<dyn MTLTexture> as *const c_void;
+    let buf_ptr = unsafe {
+        objc_getAssociatedObject(
+            tex_ptr,
+            &LINEAR_SHADOW_BUF_KEY as *const u8 as *const c_void,
+        )
+    };
+    if buf_ptr.is_null() {
+        return;
+    }
+    let meta_ptr = unsafe {
+        objc_getAssociatedObject(
+            tex_ptr,
+            &LINEAR_SHADOW_META_KEY as *const u8 as *const c_void,
+        )
+    };
+    if meta_ptr.is_null() {
+        return;
+    }
+    unsafe {
+        let meta = &*(meta_ptr as *const NSMutableData);
+        let raw: *mut c_void = msg_send![meta, mutableBytes];
+        if raw.is_null() {
+            return;
+        }
+        let words = raw.cast::<u64>();
+        let offset = *words.add(0);
+        let bpr = *words.add(1);
+        let w = *words.add(2);
+        let h = *words.add(3);
+        let last_hash_slot = &*(words.add(4).cast::<AtomicU64>());
+        let flags_slot = &*(words.add(5).cast::<AtomicU64>());
+        let last_epoch_slot = &*(words.add(6).cast::<AtomicU64>());
+        let orig_pf = *words.add(7) as usize;
+        let flags = flags_slot.load(Ordering::Acquire);
+        let epoch = crate::os::iosurface::sync_epoch();
+        if (flags & 1) != 0 && last_epoch_slot.load(Ordering::Relaxed) == epoch {
+            return;
+        }
+        let buf = &*(buf_ptr as *const ProtocolObject<dyn MTLBuffer>);
+        let contents = BufferSpi::contents(buf) as *const u8;
+        let buf_len = buf.length().to_u64();
+        if contents.is_null()
+            || w == 0
+            || h == 0
+            || bpr == 0
+            || offset >= buf_len
+            || w > tex.width().to_u64()
+            || h > tex.height().to_u64()
+        {
+            return;
+        }
+        if h > 1 && (h - 1).saturating_mul(bpr) >= (buf_len - offset) {
+            return;
+        }
+        let hash = hash_linear_rows(contents, offset, bpr, h, buf_len);
+        last_epoch_slot.store(epoch, Ordering::Relaxed);
+        if (flags & 1) != 0 && hash == last_hash_slot.load(Ordering::Relaxed) {
+            return;
+        }
+        last_hash_slot.store(hash, Ordering::Relaxed);
+        flags_slot.fetch_or(1, Ordering::Release);
+        let region = MTLRegion {
+            origin: MTLOrigin { x: 0, y: 0, z: 0 },
+            size: MTLSize {
+                width: w.to_usize(),
+                height: h.to_usize(),
+                depth: 1,
+            },
+        };
+        let src_slice = std::slice::from_raw_parts(
+            contents.add(offset.to_usize()),
+            (buf_len - offset).to_usize(),
+        );
+        if crate::gpu::xr10::is_xr10_format(orig_pf) {
+            if let Some((decoded, dst_bpr)) = crate::gpu::xr10::decode_xr10_buffer_region(
+                orig_pf,
+                src_slice,
+                bpr.to_usize(),
+                w.to_usize(),
+                h.to_usize(),
+            ) {
+                TextureSpi::replaceRegion_mipmapLevel_slice_withBytes_bytesPerRow_bytesPerImage(
+                    tex,
+                    region,
+                    0,
+                    0,
+                    decoded.as_ptr().cast::<c_void>(),
+                    dst_bpr as u64,
+                    0,
+                );
+            }
+            return;
+        }
+        if crate::gpu::astc::backing_pixel_format(orig_pf).is_some() {
+            if let Some((decoded, dst_bpr, _)) = crate::gpu::astc::decode_region(
+                orig_pf,
+                src_slice,
+                bpr.to_usize(),
+                0,
+                w.to_usize(),
+                h.to_usize(),
+                1,
+            ) {
+                TextureSpi::replaceRegion_mipmapLevel_slice_withBytes_bytesPerRow_bytesPerImage(
+                    tex,
+                    region,
+                    0,
+                    0,
+                    decoded.as_ptr().cast::<c_void>(),
+                    dst_bpr as u64,
+                    0,
+                );
+            }
+            return;
+        }
+        TextureSpi::replaceRegion_mipmapLevel_slice_withBytes_bytesPerRow_bytesPerImage(
+            tex,
+            region,
+            0,
+            0,
+            contents.add(offset.to_usize()).cast::<c_void>(),
+            bpr,
+            0,
+        );
+    }
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -127,7 +468,14 @@ impl reims_vgpu_core::platform::resource::Buffer<MetalPlatform> for MetalBuffer 
 
     fn iosurface(&self) -> Option<<MetalPlatform as Platform>::Surface> {
         let b = self.get();
-        surface_plus_one(msg::get("iosurface", || BufferSpi::iosurface(b)))
+        let assoc = crate::os::iosurface::associated_surface(
+            b as *const _ as *const std::ffi::c_void,
+        );
+        if !assoc.is_null() {
+            surface_plus_one(assoc)
+        } else {
+            surface_plus_one(msg::get("iosurface", || BufferSpi::iosurface(b)))
+        }
     }
 
     fn length(&self) -> u64 {
@@ -143,19 +491,56 @@ impl reims_vgpu_core::platform::resource::Buffer<MetalPlatform> for MetalBuffer 
         bytes_per_image: u64,
     ) -> RaiseResult<Option<<MetalPlatform as Platform>::Texture>> {
         let b = self.get();
-        msg::send(
+        let td = descriptor.get();
+        let non_apple = !b.device().supportsFamily(MTLGPUFamily::Apple1);
+        let orig_pf = td.pixelFormat();
+        let pf = orig_pf.0;
+        let sub_pf = if non_apple {
+            crate::gpu::device::substitute_non_apple_pixel_format(pf)
+                .or_else(|| crate::gpu::astc::backing_pixel_format(pf))
+        } else {
+            None
+        };
+        if non_apple && sub_pf.is_none() && crate::gpu::device::is_apple_only_pixel_format(pf) {
+            return Ok(None);
+        }
+        if non_apple
+            && (crate::gpu::xr10::is_xr10_format(pf)
+                || crate::gpu::xr10::is_ycbcr_2p_format(pf)
+                || crate::gpu::astc::backing_pixel_format(pf).is_some())
+        {
+            return make_linear_buffer_shadow(b, td, offset, bytes_per_row, pf);
+        }
+        if let Some(sub) = sub_pf {
+            td.setPixelFormat(sub);
+        }
+        let restore_memoryless = non_apple && td.storageMode() == MTLStorageMode::Memoryless;
+        if restore_memoryless {
+            td.setStorageMode(MTLStorageMode::Private);
+        }
+        let res = msg::send(
             "newLinearTextureWithDescriptor:offset:bytesPerRow:bytesPerImage:",
             Policy::Caught,
             || {
                 b.newLinearTextureWithDescriptor_offset_bytesPerRow_bytesPerImage(
-                    descriptor,
+                    td,
                     offset,
                     bytes_per_row,
                     bytes_per_image,
                 )
             },
         )
-        .map(created)
+        .map(created);
+        if sub_pf.is_some() {
+            td.setPixelFormat(orig_pf);
+        }
+        if restore_memoryless {
+            td.setStorageMode(MTLStorageMode::Memoryless);
+        }
+        if non_apple && matches!(res, Ok(None)) {
+            return make_linear_buffer_shadow(b, td, offset, bytes_per_row, pf);
+        }
+        res
     }
 
     fn new_texture(
@@ -166,13 +551,50 @@ impl reims_vgpu_core::platform::resource::Buffer<MetalPlatform> for MetalBuffer 
         bytes_per_row: u64,
     ) -> RaiseResult<Option<<MetalPlatform as Platform>::Texture>> {
         let b = self.get();
-        let (offset, bytes_per_row) = (offset.to_usize(), bytes_per_row.to_usize());
-        msg::send(
+        let td = descriptor.get();
+        let non_apple = !b.device().supportsFamily(MTLGPUFamily::Apple1);
+        let orig_pf = td.pixelFormat();
+        let pf = orig_pf.0;
+        let sub_pf = if non_apple {
+            crate::gpu::device::substitute_non_apple_pixel_format(pf)
+                .or_else(|| crate::gpu::astc::backing_pixel_format(pf))
+        } else {
+            None
+        };
+        if non_apple && sub_pf.is_none() && crate::gpu::device::is_apple_only_pixel_format(pf) {
+            return Ok(None);
+        }
+        if non_apple
+            && (crate::gpu::xr10::is_xr10_format(pf)
+                || crate::gpu::xr10::is_ycbcr_2p_format(pf)
+                || crate::gpu::astc::backing_pixel_format(pf).is_some())
+        {
+            return make_linear_buffer_shadow(b, td, offset, bytes_per_row, pf);
+        }
+        if let Some(sub) = sub_pf {
+            td.setPixelFormat(sub);
+        }
+        let restore_memoryless = non_apple && td.storageMode() == MTLStorageMode::Memoryless;
+        if restore_memoryless {
+            td.setStorageMode(MTLStorageMode::Private);
+        }
+        let (offset_usize, bpr_usize) = (offset.to_usize(), bytes_per_row.to_usize());
+        let res = msg::send(
             "newTextureWithDescriptor:offset:bytesPerRow:",
             Policy::On(on),
-            || b.newTextureWithDescriptor_offset_bytesPerRow(descriptor, offset, bytes_per_row),
+            || b.newTextureWithDescriptor_offset_bytesPerRow(td, offset_usize, bpr_usize),
         )
-        .map(created)
+        .map(created);
+        if sub_pf.is_some() {
+            td.setPixelFormat(orig_pf);
+        }
+        if restore_memoryless {
+            td.setStorageMode(MTLStorageMode::Memoryless);
+        }
+        if non_apple && matches!(res, Ok(None)) {
+            return make_linear_buffer_shadow(b, td, offset, bytes_per_row, pf);
+        }
+        res
     }
 
     /// Metal's `newTextureWithDescriptor:offset:bytesPerRow:` at the plane's offset and rows:
@@ -204,6 +626,17 @@ impl reims_vgpu_core::platform::resource::Buffer<MetalPlatform> for MetalBuffer 
     }
 }
 
+fn map_view_pixel_format(t: &ProtocolObject<dyn MTLTexture>, pixel_format: u64) -> u64 {
+    if !t.device().supportsFamily(MTLGPUFamily::Apple1) {
+        let pf = pixel_format.to_usize();
+        crate::gpu::device::substitute_non_apple_pixel_format(pf)
+            .or_else(|| crate::gpu::astc::backing_pixel_format(pf))
+            .map_or(pixel_format, |sub| sub.0.to_u64())
+    } else {
+        pixel_format
+    }
+}
+
 impl reims_vgpu_core::platform::resource::Texture<MetalPlatform> for MetalTexture {
     fn array_length(&self) -> u64 {
         let t = self.get();
@@ -228,7 +661,14 @@ impl reims_vgpu_core::platform::resource::Texture<MetalPlatform> for MetalTextur
 
     fn iosurface(&self) -> Option<<MetalPlatform as Platform>::Surface> {
         let t = self.get();
-        surface_plus_one(msg::get("iosurface", || TextureSpi::iosurface(t)))
+        let assoc = crate::os::iosurface::associated_surface(
+            t as *const _ as *const std::ffi::c_void,
+        );
+        if !assoc.is_null() {
+            surface_plus_one(assoc)
+        } else {
+            surface_plus_one(msg::get("iosurface", || TextureSpi::iosurface(t)))
+        }
     }
 
     fn is_shareable(&self) -> bool {
@@ -255,11 +695,21 @@ impl reims_vgpu_core::platform::resource::Texture<MetalPlatform> for MetalTextur
         &self,
         pixel_format: u64,
     ) -> RaiseResult<Option<<MetalPlatform as Platform>::Texture>> {
-        let (t, format) = (self.get(), MTLPixelFormat(pixel_format.to_usize()));
-        msg::send("newTextureViewWithPixelFormat:", Policy::Caught, || {
+        let t = self.get();
+        let format = MTLPixelFormat(map_view_pixel_format(t, pixel_format).to_usize());
+        let res = msg::send("newTextureViewWithPixelFormat:", Policy::Caught, || {
             t.newTextureViewWithPixelFormat(format)
         })
-        .map(created)
+        .map(created);
+        if let Ok(Some(ref v)) = res {
+            propagate_linear_buffer_shadow(t, v.get());
+            crate::gpu::xr10::propagate_surface_decode_shadow(t, v.get());
+            crate::os::iosurface::propagate_associated_surface(
+                t as *const _ as *const std::ffi::c_void,
+                v.get() as *const _ as *const std::ffi::c_void,
+            );
+        }
+        res
     }
 
     fn new_texture_view_at_index(
@@ -268,12 +718,21 @@ impl reims_vgpu_core::platform::resource::Texture<MetalPlatform> for MetalTextur
         resource_index: u64,
     ) -> RaiseResult<Option<<MetalPlatform as Platform>::Texture>> {
         let t = self.get();
-        msg::send(
+        let res = msg::send(
             "newTextureViewWithPixelFormat:resourceIndex:",
             Policy::Caught,
-            || t.newTextureViewWithPixelFormat_resourceIndex(pixel_format, resource_index),
+            || t.newTextureViewWithPixelFormat_resourceIndex(map_view_pixel_format(t, pixel_format), resource_index),
         )
-        .map(created)
+        .map(created);
+        if let Ok(Some(ref v)) = res {
+            propagate_linear_buffer_shadow(t, v.get());
+            crate::gpu::xr10::propagate_surface_decode_shadow(t, v.get());
+            crate::os::iosurface::propagate_associated_surface(
+                t as *const _ as *const std::ffi::c_void,
+                v.get() as *const _ as *const std::ffi::c_void,
+            );
+        }
+        res
     }
 
     fn new_texture_subview(
@@ -284,11 +743,11 @@ impl reims_vgpu_core::platform::resource::Texture<MetalPlatform> for MetalTextur
         slice_range: NsRange,
     ) -> RaiseResult<Option<<MetalPlatform as Platform>::Texture>> {
         let t = self.get();
-        let format = MTLPixelFormat(pixel_format.to_usize());
+        let format = MTLPixelFormat(map_view_pixel_format(t, pixel_format).to_usize());
         let ty = MTLTextureType(texture_type.to_usize());
         let (levels, slices) = (level_range.mtl(), slice_range.mtl());
         // SAFETY: raw guest values go to Metal unvalidated; Metal checks the ranges itself.
-        msg::send(
+        let res = msg::send(
             "newTextureViewWithPixelFormat:textureType:levels:slices:",
             Policy::Caught,
             || unsafe {
@@ -297,7 +756,16 @@ impl reims_vgpu_core::platform::resource::Texture<MetalPlatform> for MetalTextur
                 )
             },
         )
-        .map(created)
+        .map(created);
+        if let Ok(Some(ref v)) = res {
+            propagate_linear_buffer_shadow(t, v.get());
+            crate::gpu::xr10::propagate_surface_decode_shadow(t, v.get());
+            crate::os::iosurface::propagate_associated_surface(
+                t as *const _ as *const std::ffi::c_void,
+                v.get() as *const _ as *const std::ffi::c_void,
+            );
+        }
+        res
     }
 
     fn new_swizzled_texture_subview(
@@ -309,11 +777,11 @@ impl reims_vgpu_core::platform::resource::Texture<MetalPlatform> for MetalTextur
         swizzle: Swizzle,
     ) -> RaiseResult<Option<<MetalPlatform as Platform>::Texture>> {
         let t = self.get();
-        let format = MTLPixelFormat(pixel_format.to_usize());
+        let format = MTLPixelFormat(map_view_pixel_format(t, pixel_format).to_usize());
         let ty = MTLTextureType(texture_type.to_usize());
         let (levels, slices, swizzle) = (level_range.mtl(), slice_range.mtl(), swizzle.mtl());
         // SAFETY: as above.
-        msg::send(
+        let res = msg::send(
             "newTextureViewWithPixelFormat:textureType:levels:slices:swizzle:",
             Policy::Caught,
             || unsafe {
@@ -322,7 +790,16 @@ impl reims_vgpu_core::platform::resource::Texture<MetalPlatform> for MetalTextur
                 )
             },
         )
-        .map(created)
+        .map(created);
+        if let Ok(Some(ref v)) = res {
+            propagate_linear_buffer_shadow(t, v.get());
+            crate::gpu::xr10::propagate_surface_decode_shadow(t, v.get());
+            crate::os::iosurface::propagate_associated_surface(
+                t as *const _ as *const std::ffi::c_void,
+                v.get() as *const _ as *const std::ffi::c_void,
+            );
+        }
+        res
     }
 
     fn new_swizzled_texture_subview_at_index(
@@ -336,12 +813,12 @@ impl reims_vgpu_core::platform::resource::Texture<MetalPlatform> for MetalTextur
     ) -> RaiseResult<Option<<MetalPlatform as Platform>::Texture>> {
         let t = self.get();
         let (levels, slices, swizzle) = (levels.mtl(), slices.mtl(), swizzle.mtl());
-        msg::send(
+        let res = msg::send(
             "newTextureViewWithPixelFormat:textureType:levels:slices:swizzle:resourceIndex:",
             Policy::Caught,
             || {
                 t.newTextureViewWithPixelFormat_textureType_levels_slices_swizzle_resourceIndex(
-                    pixel_format,
+                    map_view_pixel_format(t, pixel_format),
                     texture_type,
                     levels,
                     slices,
@@ -350,7 +827,16 @@ impl reims_vgpu_core::platform::resource::Texture<MetalPlatform> for MetalTextur
                 )
             },
         )
-        .map(created)
+        .map(created);
+        if let Ok(Some(ref v)) = res {
+            propagate_linear_buffer_shadow(t, v.get());
+            crate::gpu::xr10::propagate_surface_decode_shadow(t, v.get());
+            crate::os::iosurface::propagate_associated_surface(
+                t as *const _ as *const std::ffi::c_void,
+                v.get() as *const _ as *const std::ffi::c_void,
+            );
+        }
+        res
     }
 
     fn new_texture_subview_at_index(
@@ -363,12 +849,12 @@ impl reims_vgpu_core::platform::resource::Texture<MetalPlatform> for MetalTextur
     ) -> RaiseResult<Option<<MetalPlatform as Platform>::Texture>> {
         let t = self.get();
         let (levels, slices) = (levels.mtl(), slices.mtl());
-        msg::send(
+        let res = msg::send(
             "newTextureViewWithPixelFormat:textureType:levels:slices:resourceIndex:",
             Policy::Caught,
             || {
                 t.newTextureViewWithPixelFormat_textureType_levels_slices_resourceIndex(
-                    pixel_format,
+                    map_view_pixel_format(t, pixel_format),
                     texture_type,
                     levels,
                     slices,
@@ -376,11 +862,25 @@ impl reims_vgpu_core::platform::resource::Texture<MetalPlatform> for MetalTextur
                 )
             },
         )
-        .map(created)
+        .map(created);
+        if let Ok(Some(ref v)) = res {
+            propagate_linear_buffer_shadow(t, v.get());
+            crate::gpu::xr10::propagate_surface_decode_shadow(t, v.get());
+            crate::os::iosurface::propagate_associated_surface(
+                t as *const _ as *const std::ffi::c_void,
+                v.get() as *const _ as *const std::ffi::c_void,
+            );
+        }
+        res
     }
 
     fn pixel_format(&self) -> u64 {
         let t = self.get();
+        if let Some(orig_pf) =
+            crate::gpu::astc::associated_astc_format(t as *const _ as *const std::ffi::c_void)
+        {
+            return orig_pf.to_u64();
+        }
         msg::get("pixelFormat", || t.pixelFormat()).0.to_u64()
     }
 
@@ -400,24 +900,123 @@ impl reims_vgpu_core::platform::resource::Texture<MetalPlatform> for MetalTextur
         bytes_per_image: u64,
     ) -> RaiseResult<()> {
         let t = self.get();
-        let bytes = pixel_bytes.ptr().as_ptr::<std::ffi::c_void>().cast_const();
-        let region = region.mtl();
-        // SAFETY: `HostRange::new`'s contract covers the region's bytes for the call.
-        msg::send(
-            "replaceRegion:mipmapLevel:slice:withBytes:bytesPerRow:bytesPerImage:",
-            Policy::Caught,
-            || unsafe {
-                TextureSpi::replaceRegion_mipmapLevel_slice_withBytes_bytesPerRow_bytesPerImage(
-                    t,
-                    region,
-                    level,
-                    slice,
-                    bytes,
-                    bytes_per_row,
-                    bytes_per_image,
+        mark_linear_buffer_shadow_gpu_written(t);
+        crate::gpu::xr10::mark_surface_decode_shadow_gpu_written(t);
+        let res = if let Some(orig_pf) =
+            crate::gpu::xr10::associated_xr10_format(t as *const _ as *const std::ffi::c_void)
+        {
+            let src = unsafe {
+                std::slice::from_raw_parts(
+                    pixel_bytes.ptr().as_ptr::<u8>().cast_const(),
+                    pixel_bytes.len().to_usize(),
                 )
-            },
-        )
+            };
+            if let Some((decoded, dst_bpr)) = crate::gpu::xr10::decode_xr10_buffer_region(
+                orig_pf,
+                src,
+                bytes_per_row.to_usize(),
+                region.size.width.to_usize(),
+                region.size.height.to_usize(),
+            ) {
+                let mtl_region = region.mtl();
+                msg::send(
+                    "replaceRegion:mipmapLevel:slice:withBytes:bytesPerRow:bytesPerImage:",
+                    Policy::Caught,
+                    || unsafe {
+                        TextureSpi::replaceRegion_mipmapLevel_slice_withBytes_bytesPerRow_bytesPerImage(
+                            t,
+                            mtl_region,
+                            level,
+                            slice,
+                            decoded.as_ptr().cast::<std::ffi::c_void>(),
+                            dst_bpr.to_u64(),
+                            0,
+                        )
+                    },
+                )
+            } else {
+                let bytes = pixel_bytes.ptr().as_ptr::<std::ffi::c_void>().cast_const();
+                let mtl_region = region.mtl();
+                msg::send(
+                    "replaceRegion:mipmapLevel:slice:withBytes:bytesPerRow:bytesPerImage:",
+                    Policy::Caught,
+                    || unsafe {
+                        TextureSpi::replaceRegion_mipmapLevel_slice_withBytes_bytesPerRow_bytesPerImage(
+                            t,
+                            mtl_region,
+                            level,
+                            slice,
+                            bytes,
+                            bytes_per_row,
+                            bytes_per_image,
+                        )
+                    },
+                )
+            }
+        } else if let Some(orig_pf) =
+            crate::gpu::astc::associated_astc_format(t as *const _ as *const std::ffi::c_void)
+        {
+            let src = unsafe {
+                std::slice::from_raw_parts(
+                    pixel_bytes.ptr().as_ptr::<u8>().cast_const(),
+                    pixel_bytes.len().to_usize(),
+                )
+            };
+            if let Some((decoded, dst_bpr, dst_bpi)) = crate::gpu::astc::decode_region(
+                orig_pf,
+                src,
+                bytes_per_row.to_usize(),
+                bytes_per_image.to_usize(),
+                region.size.width.to_usize(),
+                region.size.height.to_usize(),
+                region.size.depth.to_usize(),
+            ) {
+                let mtl_region = region.mtl();
+                msg::send(
+                    "replaceRegion:mipmapLevel:slice:withBytes:bytesPerRow:bytesPerImage:",
+                    Policy::Caught,
+                    || unsafe {
+                        TextureSpi::replaceRegion_mipmapLevel_slice_withBytes_bytesPerRow_bytesPerImage(
+                            t,
+                            mtl_region,
+                            level,
+                            slice,
+                            decoded.as_ptr().cast(),
+                            dst_bpr.to_u64(),
+                            dst_bpi.to_u64(),
+                        )
+                    },
+                )
+            } else {
+                Ok(())
+            }
+        } else {
+            let bytes = pixel_bytes.ptr().as_ptr::<std::ffi::c_void>().cast_const();
+            let mtl_region = region.mtl();
+            // SAFETY: `HostRange::new`'s contract covers the region's bytes for the call.
+            msg::send(
+                "replaceRegion:mipmapLevel:slice:withBytes:bytesPerRow:bytesPerImage:",
+                Policy::Caught,
+                || unsafe {
+                    TextureSpi::replaceRegion_mipmapLevel_slice_withBytes_bytesPerRow_bytesPerImage(
+                        t,
+                        mtl_region,
+                        level,
+                        slice,
+                        bytes,
+                        bytes_per_row,
+                        bytes_per_image,
+                    )
+                },
+            )
+        };
+        if res.is_ok() {
+            crate::gpu::xr10::sync_shadow_after_replace_region(t);
+            crate::os::iosurface::writeback_fallback_surface_ref_now(
+                crate::os::iosurface::resolve_texture_surface(t),
+            );
+        }
+        res
     }
 
     fn resource_index(&self) -> u64 {
@@ -493,13 +1092,52 @@ impl reims_vgpu_core::platform::resource::Heap<MetalPlatform> for MetalHeap {
         offset: u64,
     ) -> RaiseResult<Option<<MetalPlatform as Platform>::Texture>> {
         let (h, offset) = (self.get(), offset.to_usize());
+        let td = descriptor.get();
+        let non_apple = !h.device().supportsFamily(MTLGPUFamily::Apple1);
+        let orig_pf = td.pixelFormat();
+        let sub_pf = if non_apple {
+            crate::gpu::device::substitute_non_apple_pixel_format(orig_pf.0)
+                .or_else(|| crate::gpu::astc::backing_pixel_format(orig_pf.0))
+        } else {
+            None
+        };
+        if non_apple && sub_pf.is_none() && crate::gpu::device::is_apple_only_pixel_format(orig_pf.0) {
+            return Ok(None);
+        }
+        if let Some(sub) = sub_pf {
+            td.setPixelFormat(sub);
+        }
+        let restore_memoryless = non_apple && td.storageMode() == MTLStorageMode::Memoryless;
+        if restore_memoryless {
+            td.setStorageMode(MTLStorageMode::Private);
+        }
         // SAFETY: as above.
-        msg::send(
+        let res = msg::send(
             "newTextureWithDescriptor:offset:",
             Policy::Caught,
-            || unsafe { h.newTextureWithDescriptor_offset(descriptor, offset) },
+            || unsafe { h.newTextureWithDescriptor_offset(td, offset) },
         )
-        .map(created)
+        .map(created);
+        if sub_pf.is_some() {
+            td.setPixelFormat(orig_pf);
+        }
+        if restore_memoryless {
+            td.setStorageMode(MTLStorageMode::Memoryless);
+        }
+        if non_apple && let Ok(Some(tex)) = &res {
+            if crate::gpu::astc::backing_pixel_format(orig_pf.0).is_some() {
+                crate::gpu::astc::attach_astc_format(
+                    tex.get() as *const _ as *const std::ffi::c_void,
+                    orig_pf.0,
+                );
+            } else if crate::gpu::xr10::is_xr10_format(orig_pf.0) {
+                crate::gpu::xr10::attach_xr10_format(
+                    tex.get() as *const _ as *const std::ffi::c_void,
+                    orig_pf.0,
+                );
+            }
+        }
+        res
     }
 
     fn replace_backing(

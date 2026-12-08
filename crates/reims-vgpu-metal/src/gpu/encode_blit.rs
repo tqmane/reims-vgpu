@@ -4,7 +4,8 @@
 use std::ffi::c_void;
 
 use objc2::runtime::ProtocolObject;
-use objc2_metal::{MTLBlitCommandEncoder, MTLCommandEncoder as _};
+use reims_vgpu_core::num::ToU64;
+use objc2_metal::{MTLBuffer as _, MTLResource as _, MTLResourceOptions, MTLGPUFamily, MTLDevice, MTLBlitCommandEncoder, MTLCommandEncoder as _, MTLTexture as _};
 use reims_vgpu_core::num::ToUsize;
 use reims_vgpu_core::platform::blit::BlitCmd;
 use reims_vgpu_core::raise::{OnFault, RaiseResult};
@@ -63,7 +64,140 @@ impl reims_vgpu_core::platform::blit::BlitEncoder<MetalPlatform> for MetalBlitEn
                 destination_origin,
             } => {
                 let (source, destination) = (source_buffer.get(), destination_texture.get());
+                let dst_ios = crate::os::iosurface::resolve_texture_surface(destination);
+                if destination_origin.x != 0
+                    || destination_origin.y != 0
+                    || source_size.width.to_usize() < destination.width()
+                    || source_size.height.to_usize() < destination.height()
+                {
+                    let _ = crate::os::iosurface::sync_fallback_surface_ref(dst_ios);
+                    crate::gpu::resource::sync_linear_buffer_shadow(destination);
+                    crate::gpu::xr10::sync_surface_decode_shadow(destination);
+                }
+                crate::os::iosurface::mark_fallback_surface_gpu_written(dst_ios);
+                crate::gpu::resource::mark_linear_buffer_shadow_gpu_written(destination);
+                crate::gpu::xr10::mark_surface_decode_shadow_gpu_written(destination);
+                if let Some(cb_key) = crate::os::iosurface::lookup_encoder_cb(
+                    std::ptr::from_ref(e) as *const () as usize,
+                ) {
+                    crate::os::iosurface::queue_fallback_writeback(cb_key, dst_ios);
+                    crate::gpu::xr10::queue_xr10_writeback(cb_key, destination);
+                }
                 let (size, origin) = (source_size.mtl(), destination_origin.mtl());
+                if let Some(orig_pf) = crate::gpu::xr10::associated_xr10_format(
+                    destination as *const _ as *const c_void,
+                ) {
+                    let src_ptr = crate::spi::methods::BufferSpi::contents(source);
+                    let src_len = source.length();
+                    let off = source_offset.to_usize();
+                    if !src_ptr.is_null() && off <= src_len {
+                        let slice = unsafe {
+                            std::slice::from_raw_parts(src_ptr.cast::<u8>().add(off), src_len - off)
+                        };
+                        if let Some((decoded, dst_bpr)) = crate::gpu::xr10::decode_xr10_buffer_region(
+                            orig_pf,
+                            slice,
+                            source_bytes_per_row.to_usize(),
+                            source_size.width.to_usize(),
+                            source_size.height.to_usize(),
+                        ) && !decoded.is_empty()
+                        {
+                            let dev = destination.device();
+                            if let Some(staging) = dev.newBufferWithLength_options(
+                                decoded.len(),
+                                MTLResourceOptions::StorageModeShared,
+                            ) {
+                                let dst_ptr = crate::spi::methods::BufferSpi::contents(&*staging);
+                                if !dst_ptr.is_null() {
+                                    unsafe {
+                                        std::ptr::copy_nonoverlapping(
+                                            decoded.as_ptr(),
+                                            dst_ptr.cast::<u8>(),
+                                            decoded.len(),
+                                        );
+                                    }
+                                    return msg::send(
+                                        "copyFromBuffer:sourceOffset:sourceBytesPerRow:sourceBytesPerImage:sourceSize:toTexture:destinationSlice:destinationLevel:destinationOrigin:",
+                                        Policy::Caught,
+                                        || unsafe {
+                                            e.copyFromBuffer_sourceOffset_sourceBytesPerRow_sourceBytesPerImage_sourceSize_toTexture_destinationSlice_destinationLevel_destinationOrigin(
+                                                &*staging,
+                                                0,
+                                                dst_bpr,
+                                                decoded.len(),
+                                                size,
+                                                destination,
+                                                destination_slice.to_usize(),
+                                                destination_level.to_usize(),
+                                                origin,
+                                            )
+                                        },
+                                    );
+                                }
+                            }
+                        }
+                    }
+                }
+                if let Some(orig_pf) = crate::gpu::astc::associated_astc_format(
+                    destination as *const _ as *const c_void,
+                ) {
+                    let src_ptr = crate::spi::methods::BufferSpi::contents(source);
+                    let src_len = source.length();
+                    let off = source_offset.to_usize();
+                    if !src_ptr.is_null() && off <= src_len {
+                        let slice = unsafe {
+                            std::slice::from_raw_parts(
+                                src_ptr.cast::<u8>().add(off),
+                                src_len - off,
+                            )
+                        };
+                        if let Some((decoded, dst_bpr, dst_bpi)) = crate::gpu::astc::decode_region(
+                            orig_pf,
+                            slice,
+                            source_bytes_per_row.to_usize(),
+                            source_bytes_per_image.to_usize(),
+                            source_size.width.to_usize(),
+                            source_size.height.to_usize(),
+                            source_size.depth.to_usize(),
+                        ) && !decoded.is_empty()
+                        {
+                            let dev = destination.device();
+                            if let Some(staging) = dev.newBufferWithLength_options(
+                                decoded.len(),
+                                MTLResourceOptions::StorageModeShared,
+                            ) {
+                                let dst_ptr = crate::spi::methods::BufferSpi::contents(&*staging);
+                                if !dst_ptr.is_null() {
+                                    unsafe {
+                                        std::ptr::copy_nonoverlapping(
+                                            decoded.as_ptr(),
+                                            dst_ptr.cast::<u8>(),
+                                            decoded.len(),
+                                        );
+                                    }
+                                    return msg::send(
+                                        "copyFromBuffer:sourceOffset:sourceBytesPerRow:sourceBytesPerImage:sourceSize:toTexture:destinationSlice:destinationLevel:destinationOrigin:",
+                                        Policy::Caught,
+                                        || unsafe {
+                                            e.copyFromBuffer_sourceOffset_sourceBytesPerRow_sourceBytesPerImage_sourceSize_toTexture_destinationSlice_destinationLevel_destinationOrigin(
+                                                &*staging,
+                                                0,
+                                                dst_bpr,
+                                                dst_bpi,
+                                                size,
+                                                destination,
+                                                destination_slice.to_usize(),
+                                                destination_level.to_usize(),
+                                                origin,
+                                            )
+                                        },
+                                    );
+                                }
+                            }
+                        }
+                    }
+                    return Ok(());
+                }
                 msg::send(
                     "copyFromBuffer:sourceOffset:sourceBytesPerRow:sourceBytesPerImage:sourceSize:toTexture:destinationSlice:destinationLevel:destinationOrigin:",
                     Policy::Caught,
@@ -96,7 +230,146 @@ impl reims_vgpu_core::platform::blit::BlitEncoder<MetalPlatform> for MetalBlitEn
             } => {
                 let source = source_buffer.map(Obj::get);
                 let destination = destination_texture.map(Obj::get);
+                if let Some(dst) = destination {
+                    let dst_ios = crate::os::iosurface::resolve_texture_surface(dst);
+                    if destination_origin.x != 0
+                        || destination_origin.y != 0
+                        || source_size.width.to_usize() < dst.width()
+                        || source_size.height.to_usize() < dst.height()
+                    {
+                        let _ = crate::os::iosurface::sync_fallback_surface_ref(dst_ios);
+                        crate::gpu::resource::sync_linear_buffer_shadow(dst);
+                        crate::gpu::xr10::sync_surface_decode_shadow(dst);
+                    }
+                    crate::os::iosurface::mark_fallback_surface_gpu_written(dst_ios);
+                    crate::gpu::resource::mark_linear_buffer_shadow_gpu_written(dst);
+                    crate::gpu::xr10::mark_surface_decode_shadow_gpu_written(dst);
+                    if let Some(cb_key) = crate::os::iosurface::lookup_encoder_cb(
+                        std::ptr::from_ref(e) as *const () as usize,
+                    ) {
+                        crate::os::iosurface::queue_fallback_writeback(cb_key, dst_ios);
+                        crate::gpu::xr10::queue_xr10_writeback(cb_key, dst);
+                    }
+                }
                 let (size, origin) = (source_size.mtl(), destination_origin.mtl());
+                if let (Some(src), Some(dst)) = (source, destination)
+                    && let Some(orig_pf) = crate::gpu::xr10::associated_xr10_format(
+                        dst as *const _ as *const c_void,
+                    )
+                {
+                    let src_ptr = crate::spi::methods::BufferSpi::contents(src);
+                    let src_len = src.length();
+                    let off = source_offset.to_usize();
+                    if !src_ptr.is_null() && off <= src_len {
+                        let slice = unsafe {
+                            std::slice::from_raw_parts(src_ptr.cast::<u8>().add(off), src_len - off)
+                        };
+                        if let Some((decoded, dst_bpr)) = crate::gpu::xr10::decode_xr10_buffer_region(
+                            orig_pf,
+                            slice,
+                            source_bytes_per_row.to_usize(),
+                            source_size.width.to_usize(),
+                            source_size.height.to_usize(),
+                        ) && !decoded.is_empty()
+                        {
+                            let dev = dst.device();
+                            if let Some(staging) = dev.newBufferWithLength_options(
+                                decoded.len(),
+                                MTLResourceOptions::StorageModeShared,
+                            ) {
+                                let dst_ptr = crate::spi::methods::BufferSpi::contents(&*staging);
+                                if !dst_ptr.is_null() {
+                                    unsafe {
+                                        std::ptr::copy_nonoverlapping(
+                                            decoded.as_ptr(),
+                                            dst_ptr.cast::<u8>(),
+                                            decoded.len(),
+                                        );
+                                    }
+                                    return msg::send(
+                                        "copyFromBuffer:sourceOffset:sourceBytesPerRow:sourceBytesPerImage:sourceSize:toTexture:destinationSlice:destinationLevel:destinationOrigin:",
+                                        Policy::Caught,
+                                        || unsafe {
+                                            e.copyFromBuffer_sourceOffset_sourceBytesPerRow_sourceBytesPerImage_sourceSize_toTexture_destinationSlice_destinationLevel_destinationOrigin(
+                                                &*staging,
+                                                0,
+                                                dst_bpr,
+                                                decoded.len(),
+                                                size,
+                                                dst,
+                                                destination_slice.to_usize(),
+                                                destination_level.to_usize(),
+                                                origin,
+                                            )
+                                        },
+                                    );
+                                }
+                            }
+                        }
+                    }
+                }
+                if let (Some(src), Some(dst)) = (source, destination)
+                    && let Some(orig_pf) = crate::gpu::astc::associated_astc_format(
+                        dst as *const _ as *const c_void,
+                    )
+                {
+                    let src_ptr = crate::spi::methods::BufferSpi::contents(src);
+                    let src_len = src.length();
+                    let off = source_offset.to_usize();
+                    if !src_ptr.is_null() && off <= src_len {
+                        let slice = unsafe {
+                            std::slice::from_raw_parts(
+                                src_ptr.cast::<u8>().add(off),
+                                src_len - off,
+                            )
+                        };
+                        if let Some((decoded, dst_bpr, dst_bpi)) = crate::gpu::astc::decode_region(
+                            orig_pf,
+                            slice,
+                            source_bytes_per_row.to_usize(),
+                            source_bytes_per_image.to_usize(),
+                            source_size.width.to_usize(),
+                            source_size.height.to_usize(),
+                            source_size.depth.to_usize(),
+                        ) && !decoded.is_empty()
+                        {
+                            let dev = dst.device();
+                            if let Some(staging) = dev.newBufferWithLength_options(
+                                decoded.len(),
+                                MTLResourceOptions::StorageModeShared,
+                            ) {
+                                let dst_ptr = crate::spi::methods::BufferSpi::contents(&*staging);
+                                if !dst_ptr.is_null() {
+                                    unsafe {
+                                        std::ptr::copy_nonoverlapping(
+                                            decoded.as_ptr(),
+                                            dst_ptr.cast::<u8>(),
+                                            decoded.len(),
+                                        );
+                                    }
+                                    return msg::send(
+                                        "copyFromBuffer:sourceOffset:sourceBytesPerRow:sourceBytesPerImage:sourceSize:toTexture:destinationSlice:destinationLevel:destinationOrigin:",
+                                        Policy::Caught,
+                                        || unsafe {
+                                            e.copyFromBuffer_sourceOffset_sourceBytesPerRow_sourceBytesPerImage_sourceSize_toTexture_destinationSlice_destinationLevel_destinationOrigin(
+                                                &*staging,
+                                                0,
+                                                dst_bpr,
+                                                dst_bpi,
+                                                size,
+                                                dst,
+                                                destination_slice.to_usize(),
+                                                destination_level.to_usize(),
+                                                origin,
+                                            )
+                                        },
+                                    );
+                                }
+                            }
+                        }
+                    }
+                    return Ok(());
+                }
                 msg::send(
                     "copyFromBuffer:sourceOffset:sourceBytesPerRow:sourceBytesPerImage:sourceSize:toTexture:destinationSlice:destinationLevel:destinationOrigin:options:",
                     Policy::Caught,
@@ -153,6 +426,16 @@ impl reims_vgpu_core::platform::blit::BlitEncoder<MetalPlatform> for MetalBlitEn
                 destination_bytes_per_image,
             } => {
                 let (source, destination) = (source_texture.get(), destination_buffer.get());
+                if crate::gpu::astc::associated_astc_format(source as *const _ as *const c_void)
+                    .is_some()
+                {
+                    return Ok(());
+                }
+                crate::os::iosurface::sync_fallback_surface_ref(
+                    crate::os::iosurface::resolve_texture_surface(source),
+                );
+                crate::gpu::resource::sync_linear_buffer_shadow(source);
+                crate::gpu::xr10::sync_surface_decode_shadow(source);
                 let (origin, size) = (source_origin.mtl(), source_size.mtl());
                 msg::send(
                     "copyFromTexture:sourceSlice:sourceLevel:sourceOrigin:sourceSize:toBuffer:destinationOffset:destinationBytesPerRow:destinationBytesPerImage:",
@@ -185,6 +468,18 @@ impl reims_vgpu_core::platform::blit::BlitEncoder<MetalPlatform> for MetalBlitEn
                 options,
             } => {
                 let source = source_texture.map(Obj::get);
+                if let Some(src) = source {
+                    if crate::gpu::astc::associated_astc_format(src as *const _ as *const c_void)
+                        .is_some()
+                    {
+                        return Ok(());
+                    }
+                    crate::os::iosurface::sync_fallback_surface_ref(
+                        crate::os::iosurface::resolve_texture_surface(src),
+                    );
+                    crate::gpu::resource::sync_linear_buffer_shadow(src);
+                    crate::gpu::xr10::sync_surface_decode_shadow(src);
+                }
                 let destination = destination_buffer.map(Obj::get);
                 let (origin, size) = (source_origin.mtl(), source_size.mtl());
                 msg::send(
@@ -219,6 +514,30 @@ impl reims_vgpu_core::platform::blit::BlitEncoder<MetalPlatform> for MetalBlitEn
                 destination_origin,
             } => {
                 let (source, destination) = (source_texture.get(), destination_texture.get());
+                crate::os::iosurface::sync_fallback_surface_ref(
+                    crate::os::iosurface::resolve_texture_surface(source),
+                );
+                crate::gpu::resource::sync_linear_buffer_shadow(source);
+                crate::gpu::xr10::sync_surface_decode_shadow(source);
+                let dst_ios = crate::os::iosurface::resolve_texture_surface(destination);
+                if destination_origin.x != 0
+                    || destination_origin.y != 0
+                    || source_size.width.to_usize() < destination.width()
+                    || source_size.height.to_usize() < destination.height()
+                {
+                    let _ = crate::os::iosurface::sync_fallback_surface_ref(dst_ios);
+                    crate::gpu::resource::sync_linear_buffer_shadow(destination);
+                    crate::gpu::xr10::sync_surface_decode_shadow(destination);
+                }
+                crate::os::iosurface::mark_fallback_surface_gpu_written(dst_ios);
+                crate::gpu::resource::mark_linear_buffer_shadow_gpu_written(destination);
+                crate::gpu::xr10::mark_surface_decode_shadow_gpu_written(destination);
+                if let Some(cb_key) = crate::os::iosurface::lookup_encoder_cb(
+                    std::ptr::from_ref(e) as *const () as usize,
+                ) {
+                    crate::os::iosurface::queue_fallback_writeback(cb_key, dst_ios);
+                    crate::gpu::xr10::queue_xr10_writeback(cb_key, destination);
+                }
                 let (origin, size) = (source_origin.mtl(), source_size.mtl());
                 let destination_origin = destination_origin.mtl();
                 msg::send(
@@ -252,6 +571,30 @@ impl reims_vgpu_core::platform::blit::BlitEncoder<MetalPlatform> for MetalBlitEn
                 options,
             } => {
                 let (source, destination) = (source_texture.get(), destination_texture.get());
+                crate::os::iosurface::sync_fallback_surface_ref(
+                    crate::os::iosurface::resolve_texture_surface(source),
+                );
+                crate::gpu::resource::sync_linear_buffer_shadow(source);
+                crate::gpu::xr10::sync_surface_decode_shadow(source);
+                let dst_ios = crate::os::iosurface::resolve_texture_surface(destination);
+                if destination_origin.x != 0
+                    || destination_origin.y != 0
+                    || source_size.width.to_usize() < destination.width()
+                    || source_size.height.to_usize() < destination.height()
+                {
+                    let _ = crate::os::iosurface::sync_fallback_surface_ref(dst_ios);
+                    crate::gpu::resource::sync_linear_buffer_shadow(destination);
+                    crate::gpu::xr10::sync_surface_decode_shadow(destination);
+                }
+                crate::os::iosurface::mark_fallback_surface_gpu_written(dst_ios);
+                crate::gpu::resource::mark_linear_buffer_shadow_gpu_written(destination);
+                crate::gpu::xr10::mark_surface_decode_shadow_gpu_written(destination);
+                if let Some(cb_key) = crate::os::iosurface::lookup_encoder_cb(
+                    std::ptr::from_ref(e) as *const () as usize,
+                ) {
+                    crate::os::iosurface::queue_fallback_writeback(cb_key, dst_ios);
+                    crate::gpu::xr10::queue_xr10_writeback(cb_key, destination);
+                }
                 let (origin, size) = (source_origin.mtl(), source_size.mtl());
                 let destination_origin = destination_origin.mtl();
                 msg::send(
@@ -284,6 +627,21 @@ impl reims_vgpu_core::platform::blit::BlitEncoder<MetalPlatform> for MetalBlitEn
                 level_count,
             } => {
                 let (source, destination) = (source_texture.get(), destination_texture.get());
+                crate::os::iosurface::sync_fallback_surface_ref(
+                    crate::os::iosurface::resolve_texture_surface(source),
+                );
+                crate::gpu::resource::sync_linear_buffer_shadow(source);
+                crate::gpu::xr10::sync_surface_decode_shadow(source);
+                let dst_ios = crate::os::iosurface::resolve_texture_surface(destination);
+                crate::os::iosurface::mark_fallback_surface_gpu_written(dst_ios);
+                crate::gpu::resource::mark_linear_buffer_shadow_gpu_written(destination);
+                crate::gpu::xr10::mark_surface_decode_shadow_gpu_written(destination);
+                if let Some(cb_key) = crate::os::iosurface::lookup_encoder_cb(
+                    std::ptr::from_ref(e) as *const () as usize,
+                ) {
+                    crate::os::iosurface::queue_fallback_writeback(cb_key, dst_ios);
+                    crate::gpu::xr10::queue_xr10_writeback(cb_key, destination);
+                }
                 msg::send(
                     "copyFromTexture:sourceSlice:sourceLevel:toTexture:destinationSlice:destinationLevel:sliceCount:levelCount:",
                     Policy::Caught,
@@ -322,7 +680,10 @@ impl reims_vgpu_core::platform::blit::BlitEncoder<MetalPlatform> for MetalBlitEn
                     },
                 )
             }
-            BlitCmd::EndEncoding => msg::send("endEncoding", Policy::On(on), || e.endEncoding()),
+            BlitCmd::EndEncoding => {
+                crate::os::iosurface::unregister_encoder_cb(std::ptr::from_ref(e) as *const () as usize);
+                msg::send("endEncoding", Policy::On(on), || e.endEncoding())
+            }
             BlitCmd::FillBufferPattern4 {
                 buffer,
                 range,
@@ -351,6 +712,25 @@ impl reims_vgpu_core::platform::blit::BlitEncoder<MetalPlatform> for MetalBlitEn
                 bytes,
             } => {
                 let (texture, region) = (texture.get(), region.mtl());
+                let dst_ios = crate::os::iosurface::resolve_texture_surface(texture);
+                if region.origin.x != 0
+                    || region.origin.y != 0
+                    || region.size.width < texture.width()
+                    || region.size.height < texture.height()
+                {
+                    let _ = crate::os::iosurface::sync_fallback_surface_ref(dst_ios);
+                    crate::gpu::resource::sync_linear_buffer_shadow(texture);
+                    crate::gpu::xr10::sync_surface_decode_shadow(texture);
+                }
+                crate::os::iosurface::mark_fallback_surface_gpu_written(dst_ios);
+                crate::gpu::resource::mark_linear_buffer_shadow_gpu_written(texture);
+                crate::gpu::xr10::mark_surface_decode_shadow_gpu_written(texture);
+                if let Some(cb_key) = crate::os::iosurface::lookup_encoder_cb(
+                    std::ptr::from_ref(e) as *const () as usize,
+                ) {
+                    crate::os::iosurface::queue_fallback_writeback(cb_key, dst_ios);
+                    crate::gpu::xr10::queue_xr10_writeback(cb_key, texture);
+                }
                 let pointer = bytes.ptr().as_ptr::<c_void>().cast_const();
                 let length = bytes.len();
                 // SAFETY: `HostRange::new`'s contract covers the bytes for the call.
@@ -372,7 +752,32 @@ impl reims_vgpu_core::platform::blit::BlitEncoder<MetalPlatform> for MetalBlitEn
                 color,
                 pixel_format,
             } => {
+                let pixel_format = if !e.device().supportsFamily(MTLGPUFamily::Apple1) {
+                    crate::gpu::device::substitute_non_apple_pixel_format(pixel_format.to_usize())
+                        .map_or(pixel_format, |sub| sub.0.to_u64())
+                } else {
+                    pixel_format
+                };
                 let (texture, region, color) = (texture.get(), region.mtl(), color.mtl());
+                let dst_ios = crate::os::iosurface::resolve_texture_surface(texture);
+                if region.origin.x != 0
+                    || region.origin.y != 0
+                    || region.size.width < texture.width()
+                    || region.size.height < texture.height()
+                {
+                    let _ = crate::os::iosurface::sync_fallback_surface_ref(dst_ios);
+                    crate::gpu::resource::sync_linear_buffer_shadow(texture);
+                    crate::gpu::xr10::sync_surface_decode_shadow(texture);
+                }
+                crate::os::iosurface::mark_fallback_surface_gpu_written(dst_ios);
+                crate::gpu::resource::mark_linear_buffer_shadow_gpu_written(texture);
+                crate::gpu::xr10::mark_surface_decode_shadow_gpu_written(texture);
+                if let Some(cb_key) = crate::os::iosurface::lookup_encoder_cb(
+                    std::ptr::from_ref(e) as *const () as usize,
+                ) {
+                    crate::os::iosurface::queue_fallback_writeback(cb_key, dst_ios);
+                    crate::gpu::xr10::queue_xr10_writeback(cb_key, texture);
+                }
                 msg::send(
                     "fillTexture:level:slice:region:color:pixelFormat:",
                     Policy::Caught,

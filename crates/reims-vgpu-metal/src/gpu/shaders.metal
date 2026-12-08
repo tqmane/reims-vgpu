@@ -57,6 +57,9 @@ static float gamma_lookup(texture1d_array<float> table, uint channel, float v, f
     float inside = table.sample(gamma_sampler, clamp(v, 0.0f, 1.0f), channel).r;
     float at_zero = table.sample(gamma_sampler, 0.0f, channel).r;
     float at_one = table.sample(gamma_sampler, 1.0f, channel).r;
+    if (at_zero == 0.0f && at_one == 0.0f) {
+        return v;
+    }
     if (v < 0.0f) {
         return at_zero + v * slope_at_zero;
     }
