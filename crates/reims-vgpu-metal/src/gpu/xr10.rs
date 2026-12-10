@@ -88,8 +88,13 @@ struct PendingXr10Wb {
 }
 
 static PENDING_XR10_WB: std::sync::OnceLock<
-    reims_vgpu_core::sync::Mutex<std::collections::BTreeMap<usize, Vec<PendingXr10Wb>>>,
+    reims_vgpu_core::sync::Mutex<std::collections::HashMap<usize, Vec<PendingXr10Wb>>>,
 > = std::sync::OnceLock::new();
+static XR10_WB_COUNT: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+static DECODE_SHADOW_BLOOM: crate::os::iosurface::PtrBloom = crate::os::iosurface::PtrBloom::new();
+static DECODE_SHADOW_COUNT: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+static XR10_FMT_BLOOM: crate::os::iosurface::PtrBloom = crate::os::iosurface::PtrBloom::new();
+static XR10_FMT_COUNT: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
 
 
 #[link(name = "CoreFoundation", kind = "framework")]
@@ -120,6 +125,8 @@ pub(crate) fn is_ycbcr_2p_format(pf: usize) -> bool {
 }
 
 pub(crate) fn attach_xr10_format(tex_ptr: *const c_void, orig_pf: usize) {
+    XR10_FMT_BLOOM.insert(tex_ptr as usize);
+    XR10_FMT_COUNT.fetch_add(1, Ordering::Release);
     let num = NSNumber::new_u64(orig_pf as u64);
     let num_ptr: *const c_void = objc2::rc::Retained::as_ptr(&num).cast();
     unsafe {
@@ -132,7 +139,13 @@ pub(crate) fn attach_xr10_format(tex_ptr: *const c_void, orig_pf: usize) {
     }
 }
 
+#[inline]
 pub(crate) fn associated_xr10_format(tex_ptr: *const c_void) -> Option<usize> {
+    if XR10_FMT_COUNT.load(Ordering::Acquire) == 0
+        || !XR10_FMT_BLOOM.maybe_contains(tex_ptr as usize)
+    {
+        return None;
+    }
     let raw = unsafe {
         objc_getAssociatedObject(tex_ptr, &XR10_FORMAT_KEY as *const u8 as *const c_void)
     };
@@ -351,8 +364,14 @@ fn return_staging_buf(byte_len: usize, buf: RetainedBuf) {
     }
 }
 
+#[inline]
 pub(crate) fn queue_xr10_writeback(cb_key: usize, tex: &ProtocolObject<dyn MTLTexture>) {
     let tex_ptr = tex as *const ProtocolObject<dyn MTLTexture> as *const c_void;
+    if DECODE_SHADOW_COUNT.load(Ordering::Acquire) == 0
+        || !DECODE_SHADOW_BLOOM.maybe_contains(tex_ptr as usize)
+    {
+        return;
+    }
     let meta_ptr = unsafe {
         objc_getAssociatedObject(
             tex_ptr,
@@ -374,7 +393,7 @@ pub(crate) fn queue_xr10_writeback(cb_key: usize, tex: &ProtocolObject<dyn MTLTe
         return;
     }
     let map = PENDING_XR10_WB
-        .get_or_init(|| reims_vgpu_core::sync::Mutex::new(std::collections::BTreeMap::new()));
+        .get_or_init(|| reims_vgpu_core::sync::Mutex::new(std::collections::HashMap::new()));
     let mut guard = map.lock();
     let list = guard.entry(cb_key).or_default();
     if !list.iter().any(|t| t.tex.ptr() == tex_ptr) {
@@ -392,10 +411,15 @@ pub(crate) fn queue_xr10_writeback(cb_key: usize, tex: &ProtocolObject<dyn MTLTe
             w: 0,
             h: 0,
         });
+        XR10_WB_COUNT.fetch_add(1, Ordering::Release);
     }
 }
 
+#[inline]
 pub(crate) fn has_xr10_writebacks(cb_key: usize) -> bool {
+    if XR10_WB_COUNT.load(Ordering::Relaxed) == 0 {
+        return false;
+    }
     let Some(map) = PENDING_XR10_WB.get() else {
         return false;
     };
@@ -406,6 +430,9 @@ pub(crate) fn has_xr10_writebacks(cb_key: usize) -> bool {
 /// inside `addCompletedHandler:` only reads CPU memory and never calls `getBytes:` /
 /// `waitUntilCompleted` on `RgfxCompletionThread`.
 pub(crate) fn stage_xr10_writebacks(cb: &ProtocolObject<dyn MTLCommandBuffer>) {
+    if XR10_WB_COUNT.load(Ordering::Relaxed) == 0 {
+        return;
+    }
     let Some(map) = PENDING_XR10_WB.get() else {
         return;
     };
@@ -481,10 +508,16 @@ pub(crate) fn stage_xr10_writebacks(cb: &ProtocolObject<dyn MTLCommandBuffer>) {
 }
 
 pub(crate) fn flush_xr10_writebacks(cb_key: usize) {
+    if XR10_WB_COUNT.load(Ordering::Relaxed) == 0 {
+        return;
+    }
     let Some(map) = PENDING_XR10_WB.get() else {
         return;
     };
     let list = map.lock().remove(&cb_key).unwrap_or_default();
+    if !list.is_empty() {
+        XR10_WB_COUNT.fetch_sub(list.len(), Ordering::AcqRel);
+    }
     for mut item in list {
         let tex_ptr = item.tex.ptr();
         let meta_ptr = unsafe {
@@ -997,6 +1030,8 @@ pub(crate) fn attach_surface_decode_shadow(
     let meta_bytes = unsafe { std::slice::from_raw_parts(meta_words.as_ptr().cast::<u8>(), 64) };
     let meta = NSMutableData::with_bytes(meta_bytes);
     let meta_ptr = (&*meta) as *const NSMutableData as *const c_void;
+    DECODE_SHADOW_BLOOM.insert(tex_ptr as usize);
+    DECODE_SHADOW_COUNT.fetch_add(1, Ordering::Release);
     unsafe {
         objc_setAssociatedObject(
             tex_ptr,
@@ -1022,19 +1057,33 @@ pub(crate) fn propagate_surface_decode_shadow(
     view: &ProtocolObject<dyn MTLTexture>,
 ) {
     let parent_ptr = parent as *const ProtocolObject<dyn MTLTexture> as *const c_void;
+    let has_fmt = XR10_FMT_COUNT.load(Ordering::Acquire) != 0
+        && XR10_FMT_BLOOM.maybe_contains(parent_ptr as usize);
+    let has_dec = DECODE_SHADOW_COUNT.load(Ordering::Acquire) != 0
+        && DECODE_SHADOW_BLOOM.maybe_contains(parent_ptr as usize);
+    if !has_fmt && !has_dec {
+        return;
+    }
     let view_ptr = view as *const ProtocolObject<dyn MTLTexture> as *const c_void;
     unsafe {
-        let fmt_ptr = objc_getAssociatedObject(
-            parent_ptr,
-            &XR10_FORMAT_KEY as *const u8 as *const c_void,
-        );
-        if !fmt_ptr.is_null() {
-            objc_setAssociatedObject(
-                view_ptr,
+        if has_fmt {
+            let fmt_ptr = objc_getAssociatedObject(
+                parent_ptr,
                 &XR10_FORMAT_KEY as *const u8 as *const c_void,
-                fmt_ptr,
-                1,
             );
+            if !fmt_ptr.is_null() {
+                XR10_FMT_BLOOM.insert(view_ptr as usize);
+                XR10_FMT_COUNT.fetch_add(1, Ordering::Release);
+                objc_setAssociatedObject(
+                    view_ptr,
+                    &XR10_FORMAT_KEY as *const u8 as *const c_void,
+                    fmt_ptr,
+                    1,
+                );
+            }
+        }
+        if !has_dec {
+            return;
         }
         let surf_ptr = objc_getAssociatedObject(
             parent_ptr,
@@ -1050,6 +1099,8 @@ pub(crate) fn propagate_surface_decode_shadow(
         if meta_ptr.is_null() {
             return;
         }
+        DECODE_SHADOW_BLOOM.insert(view_ptr as usize);
+        DECODE_SHADOW_COUNT.fetch_add(1, Ordering::Release);
         objc_setAssociatedObject(
             view_ptr,
             &SURF_DECODE_SURF_KEY as *const u8 as *const c_void,
@@ -1065,10 +1116,16 @@ pub(crate) fn propagate_surface_decode_shadow(
     }
 }
 
+#[inline]
 pub(crate) fn associated_decode_surface(
     tex: &ProtocolObject<dyn MTLTexture>,
 ) -> *mut IOSurfaceRef {
     let tex_ptr = tex as *const ProtocolObject<dyn MTLTexture> as *const c_void;
+    if DECODE_SHADOW_COUNT.load(Ordering::Acquire) == 0
+        || !DECODE_SHADOW_BLOOM.maybe_contains(tex_ptr as usize)
+    {
+        return std::ptr::null_mut();
+    }
     unsafe {
         objc_getAssociatedObject(
             tex_ptr,
@@ -1084,8 +1141,14 @@ pub(crate) fn mark_surface_decode_shadow_gpu_written(_tex: &ProtocolObject<dyn M
 
 /// Immediately mirrors CPU `replaceRegion:` uploads on a shared XR10 / 2P decode-shadow texture
 /// back to its IOSurface + fallback guest RAM so subsequent syncs never wipe the uploaded data.
+#[inline]
 pub(crate) fn sync_shadow_after_replace_region(tex: &ProtocolObject<dyn MTLTexture>) {
     let tex_ptr = tex as *const ProtocolObject<dyn MTLTexture> as *const c_void;
+    if DECODE_SHADOW_COUNT.load(Ordering::Acquire) == 0
+        || !DECODE_SHADOW_BLOOM.maybe_contains(tex_ptr as usize)
+    {
+        return;
+    }
     let surf_ptr = unsafe {
         objc_getAssociatedObject(
             tex_ptr,
@@ -1270,8 +1333,14 @@ pub(crate) fn sync_shadow_after_replace_region(tex: &ProtocolObject<dyn MTLTextu
     }
 }
 
+#[inline]
 pub(crate) fn sync_surface_decode_shadow(tex: &ProtocolObject<dyn MTLTexture>) {
     let tex_ptr = tex as *const ProtocolObject<dyn MTLTexture> as *const c_void;
+    if DECODE_SHADOW_COUNT.load(Ordering::Acquire) == 0
+        || !DECODE_SHADOW_BLOOM.maybe_contains(tex_ptr as usize)
+    {
+        return;
+    }
     let surf_ptr = unsafe {
         objc_getAssociatedObject(
             tex_ptr,

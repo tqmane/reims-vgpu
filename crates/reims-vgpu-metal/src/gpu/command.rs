@@ -192,13 +192,23 @@ impl reims_vgpu_core::platform::command::CommandBuffer<MetalPlatform> for MetalC
         signal_event_scheduled: Option<&<MetalPlatform as Platform>::SharedEvent>,
         value: u64,
     ) -> RaiseResult<()> {
+        use std::sync::atomic::{AtomicU8, Ordering};
+        static HAS_SIGNAL_SCHEDULED: AtomicU8 = AtomicU8::new(0);
         let cb = self.get();
-        let has_sel = msg::get("respondsToSelector:", || {
-            objc2_foundation::NSObjectProtocol::respondsToSelector(
-                cb,
-                objc2::sel!(encodeSignalEventScheduled:value:),
-            )
-        });
+        let has_sel = match HAS_SIGNAL_SCHEDULED.load(Ordering::Relaxed) {
+            2 => true,
+            1 => false,
+            _ => {
+                let ok = msg::get("respondsToSelector:", || {
+                    objc2_foundation::NSObjectProtocol::respondsToSelector(
+                        cb,
+                        objc2::sel!(encodeSignalEventScheduled:value:),
+                    )
+                });
+                HAS_SIGNAL_SCHEDULED.store(if ok { 2 } else { 1 }, Ordering::Relaxed);
+                ok
+            }
+        };
         if has_sel {
             let event = signal_event_scheduled.map(|e| e.get());
             msg::send("encodeSignalEventScheduled:value:", Policy::Caught, || {

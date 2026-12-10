@@ -1162,26 +1162,75 @@ mod tests {
 
 const MAX_FALLBACK_WRITEBACK_BYTES: usize = 64 * 1024 * 1024;
 
+/// 4096-bit lock-free atomic pointer bloom filter (512 bytes, fits in L1 cache).
+/// Guarantees zero false negatives: every pointer inserted via `insert()` is always
+/// reported by `maybe_contains()`. Used to skip global libobjc `objc_getAssociatedObject`
+/// locks for the ~99% of Metal textures that carry no fallback/shadow metadata.
+pub(crate) struct PtrBloom {
+    bits: [std::sync::atomic::AtomicU64; 64],
+}
+
+impl PtrBloom {
+    pub(crate) const fn new() -> Self {
+        Self {
+            bits: [const { std::sync::atomic::AtomicU64::new(0) }; 64],
+        }
+    }
+
+    #[inline]
+    fn hashes(ptr: usize) -> (usize, u64, usize, u64) {
+        let mut x = (ptr as u64).wrapping_shr(4);
+        x ^= x >> 30;
+        x = x.wrapping_mul(0xbf58_476d_1ce4_e5b9);
+        x ^= x >> 27;
+        x = x.wrapping_mul(0x94d0_49bb_1331_11eb);
+        x ^= x >> 31;
+        let b1 = (x & 4095) as usize;
+        let b2 = ((x >> 12) & 4095) as usize;
+        (b1 >> 6, 1u64 << (b1 & 63), b2 >> 6, 1u64 << (b2 & 63))
+    }
+
+    #[inline]
+    pub(crate) fn insert(&self, ptr: usize) {
+        let (w1, m1, w2, m2) = Self::hashes(ptr);
+        self.bits[w1].fetch_or(m1, std::sync::atomic::Ordering::Release);
+        self.bits[w2].fetch_or(m2, std::sync::atomic::Ordering::Release);
+    }
+
+    #[inline]
+    pub(crate) fn maybe_contains(&self, ptr: usize) -> bool {
+        let (w1, m1, w2, m2) = Self::hashes(ptr);
+        (self.bits[w1].load(std::sync::atomic::Ordering::Relaxed) & m1) != 0
+            && (self.bits[w2].load(std::sync::atomic::Ordering::Relaxed) & m2) != 0
+    }
+}
+
 struct FallbackEntry {
     owner_ptr: usize,
     skip: usize,
     ranges: Vec<PhysicalMemoryRange>,
-    in_flight_writes: u32,
+    in_flight_writes: std::sync::atomic::AtomicU32,
     read_only: bool,
-    last_synced_epoch: u64,
+    last_synced_epoch: std::sync::atomic::AtomicU64,
 }
 
 static FALLBACK_RANGES: std::sync::OnceLock<
-    reims_vgpu_core::sync::Mutex<std::collections::BTreeMap<u32, FallbackEntry>>,
+    std::sync::RwLock<std::collections::HashMap<u32, FallbackEntry>>,
 > = std::sync::OnceLock::new();
+static FALLBACK_COUNT: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
 
 static PENDING_WRITEBACK: std::sync::OnceLock<
-    reims_vgpu_core::sync::Mutex<std::collections::BTreeMap<usize, Vec<MetalSurface>>>,
+    reims_vgpu_core::sync::Mutex<std::collections::HashMap<usize, Vec<MetalSurface>>>,
 > = std::sync::OnceLock::new();
+static PENDING_WB_COUNT: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
 
 static ENCODER_CB_MAP: std::sync::OnceLock<
-    reims_vgpu_core::sync::Mutex<std::collections::BTreeMap<usize, usize>>,
+    std::sync::RwLock<std::collections::HashMap<usize, usize>>,
 > = std::sync::OnceLock::new();
+
+static ASSOCIATED_SURFACE_BLOOM: PtrBloom = PtrBloom::new();
+static ASSOCIATED_SURFACE_COUNT: std::sync::atomic::AtomicUsize =
+    std::sync::atomic::AtomicUsize::new(0);
 
 static SYNC_EPOCH: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
 
@@ -1284,17 +1333,21 @@ pub(crate) unsafe fn surface_plane_info(
 
 pub(crate) fn register_encoder_cb(enc_ptr: usize, cb_key: usize) {
     let map = ENCODER_CB_MAP
-        .get_or_init(|| reims_vgpu_core::sync::Mutex::new(std::collections::BTreeMap::new()));
-    map.lock().insert(enc_ptr, cb_key);
+        .get_or_init(|| std::sync::RwLock::new(std::collections::HashMap::new()));
+    if let Ok(mut guard) = map.write() {
+        guard.insert(enc_ptr, cb_key);
+    }
 }
 
 pub(crate) fn lookup_encoder_cb(enc_ptr: usize) -> Option<usize> {
-    ENCODER_CB_MAP.get()?.lock().get(&enc_ptr).copied()
+    ENCODER_CB_MAP.get()?.read().ok()?.get(&enc_ptr).copied()
 }
 
 pub(crate) fn unregister_encoder_cb(enc_ptr: usize) {
     if let Some(map) = ENCODER_CB_MAP.get() {
-        map.lock().remove(&enc_ptr);
+        if let Ok(mut guard) = map.write() {
+            guard.remove(&enc_ptr);
+        }
     }
 }
 
@@ -1313,6 +1366,9 @@ pub(crate) fn resolve_texture_surface(
 }
 
 pub(crate) fn is_fallback_surface(ios: *mut IOSurfaceRef) -> bool {
+    if FALLBACK_COUNT.load(std::sync::atomic::Ordering::Relaxed) == 0 {
+        return false;
+    }
     let Some(ios_ref) = (unsafe { ios.as_ref() }) else {
         return false;
     };
@@ -1320,7 +1376,7 @@ pub(crate) fn is_fallback_surface(ios: *mut IOSurfaceRef) -> bool {
         return false;
     };
     let id = unsafe { iosurface_get_id(ios_ref) };
-    map.lock().contains_key(&id)
+    map.read().is_ok_and(|g| g.contains_key(&id))
 }
 
 #[link(name = "IOSurface", kind = "framework")]
@@ -1339,36 +1395,50 @@ fn record_fallback_ranges(
     let id = unsafe { iosurface_get_id(ios_ref) };
     let owner_ptr = ios_ref as *const IOSurfaceRef as usize;
     let map = FALLBACK_RANGES
-        .get_or_init(|| reims_vgpu_core::sync::Mutex::new(std::collections::BTreeMap::new()));
-    map.lock().insert(
-        id,
-        FallbackEntry {
-            owner_ptr,
-            skip: offset,
-            ranges: ranges.to_vec(),
-            in_flight_writes: 0,
-            read_only,
-            last_synced_epoch: 0,
-        },
-    );
+        .get_or_init(|| std::sync::RwLock::new(std::collections::HashMap::new()));
+    if let Ok(mut guard) = map.write() {
+        let existed = guard
+            .insert(
+                id,
+                FallbackEntry {
+                    owner_ptr,
+                    skip: offset,
+                    ranges: ranges.to_vec(),
+                    in_flight_writes: std::sync::atomic::AtomicU32::new(0),
+                    read_only,
+                    last_synced_epoch: std::sync::atomic::AtomicU64::new(0),
+                },
+            )
+            .is_some();
+        if !existed {
+            FALLBACK_COUNT.fetch_add(1, std::sync::atomic::Ordering::Release);
+        }
+    }
 }
 
 fn remove_fallback_ranges(id: u32, owner_ptr: Option<usize>) {
+    if FALLBACK_COUNT.load(std::sync::atomic::Ordering::Relaxed) == 0 {
+        return;
+    }
     let Some(map) = FALLBACK_RANGES.get() else {
         return;
     };
-    let mut guard = map.lock();
-    let matches = match (guard.get(&id), owner_ptr) {
-        (Some(_), None) => true,
-        (Some(e), Some(addr)) => e.owner_ptr == addr,
-        (None, _) => false,
-    };
-    if matches {
-        guard.remove(&id);
+    if let Ok(mut guard) = map.write() {
+        let matches = match (guard.get(&id), owner_ptr) {
+            (Some(_), None) => true,
+            (Some(e), Some(addr)) => e.owner_ptr == addr,
+            (None, _) => false,
+        };
+        if matches && guard.remove(&id).is_some() {
+            FALLBACK_COUNT.fetch_sub(1, std::sync::atomic::Ordering::AcqRel);
+        }
     }
 }
 
 fn writeback_fallback_surface_on_unlock(surface: &MetalSurface) {
+    if FALLBACK_COUNT.load(std::sync::atomic::Ordering::Relaxed) == 0 {
+        return;
+    }
     let Some(map) = FALLBACK_RANGES.get() else {
         return;
     };
@@ -1378,18 +1448,23 @@ fn writeback_fallback_surface_on_unlock(surface: &MetalSurface) {
         return;
     }
     let id = unsafe { iosurface_get_id(ios_ref) };
-    let cloned = {
-        let guard = map.lock();
+    let cloned = map.read().ok().and_then(|guard| {
         guard
             .get(&id)
-            .filter(|e| !e.read_only && e.in_flight_writes == 0)
+            .filter(|e| {
+                !e.read_only
+                    && e.in_flight_writes.load(std::sync::atomic::Ordering::Acquire) == 0
+            })
             .map(|e| (e.skip, e.ranges.clone()))
-    };
+    });
     if let Some((skip, ranges)) = cloned {
         copy_surface_to_guest_ranges_ref(ios_ref, skip, &ranges);
-        let mut guard = map.lock();
-        if let Some(entry) = guard.get_mut(&id) {
-            entry.last_synced_epoch = 0;
+        if let Ok(guard) = map.read() {
+            if let Some(entry) = guard.get(&id) {
+                entry
+                    .last_synced_epoch
+                    .store(0, std::sync::atomic::Ordering::Release);
+            }
         }
         bump_sync_epoch();
     }
@@ -1544,6 +1619,9 @@ pub(crate) fn mark_fallback_surface_gpu_written(_ios: *mut IOSurfaceRef) {
 }
 
 pub(crate) fn queue_fallback_writeback(cb_key: usize, ios: *mut IOSurfaceRef) {
+    if FALLBACK_COUNT.load(std::sync::atomic::Ordering::Relaxed) == 0 {
+        return;
+    }
     let Some(nn) = NonNull::new(ios) else {
         return;
     };
@@ -1556,16 +1634,15 @@ pub(crate) fn queue_fallback_writeback(cb_key: usize, ios: *mut IOSurfaceRef) {
         return;
     };
     let id = unsafe { iosurface_get_id(ios_ref) };
-    let eligible = {
-        let guard = map.lock();
-        matches!(guard.get(&id), Some(e) if !e.read_only)
-    };
+    let eligible = map
+        .read()
+        .is_ok_and(|guard| matches!(guard.get(&id), Some(e) if !e.read_only));
     if !eligible {
         return;
     }
     let retained = unsafe { MetalSurface::retain(nn) };
     let pending = PENDING_WRITEBACK
-        .get_or_init(|| reims_vgpu_core::sync::Mutex::new(std::collections::BTreeMap::new()));
+        .get_or_init(|| reims_vgpu_core::sync::Mutex::new(std::collections::HashMap::new()));
     let added = {
         let mut guard = pending.lock();
         let list = guard.entry(cb_key).or_default();
@@ -1574,20 +1651,27 @@ pub(crate) fn queue_fallback_writeback(cb_key: usize, ios: *mut IOSurfaceRef) {
             .any(|s| unsafe { iosurface_get_id(s.as_iosurface_ref()) } == id)
         {
             list.push(retained);
+            PENDING_WB_COUNT.fetch_add(1, std::sync::atomic::Ordering::Release);
             true
         } else {
             false
         }
     };
     if added {
-        let mut guard = map.lock();
-        if let Some(entry) = guard.get_mut(&id) {
-            entry.in_flight_writes = entry.in_flight_writes.saturating_add(1);
+        if let Ok(guard) = map.read() {
+            if let Some(entry) = guard.get(&id) {
+                entry
+                    .in_flight_writes
+                    .fetch_add(1, std::sync::atomic::Ordering::AcqRel);
+            }
         }
     }
 }
 
 pub(crate) fn has_fallback_writebacks(cb_key: usize) -> bool {
+    if PENDING_WB_COUNT.load(std::sync::atomic::Ordering::Relaxed) == 0 {
+        return false;
+    }
     let Some(pending) = PENDING_WRITEBACK.get() else {
         return false;
     };
@@ -1598,10 +1682,17 @@ pub(crate) fn has_fallback_writebacks(cb_key: usize) -> bool {
 }
 
 pub(crate) fn take_fallback_writebacks(cb_key: usize) -> Vec<MetalSurface> {
+    if PENDING_WB_COUNT.load(std::sync::atomic::Ordering::Relaxed) == 0 {
+        return Vec::new();
+    }
     let Some(pending) = PENDING_WRITEBACK.get() else {
         return Vec::new();
     };
-    pending.lock().remove(&cb_key).unwrap_or_default()
+    let removed = pending.lock().remove(&cb_key).unwrap_or_default();
+    if !removed.is_empty() {
+        PENDING_WB_COUNT.fetch_sub(removed.len(), std::sync::atomic::Ordering::AcqRel);
+    }
+    removed
 }
 
 pub(crate) fn run_fallback_writebacks(surfaces: &[MetalSurface]) {
@@ -1611,20 +1702,26 @@ pub(crate) fn run_fallback_writebacks(surfaces: &[MetalSurface]) {
     for surface in surfaces {
         let ios_ref = surface.as_iosurface_ref();
         let id = unsafe { iosurface_get_id(ios_ref) };
-        let cloned = {
-            let guard = map.lock();
+        let cloned = map.read().ok().and_then(|guard| {
             guard
                 .get(&id)
                 .filter(|e| !e.read_only)
                 .map(|e| (e.skip, e.ranges.clone()))
-        };
+        });
         if let Some((skip, ranges)) = cloned {
             copy_surface_to_guest_ranges_ref(ios_ref, skip, &ranges);
         }
-        let mut guard = map.lock();
-        if let Some(entry) = guard.get_mut(&id) {
-            entry.in_flight_writes = entry.in_flight_writes.saturating_sub(1);
-            entry.last_synced_epoch = 0;
+        if let Ok(guard) = map.read() {
+            if let Some(entry) = guard.get(&id) {
+                let _ = entry.in_flight_writes.try_update(
+                    std::sync::atomic::Ordering::AcqRel,
+                    std::sync::atomic::Ordering::Relaxed,
+                    |v| Some(v.saturating_sub(1)),
+                );
+                entry
+                    .last_synced_epoch
+                    .store(0, std::sync::atomic::Ordering::Release);
+            }
         }
     }
     bump_sync_epoch();
@@ -1639,6 +1736,9 @@ pub(crate) fn flush_cb_writebacks(cb_key: usize) {
 }
 
 pub(crate) fn writeback_fallback_surface_ref_now(ios: *mut IOSurfaceRef) {
+    if FALLBACK_COUNT.load(std::sync::atomic::Ordering::Relaxed) == 0 {
+        return;
+    }
     let Some(ios_ref) = (unsafe { ios.as_ref() }) else {
         return;
     };
@@ -1650,24 +1750,32 @@ pub(crate) fn writeback_fallback_surface_ref_now(ios: *mut IOSurfaceRef) {
         return;
     };
     let id = unsafe { iosurface_get_id(ios_ref) };
-    let cloned = {
-        let guard = map.lock();
+    let cloned = map.read().ok().and_then(|guard| {
         guard
             .get(&id)
-            .filter(|e| !e.read_only && e.in_flight_writes == 0)
+            .filter(|e| {
+                !e.read_only
+                    && e.in_flight_writes.load(std::sync::atomic::Ordering::Acquire) == 0
+            })
             .map(|e| (e.skip, e.ranges.clone()))
-    };
+    });
     if let Some((skip, ranges)) = cloned {
         copy_surface_to_guest_ranges_ref(ios_ref, skip, &ranges);
-        let mut guard = map.lock();
-        if let Some(entry) = guard.get_mut(&id) {
-            entry.last_synced_epoch = 0;
+        if let Ok(guard) = map.read() {
+            if let Some(entry) = guard.get(&id) {
+                entry
+                    .last_synced_epoch
+                    .store(0, std::sync::atomic::Ordering::Release);
+            }
         }
         bump_sync_epoch();
     }
 }
 
 pub(crate) fn sync_fallback_surface_ref(ios: *mut IOSurfaceRef) -> (bool, bool) {
+    if FALLBACK_COUNT.load(std::sync::atomic::Ordering::Relaxed) == 0 {
+        return (false, false);
+    }
     let Some(ios_ref) = (unsafe { ios.as_ref() }) else {
         return (false, false);
     };
@@ -1676,19 +1784,24 @@ pub(crate) fn sync_fallback_surface_ref(ios: *mut IOSurfaceRef) -> (bool, bool) 
     };
     let id = unsafe { iosurface_get_id(ios_ref) };
     let epoch = sync_epoch();
-    let (is_fallback, cloned) = {
-        let mut guard = map.lock();
-        match guard.get_mut(&id) {
+    let (is_fallback, cloned) = match map.read() {
+        Ok(guard) => match guard.get(&id) {
             Some(entry) => {
-                if entry.in_flight_writes == 0 && entry.last_synced_epoch != epoch {
-                    entry.last_synced_epoch = epoch;
+                if entry.in_flight_writes.load(std::sync::atomic::Ordering::Acquire) == 0
+                    && entry.last_synced_epoch.load(std::sync::atomic::Ordering::Relaxed) != epoch
+                    && entry
+                        .last_synced_epoch
+                        .swap(epoch, std::sync::atomic::Ordering::AcqRel)
+                        != epoch
+                {
                     (true, Some((entry.skip, entry.ranges.clone())))
                 } else {
                     (true, None)
                 }
             }
             None => (false, None),
-        }
+        },
+        Err(_) => (false, None),
     };
     if let Some((skip, ranges)) = cloned {
         let changed = copy_guest_ranges_to_surface_ref(ios_ref, skip, &ranges);
@@ -1723,6 +1836,8 @@ unsafe extern "C" {
 /// reports the original surface identity to `reims-vgpu-core` on release.
 pub(crate) fn attach_associated_surface(tex_ptr: *const std::ffi::c_void, surf: &MetalSurface) {
     let surf_ptr = surf.as_iosurface_ref() as *const IOSurfaceRef as *const std::ffi::c_void;
+    ASSOCIATED_SURFACE_BLOOM.insert(tex_ptr as usize);
+    ASSOCIATED_SURFACE_COUNT.fetch_add(1, std::sync::atomic::Ordering::Release);
     unsafe {
         objc_setAssociatedObject(
             tex_ptr,
@@ -1733,7 +1848,13 @@ pub(crate) fn attach_associated_surface(tex_ptr: *const std::ffi::c_void, surf: 
     }
 }
 
+#[inline]
 pub(crate) fn associated_surface(tex_ptr: *const std::ffi::c_void) -> *mut IOSurfaceRef {
+    if ASSOCIATED_SURFACE_COUNT.load(std::sync::atomic::Ordering::Acquire) == 0
+        || !ASSOCIATED_SURFACE_BLOOM.maybe_contains(tex_ptr as usize)
+    {
+        return std::ptr::null_mut();
+    }
     unsafe {
         objc_getAssociatedObject(
             tex_ptr,
@@ -1749,6 +1870,8 @@ pub(crate) fn propagate_associated_surface(
 ) {
     let surf_ptr = associated_surface(parent_ptr);
     if !surf_ptr.is_null() {
+        ASSOCIATED_SURFACE_BLOOM.insert(view_ptr as usize);
+        ASSOCIATED_SURFACE_COUNT.fetch_add(1, std::sync::atomic::Ordering::Release);
         unsafe {
             objc_setAssociatedObject(
                 view_ptr,
@@ -1757,5 +1880,31 @@ pub(crate) fn propagate_associated_surface(
                 1, // OBJC_ASSOCIATION_RETAIN_NONATOMIC
             );
         }
+    }
+}
+
+#[cfg(test)]
+mod ptr_bloom_tests {
+    use super::PtrBloom;
+
+    #[test]
+    fn ptr_bloom_has_zero_false_negatives_and_low_false_positives() {
+        let bloom = PtrBloom::new();
+        for i in 1..=256usize {
+            bloom.insert(0x6000_0000_0000 + i * 64);
+        }
+        for i in 1..=256usize {
+            assert!(
+                bloom.maybe_contains(0x6000_0000_0000 + i * 64),
+                "false negative for inserted pointer {i}"
+            );
+        }
+        let mut fp = 0usize;
+        for i in 10_000..11_000usize {
+            if bloom.maybe_contains(0x7000_0000_0000 + i * 64) {
+                fp += 1;
+            }
+        }
+        assert!(fp < 100, "unexpectedly high false positive count: {fp}/1000");
     }
 }

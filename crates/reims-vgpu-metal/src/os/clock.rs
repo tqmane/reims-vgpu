@@ -11,25 +11,62 @@
 //! as libc++'s does: after the wait, `now < deadline ? no_timeout : timeout`, read on the
 //! deadline's own clock, where a host sleep counts.
 
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
 
 use reims_vgpu_core::platform::os::{Clock, Deadline, MonoTime, TimedOut, WallTime};
 use reims_vgpu_core::sync::{Condvar, MutexGuard};
 
-/// `clockid_t` of `CLOCK_MONOTONIC_RAW` (`<time.h>`): libc++'s `steady_clock` on Apple.
+/// `clockid_t` of `CLOCK_MONOTONIC_RAW` (`<time.h>`): kept for unit tests.
+#[cfg(test)]
 const CLOCK_MONOTONIC_RAW: libc::clockid_t = 4;
 /// `clockid_t` of `CLOCK_REALTIME` (`<time.h>`).
 const CLOCK_REALTIME: libc::clockid_t = 0;
 
+#[repr(C)]
+struct MachTimebaseInfo {
+    numer: u32,
+    denom: u32,
+}
+
 unsafe extern "C" {
     /// `uint64_t clock_gettime_nsec_np(clockid_t)` (`<time.h>`, macOS 10.12+).
     fn clock_gettime_nsec_np(clock_id: libc::clockid_t) -> u64;
+    fn mach_continuous_time() -> u64;
+    fn mach_timebase_info(info: *mut MachTimebaseInfo) -> i32;
+}
+
+/// Cached `mach_timebase_info` packed as `(numer << 32) | denom`.
+static TIMEBASE_PACKED: AtomicU64 = AtomicU64::new(0);
+
+#[inline]
+fn mono_nanos() -> u64 {
+    let mut packed = TIMEBASE_PACKED.load(Ordering::Relaxed);
+    if packed == 0 {
+        let mut info = MachTimebaseInfo { numer: 1, denom: 1 };
+        // SAFETY: valid out-pointer to `MachTimebaseInfo`.
+        unsafe {
+            let _ = mach_timebase_info(&mut info);
+        }
+        let numer = info.numer.max(1);
+        let denom = info.denom.max(1);
+        packed = ((numer as u64) << 32) | (denom as u64);
+        TIMEBASE_PACKED.store(packed, Ordering::Relaxed);
+    }
+    let numer = (packed >> 32) as u32;
+    let denom = packed as u32;
+    // SAFETY: lockless commpage read equivalent to `CLOCK_MONOTONIC_RAW`.
+    let t = unsafe { mach_continuous_time() };
+    if numer == denom {
+        t
+    } else {
+        ((u128::from(t) * u128::from(numer)) / u128::from(denom)) as u64
+    }
 }
 
 /// The trace's clock (`reims_vgpu_core::trace`): the monotonic clock's nanoseconds.
 pub fn trace_clock() -> u64 {
-    // SAFETY: a libSystem call with a valid clock id; it cannot fail for this clock.
-    unsafe { clock_gettime_nsec_np(CLOCK_MONOTONIC_RAW) }
+    mono_nanos()
 }
 
 /// The host's clocks and timed waits.
@@ -54,8 +91,7 @@ impl MetalClock {
 impl Clock for MetalClock {
     /// `std::chrono::steady_clock::now()` (libc++: `CLOCK_MONOTONIC_RAW`).
     fn now_mono(&self) -> MonoTime {
-        // SAFETY: a libSystem call with a valid clock id; it cannot fail for this clock.
-        MonoTime::from_nanos(unsafe { clock_gettime_nsec_np(CLOCK_MONOTONIC_RAW) })
+        MonoTime::from_nanos(mono_nanos())
     }
 
     /// `dispatch_walltime(NULL, 0)`.

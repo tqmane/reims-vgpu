@@ -149,6 +149,8 @@ fn make_linear_buffer_shadow(
     let tex_ptr = (&*tex) as *const ProtocolObject<dyn MTLTexture> as *const c_void;
     let buf_ptr = b as *const ProtocolObject<dyn MTLBuffer> as *const c_void;
     let meta_ptr = (&*meta) as *const NSMutableData as *const c_void;
+    LINEAR_SHADOW_BLOOM.insert(tex_ptr as usize);
+    LINEAR_SHADOW_COUNT.fetch_add(1, Ordering::Release);
     unsafe {
         objc_setAssociatedObject(
             tex_ptr,
@@ -167,11 +169,19 @@ fn make_linear_buffer_shadow(
     Ok(created(Some(tex)))
 }
 
+static LINEAR_SHADOW_BLOOM: crate::os::iosurface::PtrBloom = crate::os::iosurface::PtrBloom::new();
+static LINEAR_SHADOW_COUNT: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+
 fn propagate_linear_buffer_shadow(
     parent: &ProtocolObject<dyn MTLTexture>,
     view: &ProtocolObject<dyn MTLTexture>,
 ) {
     let parent_ptr = parent as *const ProtocolObject<dyn MTLTexture> as *const c_void;
+    if LINEAR_SHADOW_COUNT.load(Ordering::Acquire) == 0
+        || !LINEAR_SHADOW_BLOOM.maybe_contains(parent_ptr as usize)
+    {
+        return;
+    }
     let buf_ptr = unsafe {
         objc_getAssociatedObject(
             parent_ptr,
@@ -191,6 +201,8 @@ fn propagate_linear_buffer_shadow(
         return;
     }
     let view_ptr = view as *const ProtocolObject<dyn MTLTexture> as *const c_void;
+    LINEAR_SHADOW_BLOOM.insert(view_ptr as usize);
+    LINEAR_SHADOW_COUNT.fetch_add(1, Ordering::Release);
     unsafe {
         objc_setAssociatedObject(
             view_ptr,
@@ -209,6 +221,11 @@ fn propagate_linear_buffer_shadow(
 
 pub(crate) fn mark_linear_buffer_shadow_gpu_written(tex: &ProtocolObject<dyn MTLTexture>) {
     let tex_ptr = tex as *const ProtocolObject<dyn MTLTexture> as *const c_void;
+    if LINEAR_SHADOW_COUNT.load(Ordering::Acquire) == 0
+        || !LINEAR_SHADOW_BLOOM.maybe_contains(tex_ptr as usize)
+    {
+        return;
+    }
     let buf_ptr = unsafe {
         objc_getAssociatedObject(
             tex_ptr,
@@ -251,8 +268,14 @@ pub(crate) fn mark_linear_buffer_shadow_gpu_written(tex: &ProtocolObject<dyn MTL
     }
 }
 
+#[inline]
 pub(crate) fn sync_linear_buffer_shadow(tex: &ProtocolObject<dyn MTLTexture>) {
     let tex_ptr = tex as *const ProtocolObject<dyn MTLTexture> as *const c_void;
+    if LINEAR_SHADOW_COUNT.load(Ordering::Acquire) == 0
+        || !LINEAR_SHADOW_BLOOM.maybe_contains(tex_ptr as usize)
+    {
+        return;
+    }
     let buf_ptr = unsafe {
         objc_getAssociatedObject(
             tex_ptr,
